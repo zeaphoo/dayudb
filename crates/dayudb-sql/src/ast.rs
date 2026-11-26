@@ -1,0 +1,257 @@
+use dayudb_catalog::ColumnType;
+
+use crate::Value;
+
+#[derive(Debug, Clone)]
+pub enum Statement {
+    CreateTable {
+        name: String,
+        columns: Vec<ColumnDef>,
+        primary_key: Vec<String>,
+        unique_constraints: Vec<UniqueDef>,
+        checks: Vec<CheckDef>,
+        if_not_exists: bool,
+    },
+    DropTable {
+        name: String,
+        if_exists: bool,
+    },
+    CreateIndex {
+        name: String,
+        table: String,
+        columns: Vec<IndexColumnDef>,
+        unique: bool,
+        if_not_exists: bool,
+    },
+    DropIndex {
+        name: String,
+        if_exists: bool,
+    },
+    CreateView {
+        name: String,
+        columns: Vec<String>,
+        sql: String,
+        or_replace: bool,
+    },
+    DropView {
+        name: String,
+        if_exists: bool,
+    },
+    CreateSequence {
+        name: String,
+        if_not_exists: bool,
+        start: i64,
+        increment: i64,
+        min: Option<i64>,
+        max: Option<i64>,
+        cycle: bool,
+    },
+    DropSequence {
+        name: String,
+        if_exists: bool,
+    },
+    Insert {
+        table: String,
+        columns: Option<Vec<String>>,
+        rows: Vec<Vec<Expr>>,
+    },
+    Select(Query),
+    Update {
+        table: String,
+        assignments: Vec<(String, Expr)>,
+        filter: Option<Expr>,
+    },
+    Delete {
+        table: String,
+        filter: Option<Expr>,
+    },
+    Begin {
+        isolation: Option<Isolation>,
+    },
+    SetTransaction {
+        isolation: Isolation,
+    },
+    Commit,
+    Rollback,
+    Savepoint(String),
+    RollbackTo(String),
+    ReleaseSavepoint(String),
+    Analyze {
+        table: Option<String>,
+    },
+    Explain {
+        analyze: bool,
+        statement: Box<Statement>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Query {
+    pub body: QueryBody,
+    pub order_by: Vec<OrderBy>,
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+    pub lock: Option<LockMode>,
+}
+
+#[derive(Debug, Clone)]
+pub enum QueryBody {
+    Select(Box<Select>),
+    SetOp {
+        op: SetOp,
+        all: bool,
+        left: Box<Query>,
+        right: Box<Query>,
+    },
+    Nested(Box<Query>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    Intersect,
+    Except,
+}
+
+#[derive(Debug, Clone)]
+pub struct Select {
+    pub distinct: bool,
+    pub items: Vec<SelectItem>,
+    pub from: Option<FromItem>,
+    pub filter: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub enum FromItem {
+    Table {
+        name: String,
+        alias: Option<String>,
+    },
+    Derived {
+        query: Box<Query>,
+        alias: String,
+    },
+    Join {
+        left: Box<FromItem>,
+        right: Box<FromItem>,
+        kind: JoinKind,
+        on: Option<Expr>,
+        using: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Isolation {
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockMode {
+    Update,
+    Share,
+}
+
+#[derive(Debug, Clone)]
+pub struct ColumnDef {
+    pub name: String,
+    pub ty: ColumnType,
+    pub not_null: bool,
+    pub unique: bool,
+    pub primary: bool,
+    pub default: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UniqueDef {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckDef {
+    pub name: Option<String>,
+    pub expression: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexColumnDef {
+    pub name: String,
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum SelectItem {
+    Star,
+    Expr(Expr, Option<String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct OrderBy {
+    pub expr: Expr,
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Expr {
+    Literal(Value),
+    Column(String),
+    Param(usize),
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    IsNull(Box<Expr>, bool),
+    Cast(Box<Expr>, ColumnType),
+    Func {
+        name: String,
+        args: Vec<Expr>,
+        star: bool,
+    },
+    Subquery(Box<Query>),
+    Exists(Box<Query>),
+    InSubquery {
+        expr: Box<Expr>,
+        query: Box<Query>,
+        negated: bool,
+    },
+    InList {
+        expr: Box<Expr>,
+        list: Vec<Expr>,
+        negated: bool,
+    },
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Not,
+    Neg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}

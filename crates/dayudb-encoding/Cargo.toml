@@ -1,0 +1,12 @@
+[package]
+name = "dayudb-encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+bigdecimal.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

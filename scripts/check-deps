@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""校验 dayudb workspace 的内部依赖方向，出现未声明边即失败。"""
+import json
+import subprocess
+import sys
+
+ALLOWED = {
+    "dayudb-cli": {"dayudb"},
+    "dayudb-server": {"dayudb"},
+    "dayudb": {"dayudb-sql", "dayudb-storage", "dayudb-storage-fjall", "dayudb-catalog"},
+    "dayudb-sql": {"dayudb-catalog", "dayudb-storage", "dayudb-encoding"},
+    "dayudb-catalog": {"dayudb-storage", "dayudb-encoding"},
+    "dayudb-storage-fjall": {"dayudb-storage"},
+    "dayudb-storage": {"dayudb-encoding"},
+    "dayudb-encoding": set(),
+}
+
+FJALL_ALLOWED = {"dayudb-storage-fjall"}
+
+metadata = json.loads(
+    subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+        text=True,
+    )
+)
+packages = {package["name"]: package for package in metadata["packages"]}
+errors = []
+
+for name, package in packages.items():
+    if name not in ALLOWED:
+        continue
+    for dependency in package["dependencies"]:
+        dep = dependency["name"]
+        if dep in packages and dep not in ALLOWED[name]:
+            errors.append(f"{name} -> {dep} 不允许（未在允许边集中）")
+        if dep == "fjall" and name not in FJALL_ALLOWED:
+            errors.append(f"{name} 直接依赖 fjall，只允许 dayudb-storage-fjall 接触它")
+
+if errors:
+    print("依赖方向校验失败：", file=sys.stderr)
+    for error in errors:
+        print(f"  - {error}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"依赖方向校验通过（{len(ALLOWED)} 个内部 crate）")

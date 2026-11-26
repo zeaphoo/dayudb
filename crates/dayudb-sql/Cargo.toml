@@ -1,0 +1,16 @@
+[package]
+name = "dayudb-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dayudb-catalog.workspace = true
+dayudb-encoding.workspace = true
+dayudb-storage.workspace = true
+thiserror.workspace = true
+bigdecimal.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

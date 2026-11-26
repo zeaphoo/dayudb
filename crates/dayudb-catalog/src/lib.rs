@@ -1,0 +1,935 @@
+//! Catalog：表、列、约束与索引元数据。元数据以 revisioned 记录存于 `!cat/` 前缀下，
+//! 与用户数据走同一个事务，保证 DDL 与 DML 原子一致。
+
+use dayudb_encoding::{decode_revisioned_version, encode_revisioned, Error as EncodingError};
+use dayudb_storage::{
+    Error as StorageError, ReadTransaction, Result as StorageResult, WriteTransaction,
+};
+
+pub const NAMESPACE: &str = "main";
+pub const DATABASE: &str = "main";
+const TABLE_TYPE: u8 = 1;
+const INDEX_TYPE: u8 = 3;
+const VIEW_TYPE: u8 = 4;
+const SEQUENCE_TYPE: u8 = 5;
+const STATS_TYPE: u8 = 6;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("table already exists: {0}")]
+    TableExists(String),
+    #[error("table not found: {0}")]
+    TableNotFound(String),
+    #[error("index already exists: {0}")]
+    IndexExists(String),
+    #[error("index not found: {0}")]
+    IndexNotFound(String),
+    #[error("view already exists: {0}")]
+    ViewExists(String),
+    #[error("view not found: {0}")]
+    ViewNotFound(String),
+    #[error("sequence already exists: {0}")]
+    SequenceExists(String),
+    #[error("sequence not found: {0}")]
+    SequenceNotFound(String),
+    #[error("corrupted catalog entry: {0}")]
+    Corrupted(String),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Encoding(#[from] EncodingError),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnType {
+    BigInt,
+    Double,
+    Numeric { precision: u8, scale: u8 },
+    Text,
+    Boolean,
+    Date,
+    Time,
+    Timestamp,
+    TimestampTz,
+    Interval,
+    Bytea,
+}
+
+impl ColumnType {
+    #[must_use]
+    pub fn name(self) -> String {
+        match self {
+            ColumnType::BigInt => "BIGINT".into(),
+            ColumnType::Double => "DOUBLE PRECISION".into(),
+            ColumnType::Numeric { precision, scale } => format!("NUMERIC({precision},{scale})"),
+            ColumnType::Text => "TEXT".into(),
+            ColumnType::Boolean => "BOOLEAN".into(),
+            ColumnType::Date => "DATE".into(),
+            ColumnType::Time => "TIME".into(),
+            ColumnType::Timestamp => "TIMESTAMP".into(),
+            ColumnType::TimestampTz => "TIMESTAMPTZ".into(),
+            ColumnType::Interval => "INTERVAL".into(),
+            ColumnType::Bytea => "BYTEA".into(),
+        }
+    }
+
+    fn tag(self) -> u8 {
+        match self {
+            ColumnType::BigInt => 1,
+            ColumnType::Double => 2,
+            ColumnType::Text => 3,
+            ColumnType::Boolean => 4,
+            ColumnType::Numeric { .. } => 5,
+            ColumnType::Date => 6,
+            ColumnType::Time => 7,
+            ColumnType::Timestamp => 8,
+            ColumnType::TimestampTz => 9,
+            ColumnType::Interval => 10,
+            ColumnType::Bytea => 11,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Result<Self> {
+        match tag {
+            1 => Ok(ColumnType::BigInt),
+            2 => Ok(ColumnType::Double),
+            3 => Ok(ColumnType::Text),
+            4 => Ok(ColumnType::Boolean),
+            5 => Ok(ColumnType::Numeric {
+                precision: 38,
+                scale: 9,
+            }),
+            6 => Ok(ColumnType::Date),
+            7 => Ok(ColumnType::Time),
+            8 => Ok(ColumnType::Timestamp),
+            9 => Ok(ColumnType::TimestampTz),
+            10 => Ok(ColumnType::Interval),
+            11 => Ok(ColumnType::Bytea),
+            other => Err(Error::Corrupted(format!("unknown column type {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Column {
+    pub name: String,
+    pub ty: ColumnType,
+    pub not_null: bool,
+    pub default: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniqueConstraint {
+    pub name: String,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckConstraint {
+    pub name: String,
+    /// CHECK 条件的 SQL 文本，由 SQL 层解析后求值。
+    pub expression: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table {
+    pub name: String,
+    pub columns: Vec<Column>,
+    pub primary_key: Vec<String>,
+    pub unique_constraints: Vec<UniqueConstraint>,
+    pub checks: Vec<CheckConstraint>,
+}
+
+impl Table {
+    #[must_use]
+    pub fn column(&self, name: &str) -> Option<(usize, &Column)> {
+        self.columns
+            .iter()
+            .enumerate()
+            .find(|(_, column)| column.name == name)
+    }
+
+    #[must_use]
+    pub fn primary_key_indices(&self) -> Vec<usize> {
+        self.primary_key
+            .iter()
+            .filter_map(|name| self.column(name).map(|(index, _)| index))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn unique_column_groups(&self) -> Vec<(String, Vec<usize>)> {
+        self.unique_constraints
+            .iter()
+            .filter_map(|constraint| {
+                let indices: Option<Vec<usize>> = constraint
+                    .columns
+                    .iter()
+                    .map(|name| self.column(name).map(|(index, _)| index))
+                    .collect();
+                indices.map(|indices| (constraint.name.clone(), indices))
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexColumn {
+    pub name: String,
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Index {
+    pub name: String,
+    pub table: String,
+    pub columns: Vec<IndexColumn>,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sequence {
+    pub name: String,
+    pub start: i64,
+    pub increment: i64,
+    pub min: i64,
+    pub max: i64,
+    pub cycle: bool,
+    pub current: i64,
+    pub called: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnStats {
+    pub null_frac: f64,
+    pub distinct: f64,
+    pub min: Option<Vec<u8>>,
+    pub max: Option<Vec<u8>>,
+    pub avg_width: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableStats {
+    pub row_count: f64,
+    pub total_bytes: f64,
+    pub columns: Vec<ColumnStats>,
+}
+
+fn meta_prefix(kind: &str) -> Vec<u8> {
+    format!("/ns/{NAMESPACE}/db/{DATABASE}/!cat/{kind}/").into_bytes()
+}
+
+#[must_use]
+pub fn table_key(name: &str) -> Vec<u8> {
+    let mut key = meta_prefix("tb");
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+#[must_use]
+pub fn index_key(name: &str) -> Vec<u8> {
+    let mut key = meta_prefix("ix");
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+#[must_use]
+pub fn view_key(name: &str) -> Vec<u8> {
+    let mut key = meta_prefix("vw");
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+#[must_use]
+pub fn sequence_key(name: &str) -> Vec<u8> {
+    format!("/ns/{NAMESPACE}/db/{DATABASE}/!seq/{name}").into_bytes()
+}
+
+#[must_use]
+pub fn stats_key(table: &str) -> Vec<u8> {
+    let mut key = meta_prefix("st");
+    key.extend_from_slice(table.as_bytes());
+    key
+}
+
+pub fn put_stats(tx: &mut dyn WriteTransaction, table: &str, stats: &TableStats) -> Result<()> {
+    tx.set(&stats_key(table), &encode_stats(stats))?;
+    Ok(())
+}
+
+pub fn get_stats(tx: &dyn ReadTransaction, table: &str) -> Result<Option<TableStats>> {
+    let Some(bytes) = tx.get(&stats_key(table))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_stats(&bytes)?))
+}
+
+fn encode_stats(stats: &TableStats) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&stats.row_count.to_bits().to_be_bytes());
+    payload.extend_from_slice(&stats.total_bytes.to_bits().to_be_bytes());
+    payload.extend_from_slice(&(stats.columns.len() as u16).to_be_bytes());
+    for column in &stats.columns {
+        payload.extend_from_slice(&column.null_frac.to_bits().to_be_bytes());
+        payload.extend_from_slice(&column.distinct.to_bits().to_be_bytes());
+        payload.extend_from_slice(&column.avg_width.to_bits().to_be_bytes());
+        for bound in [&column.min, &column.max] {
+            match bound {
+                Some(bytes) => {
+                    payload.push(1);
+                    payload.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                    payload.extend_from_slice(bytes);
+                }
+                None => payload.push(0),
+            }
+        }
+    }
+    encode_revisioned(STATS_TYPE, 1, &payload)
+}
+
+fn decode_stats(bytes: &[u8]) -> Result<TableStats> {
+    let payload = decode_revisioned_version(bytes, STATS_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let row_count = f64::from_bits(cursor.u64()?);
+    let total_bytes = f64::from_bits(cursor.u64()?);
+    let count = cursor.u16()? as usize;
+    let mut columns = Vec::with_capacity(count);
+    for _ in 0..count {
+        let null_frac = f64::from_bits(cursor.u64()?);
+        let distinct = f64::from_bits(cursor.u64()?);
+        let avg_width = f64::from_bits(cursor.u64()?);
+        let min = if cursor.u8()? != 0 {
+            let len = cursor.u32()? as usize;
+            Some(cursor.bytes(len)?.to_vec())
+        } else {
+            None
+        };
+        let max = if cursor.u8()? != 0 {
+            let len = cursor.u32()? as usize;
+            Some(cursor.bytes(len)?.to_vec())
+        } else {
+            None
+        };
+        columns.push(ColumnStats {
+            null_frac,
+            distinct,
+            min,
+            max,
+            avg_width,
+        });
+    }
+    Ok(TableStats {
+        row_count,
+        total_bytes,
+        columns,
+    })
+}
+
+#[must_use]
+pub fn row_prefix(table: &str) -> Vec<u8> {
+    format!("/ns/{NAMESPACE}/db/{DATABASE}/tb/{table}/id/").into_bytes()
+}
+
+#[must_use]
+pub fn row_key(table: &str, encoded_pk: &[u8]) -> Vec<u8> {
+    let mut key = row_prefix(table);
+    key.extend_from_slice(encoded_pk);
+    key
+}
+
+#[must_use]
+pub fn index_data_prefix(index: &str) -> Vec<u8> {
+    format!("/ns/{NAMESPACE}/db/{DATABASE}/ix/{index}/v/").into_bytes()
+}
+
+/// 索引条目：key = 前缀 + 编码列值 + 编码主键；value = 编码主键（便于回表）。
+#[must_use]
+pub fn index_entry_key(index: &str, encoded_values: &[u8], encoded_pk: &[u8]) -> Vec<u8> {
+    let mut key = index_data_prefix(index);
+    key.extend_from_slice(encoded_values);
+    key.extend_from_slice(encoded_pk);
+    key
+}
+
+/// 仅列值前缀，用于唯一性检查与等值查找。
+#[must_use]
+pub fn index_values_prefix(index: &str, encoded_values: &[u8]) -> Vec<u8> {
+    let mut key = index_data_prefix(index);
+    key.extend_from_slice(encoded_values);
+    key
+}
+
+pub fn create_table(tx: &mut dyn WriteTransaction, table: &Table) -> Result<()> {
+    if get_table(tx, &table.name)?.is_some() {
+        return Err(Error::TableExists(table.name.clone()));
+    }
+    tx.set(&table_key(&table.name), &encode_table(table))?;
+    Ok(())
+}
+
+pub fn drop_table(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
+    if get_table(tx, name)?.is_none() {
+        return Ok(false);
+    }
+    tx.delete(&table_key(name))?;
+    Ok(true)
+}
+
+pub fn get_table(tx: &dyn ReadTransaction, name: &str) -> Result<Option<Table>> {
+    let Some(bytes) = tx.get(&table_key(name))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_table(&bytes)?))
+}
+
+pub fn list_tables(tx: &dyn ReadTransaction) -> Result<Vec<Table>> {
+    let mut tables = Vec::new();
+    for pair in tx.scan_prefix(&meta_prefix("tb"))? {
+        let (_, value) = pair?;
+        tables.push(decode_table(&value)?);
+    }
+    Ok(tables)
+}
+
+pub fn create_index(tx: &mut dyn WriteTransaction, index: &Index) -> Result<()> {
+    if get_index(tx, &index.name)?.is_some() {
+        return Err(Error::IndexExists(index.name.clone()));
+    }
+    tx.set(&index_key(&index.name), &encode_index(index))?;
+    Ok(())
+}
+
+pub fn drop_index(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
+    if get_index(tx, name)?.is_none() {
+        return Ok(false);
+    }
+    tx.delete(&index_key(name))?;
+    Ok(true)
+}
+
+pub fn get_index(tx: &dyn ReadTransaction, name: &str) -> Result<Option<Index>> {
+    let Some(bytes) = tx.get(&index_key(name))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_index(&bytes)?))
+}
+
+pub fn list_indexes(tx: &dyn ReadTransaction, table: Option<&str>) -> Result<Vec<Index>> {
+    let mut indexes = Vec::new();
+    for pair in tx.scan_prefix(&meta_prefix("ix"))? {
+        let (_, value) = pair?;
+        let index = decode_index(&value)?;
+        if table.is_none_or(|name| name == index.table) {
+            indexes.push(index);
+        }
+    }
+    Ok(indexes)
+}
+
+// ---------------------------------------------------------------------------
+// 元数据编码
+// ---------------------------------------------------------------------------
+
+fn encode_table(table: &Table) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &table.name);
+    payload.extend_from_slice(&(table.columns.len() as u16).to_be_bytes());
+    for column in &table.columns {
+        push_str(&mut payload, &column.name);
+        payload.push(column.ty.tag());
+        if let ColumnType::Numeric { precision, scale } = column.ty {
+            payload.push(precision);
+            payload.push(scale);
+        }
+        payload.push(u8::from(column.not_null));
+    }
+    payload.extend_from_slice(&(table.primary_key.len() as u16).to_be_bytes());
+    for name in &table.primary_key {
+        push_str(&mut payload, name);
+    }
+    payload.extend_from_slice(&(table.unique_constraints.len() as u16).to_be_bytes());
+    for constraint in &table.unique_constraints {
+        push_str(&mut payload, &constraint.name);
+        payload.extend_from_slice(&(constraint.columns.len() as u16).to_be_bytes());
+        for column in &constraint.columns {
+            push_str(&mut payload, column);
+        }
+    }
+    payload.extend_from_slice(&(table.checks.len() as u16).to_be_bytes());
+    for check in &table.checks {
+        push_str(&mut payload, &check.name);
+        push_str(&mut payload, &check.expression);
+    }
+    let defaults: Vec<(usize, &str)> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| column.default.as_deref().map(|expr| (index, expr)))
+        .collect();
+    payload.extend_from_slice(&(defaults.len() as u16).to_be_bytes());
+    for (index, expression) in defaults {
+        payload.extend_from_slice(&(index as u16).to_be_bytes());
+        push_str(&mut payload, expression);
+    }
+    encode_revisioned(TABLE_TYPE, 3, &payload)
+}
+
+fn decode_table(bytes: &[u8]) -> Result<Table> {
+    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 3)
+        .map_err(|error| Error::Corrupted(error.to_string()))?;
+    let mut cursor = Cursor::new(payload);
+    let name = cursor.string()?;
+    let column_count = cursor.u16()? as usize;
+    let mut columns = Vec::with_capacity(column_count);
+    let mut legacy_unique = Vec::new();
+    for _ in 0..column_count {
+        let column_name = cursor.string()?;
+        let ty = match ColumnType::from_tag(cursor.u8()?)? {
+            ColumnType::Numeric { .. } if version >= 2 => ColumnType::Numeric {
+                precision: cursor.u8()?,
+                scale: cursor.u8()?,
+            },
+            other => other,
+        };
+        let flags = cursor.u8()?;
+        if flags & 0b10 != 0 {
+            legacy_unique.push(column_name.clone());
+        }
+        columns.push(Column {
+            name: column_name,
+            ty,
+            not_null: flags & 0b01 != 0,
+            default: None,
+        });
+    }
+    let pk_count = cursor.u16()? as usize;
+    let mut primary_key = Vec::with_capacity(pk_count);
+    for _ in 0..pk_count {
+        primary_key.push(cursor.string()?);
+    }
+
+    let mut unique_constraints = Vec::new();
+    if version >= 2 {
+        let count = cursor.u16()? as usize;
+        for _ in 0..count {
+            let name = cursor.string()?;
+            let column_count = cursor.u16()? as usize;
+            let mut constraint_columns = Vec::with_capacity(column_count);
+            for _ in 0..column_count {
+                constraint_columns.push(cursor.string()?);
+            }
+            unique_constraints.push(UniqueConstraint {
+                name,
+                columns: constraint_columns,
+            });
+        }
+    }
+    for column in legacy_unique {
+        unique_constraints.push(UniqueConstraint {
+            name: format!("{name}_{column}_key"),
+            columns: vec![column],
+        });
+    }
+
+    let mut checks = Vec::new();
+    if version >= 2 {
+        let count = cursor.u16()? as usize;
+        for _ in 0..count {
+            let name = cursor.string()?;
+            let expression = cursor.string()?;
+            checks.push(CheckConstraint { name, expression });
+        }
+    }
+
+    if version >= 3 {
+        let count = cursor.u16()? as usize;
+        for _ in 0..count {
+            let index = cursor.u16()? as usize;
+            let expression = cursor.string()?;
+            if let Some(column) = columns.get_mut(index) {
+                column.default = Some(expression);
+            }
+        }
+    }
+
+    Ok(Table {
+        name,
+        columns,
+        primary_key,
+        unique_constraints,
+        checks,
+    })
+}
+
+pub fn create_view(tx: &mut dyn WriteTransaction, view: &View) -> Result<()> {
+    if get_view(tx, &view.name)?.is_some() || get_table(tx, &view.name)?.is_some() {
+        return Err(Error::ViewExists(view.name.clone()));
+    }
+    tx.set(&view_key(&view.name), &encode_view(view))?;
+    Ok(())
+}
+
+pub fn replace_view(tx: &mut dyn WriteTransaction, view: &View) -> Result<()> {
+    if get_table(tx, &view.name)?.is_some() {
+        return Err(Error::ViewExists(view.name.clone()));
+    }
+    tx.set(&view_key(&view.name), &encode_view(view))?;
+    Ok(())
+}
+
+pub fn get_view(tx: &dyn ReadTransaction, name: &str) -> Result<Option<View>> {
+    let Some(bytes) = tx.get(&view_key(name))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_view(&bytes)?))
+}
+
+pub fn drop_view(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
+    if get_view(tx, name)?.is_none() {
+        return Ok(false);
+    }
+    tx.delete(&view_key(name))?;
+    Ok(true)
+}
+
+pub fn create_sequence(tx: &mut dyn WriteTransaction, sequence: &Sequence) -> Result<()> {
+    if get_sequence(tx, &sequence.name)?.is_some() {
+        return Err(Error::SequenceExists(sequence.name.clone()));
+    }
+    put_sequence(tx, sequence)
+}
+
+pub fn get_sequence(tx: &dyn ReadTransaction, name: &str) -> Result<Option<Sequence>> {
+    let Some(bytes) = tx.get(&sequence_key(name))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_sequence(&bytes)?))
+}
+
+pub fn put_sequence(tx: &mut dyn WriteTransaction, sequence: &Sequence) -> Result<()> {
+    tx.set(&sequence_key(&sequence.name), &encode_sequence(sequence))?;
+    Ok(())
+}
+
+pub fn drop_sequence(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
+    if get_sequence(tx, name)?.is_none() {
+        return Ok(false);
+    }
+    tx.delete(&sequence_key(name))?;
+    Ok(true)
+}
+
+fn encode_view(view: &View) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &view.name);
+    payload.extend_from_slice(&(view.columns.len() as u16).to_be_bytes());
+    for column in &view.columns {
+        push_str(&mut payload, column);
+    }
+    push_str(&mut payload, &view.sql);
+    encode_revisioned(VIEW_TYPE, 1, &payload)
+}
+
+fn decode_view(bytes: &[u8]) -> Result<View> {
+    let payload = decode_revisioned_version(bytes, VIEW_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let name = cursor.string()?;
+    let count = cursor.u16()? as usize;
+    let mut columns = Vec::with_capacity(count);
+    for _ in 0..count {
+        columns.push(cursor.string()?);
+    }
+    let sql = cursor.string()?;
+    Ok(View { name, columns, sql })
+}
+
+fn encode_sequence(sequence: &Sequence) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(60);
+    push_str(&mut payload, &sequence.name);
+    payload.extend_from_slice(&sequence.start.to_be_bytes());
+    payload.extend_from_slice(&sequence.increment.to_be_bytes());
+    payload.extend_from_slice(&sequence.min.to_be_bytes());
+    payload.extend_from_slice(&sequence.max.to_be_bytes());
+    payload.push(u8::from(sequence.cycle));
+    payload.push(u8::from(sequence.called));
+    payload.extend_from_slice(&sequence.current.to_be_bytes());
+    encode_revisioned(SEQUENCE_TYPE, 1, &payload)
+}
+
+fn decode_sequence(bytes: &[u8]) -> Result<Sequence> {
+    let payload = decode_revisioned_version(bytes, SEQUENCE_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let name = cursor.string()?;
+    let start = cursor.i64()?;
+    let increment = cursor.i64()?;
+    let min = cursor.i64()?;
+    let max = cursor.i64()?;
+    let cycle = cursor.u8()? != 0;
+    let called = cursor.u8()? != 0;
+    let current = cursor.i64()?;
+    Ok(Sequence {
+        name,
+        start,
+        increment,
+        min,
+        max,
+        cycle,
+        current,
+        called,
+    })
+}
+
+fn encode_index(index: &Index) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &index.name);
+    push_str(&mut payload, &index.table);
+    payload.push(u8::from(index.unique));
+    payload.extend_from_slice(&(index.columns.len() as u16).to_be_bytes());
+    for column in &index.columns {
+        push_str(&mut payload, &column.name);
+        payload.push(u8::from(column.desc));
+    }
+    encode_revisioned(INDEX_TYPE, 1, &payload)
+}
+
+fn decode_index(bytes: &[u8]) -> Result<Index> {
+    let payload = decode_revisioned_version(bytes, INDEX_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let name = cursor.string()?;
+    let table = cursor.string()?;
+    let unique = cursor.u8()? != 0;
+    let count = cursor.u16()? as usize;
+    let mut columns = Vec::with_capacity(count);
+    for _ in 0..count {
+        columns.push(IndexColumn {
+            name: cursor.string()?,
+            desc: cursor.u8()? != 0,
+        });
+    }
+    Ok(Index {
+        name,
+        table,
+        columns,
+        unique,
+    })
+}
+
+fn push_str(out: &mut Vec<u8>, value: &str) {
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value.as_bytes());
+}
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.bytes(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        let bytes = self.bytes(4)?;
+        Ok(u32::from_be_bytes(
+            bytes.try_into().expect("length checked"),
+        ))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        let bytes = self.bytes(8)?;
+        Ok(u64::from_be_bytes(
+            bytes.try_into().expect("length checked"),
+        ))
+    }
+
+    fn i64(&mut self) -> Result<i64> {
+        let bytes = self.bytes(8)?;
+        Ok(i64::from_be_bytes(
+            bytes.try_into().expect("length checked"),
+        ))
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        let bytes = self.bytes(2)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| Error::Corrupted("catalog length overflow".into()))?;
+        if end > self.buf.len() {
+            return Err(Error::Corrupted(format!(
+                "catalog entry truncated: need {len} bytes"
+            )));
+        }
+        let out = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn string(&mut self) -> Result<String> {
+        let len = self.u16()? as usize;
+        let bytes = self.bytes(len)?;
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| Error::Corrupted("catalog string is not valid UTF-8".into()))
+    }
+}
+
+/// 把存储结果映射为 catalog 结果，供上层简化 `?`。
+pub fn map_storage<T>(result: StorageResult<T>) -> Result<T> {
+    result.map_err(Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dayudb_storage::{Engine, MemoryEngine};
+
+    fn sample_table() -> Table {
+        Table {
+            name: "users".into(),
+            columns: vec![
+                Column {
+                    name: "id".into(),
+                    ty: ColumnType::BigInt,
+                    not_null: true,
+                    default: None,
+                },
+                Column {
+                    name: "name".into(),
+                    ty: ColumnType::Text,
+                    not_null: true,
+                    default: None,
+                },
+                Column {
+                    name: "amount".into(),
+                    ty: ColumnType::Numeric {
+                        precision: 10,
+                        scale: 2,
+                    },
+                    not_null: false,
+                    default: Some("0".into()),
+                },
+            ],
+            primary_key: vec!["id".into()],
+            unique_constraints: vec![UniqueConstraint {
+                name: "users_name_key".into(),
+                columns: vec!["name".into()],
+            }],
+            checks: vec![CheckConstraint {
+                name: "users_amount_check".into(),
+                expression: "amount >= 0".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn create_get_list_in_same_tx() {
+        let engine = MemoryEngine::new();
+        let mut tx = engine.begin_write().unwrap();
+        create_table(&mut *tx, &sample_table()).unwrap();
+
+        let found = get_table(tx.as_read(), "users").unwrap().unwrap();
+        assert_eq!(found, sample_table());
+        assert_eq!(list_tables(tx.as_read()).unwrap().len(), 1);
+
+        let read = engine.begin_read().unwrap();
+        assert!(get_table(&*read, "users").unwrap().is_none());
+        tx.commit().unwrap();
+
+        let read = engine.begin_read().unwrap();
+        assert!(get_table(&*read, "users").unwrap().is_some());
+    }
+
+    #[test]
+    fn duplicate_table_is_error() {
+        let engine = MemoryEngine::new();
+        let mut tx = engine.begin_write().unwrap();
+        create_table(&mut *tx, &sample_table()).unwrap();
+        assert!(matches!(
+            create_table(&mut *tx, &sample_table()),
+            Err(Error::TableExists(_))
+        ));
+    }
+
+    #[test]
+    fn drop_table_removes_metadata() {
+        let engine = MemoryEngine::new();
+        let mut tx = engine.begin_write().unwrap();
+        create_table(&mut *tx, &sample_table()).unwrap();
+        assert!(drop_table(&mut *tx, "users").unwrap());
+        assert!(get_table(tx.as_read(), "users").unwrap().is_none());
+        assert!(!drop_table(&mut *tx, "users").unwrap());
+    }
+
+    #[test]
+    fn index_roundtrip_and_listing() {
+        let engine = MemoryEngine::new();
+        let mut tx = engine.begin_write().unwrap();
+        let index = Index {
+            name: "idx".into(),
+            table: "users".into(),
+            columns: vec![
+                IndexColumn {
+                    name: "name".into(),
+                    desc: false,
+                },
+                IndexColumn {
+                    name: "id".into(),
+                    desc: true,
+                },
+            ],
+            unique: true,
+        };
+        create_index(&mut *tx, &index).unwrap();
+        assert_eq!(get_index(tx.as_read(), "idx").unwrap().unwrap(), index);
+        assert_eq!(list_indexes(tx.as_read(), Some("users")).unwrap().len(), 1);
+        assert!(list_indexes(tx.as_read(), Some("other"))
+            .unwrap()
+            .is_empty());
+        drop_index(&mut *tx, "idx").unwrap();
+        assert!(get_index(tx.as_read(), "idx").unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_v1_table_is_readable() {
+        // 模拟 M0 编码：flags bit1 = unique，无约束/检查段。
+        let mut payload = Vec::new();
+        push_str(&mut payload, "old");
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        push_str(&mut payload, "id");
+        payload.push(1);
+        payload.push(0b01);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        push_str(&mut payload, "id");
+        let bytes = encode_revisioned(TABLE_TYPE, 1, &payload);
+        let table = decode_table(&bytes).unwrap();
+        assert_eq!(table.name, "old");
+        assert!(table.unique_constraints.is_empty());
+        assert!(table.checks.is_empty());
+    }
+}

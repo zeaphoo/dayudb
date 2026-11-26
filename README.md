@@ -1,0 +1,112 @@
+# dayudb（大鱼数据库）
+
+纯 Rust 编写的单机关系型数据库。目标能力对标 PostgreSQL，部分企业特性参考 Oracle；
+提供**嵌入式库**与**独立服务端**两种形态，共用同一套内核。
+
+> 当前状态：M4 pgwire 服务端核心。已完成启动握手、简单/扩展查询、错误与事务状态；
+> SCRAM/TLS、`COPY`、`pg_catalog` 完整兼容在 M4b（见 `PLAN.md` 与 `openspec/`）。
+
+## 能力（M4）
+
+- 存储：Fjall（纯 Rust LSM），revisioned 磁盘格式，目录独占锁，`kill -9` 后已提交事务可恢复。
+- 类型：`BIGINT`、`DOUBLE PRECISION`、`NUMERIC(p,s)`、`TEXT`、`BOOLEAN`、`DATE`、`TIME`、
+  `TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL`、`BYTEA`、`NULL`；`CAST` 与三值逻辑。
+- SQL：`CREATE/DROP TABLE`、`CREATE/DROP [UNIQUE] INDEX`、`INSERT`、`SELECT`
+  （`WHERE` / `ORDER BY` / `LIMIT` / `OFFSET` / `FOR UPDATE` / `FOR SHARE`）、`UPDATE`、`DELETE`、
+  `BEGIN [ISOLATION LEVEL ...]`、`COMMIT`、`ROLLBACK`、`SAVEPOINT` / `ROLLBACK TO` / `RELEASE`、
+  `EXPLAIN`、位置参数 `$1`。
+- 约束：主键（含复合）、`NOT NULL`、`UNIQUE`（含复合）、`CHECK`。
+- 关系查询：`INNER/LEFT/RIGHT/FULL/CROSS JOIN`、`ON/USING`、表别名、多表 FROM、
+  `COUNT/SUM/AVG/MIN/MAX`、`GROUP BY`、`HAVING`、`DISTINCT`、标量/`IN`/`EXISTS`/相关子查询、派生表、
+  `UNION/INTERSECT/EXCEPT [ALL]`。
+- 模式对象：`CREATE/DROP VIEW`、`CREATE/DROP SEQUENCE`、`nextval`/`currval`/`setval`、列 `DEFAULT`。
+- 优化器：`ANALYZE` 统计信息、选择率与代价模型、代价化索引选择、`EXPLAIN` 估算、
+  `EXPLAIN ANALYZE` 实际行数/耗时、会话级计划缓存（DDL/ANALYZE 失效）。
+- 服务端：`dayudb-server`，pgwire v3 启动、trust 或 SCRAM-SHA-256 认证、简单查询、扩展查询
+  （Parse/Bind/Describe/Execute/Sync/Close）、SQLSTATE 错误、I/T/E 事务状态；
+  提供 `version()`、`current_database()`、`current_schema()`、`pg_backend_pid()` 与 `pg_catalog.pg_tables` 基础视图。
+- 索引：复合索引、`ASC`/`DESC`、唯一索引、规则化索引选择。
+- 事务：`READ COMMITTED`（默认）、`REPEATABLE READ`、行级锁、死锁检测（`40P01`）、锁超时（`55P03`）。
+- 接口：Rust 嵌入式 API；`dayudb` CLI（REPL + `-c` 非交互）。
+
+M4 明确不支持：SCRAM/TLS、`COPY`、`pg_catalog`/`information_schema` 兼容视图、
+psql `\d`/`\dt`、取消键、二进制参数、连接池；窗口函数/CTE/外键/物化视图仍待后续；
+复制与分布式仍不做。
+
+## 构建与测试
+
+```bash
+cargo build --release
+cargo test --workspace
+./scripts/ci          # fmt + 依赖方向 + clippy + test + openspec 校验
+```
+
+## 嵌入式使用
+
+```rust
+use dayudb::{Database, Value};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open("./data")?;
+    let mut conn = db.connect();
+
+    conn.execute(
+        "CREATE TABLE fish (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
+        &[],
+    )?;
+    conn.execute(
+        "INSERT INTO fish (id, name) VALUES ($1, $2)",
+        &[Value::BigInt(1), Value::Text("大鱼".into())],
+    )?;
+
+    let result = conn.query("SELECT id, name FROM fish ORDER BY id", &[])?;
+    for row in result.rows {
+        println!("{row:?}");
+    }
+    Ok(())
+}
+```
+
+## 服务端
+
+```bash
+# trust 模式（默认，仅本地/可信网络）
+cargo run -p dayudb-server -- --data ./data --listen 127.0.0.1:7890
+
+# SCRAM-SHA-256 模式
+cargo run -p dayudb-server -- --data ./data --listen 127.0.0.1:7890 \
+  --user fish --password secret
+
+psql "host=127.0.0.1 port=7890 user=test dbname=test" \
+  -c "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT);" \
+  -c "INSERT INTO t VALUES (1, 'fish');" \
+  -c "SELECT * FROM t;"
+```
+
+未提供 `--password` 时为 trust 认证；提供后启用 SCRAM-SHA-256。
+服务端支持 SIGINT/SIGTERM 停止接受新连接。M4b 仍无 TLS，口令握手可能被嗅探，只用于可信网络。
+
+## 命令行
+
+```bash
+# 非交互：执行一条 SQL
+dayudb ./data -c "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)"
+dayudb ./data -c "INSERT INTO t VALUES (1, 'alice'), (2, NULL)"
+dayudb ./data -c "SELECT id, name FROM t ORDER BY id"
+
+# 交互式 REPL（\q 退出，\? 帮助）
+dayudb ./data
+```
+
+非交互模式输出 TSV，NULL 显示为 `\N`；SQL 错误写 stderr 并以非零码退出。
+
+## 设计文档
+
+- `PLAN.md`：项目定位、能力矩阵与 M0–M7 里程碑。
+- `openspec/changes/bootstrap-dayudb/`：M0 的 proposal / design / tasks / specs。
+- `docs/architecture.md`：crate 分层与请求路径。
+- `docs/storage-format.md`：key 布局与磁盘编码。
+
+## 许可
+
+MIT OR Apache-2.0。

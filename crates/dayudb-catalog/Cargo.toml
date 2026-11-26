@@ -1,0 +1,10 @@
+[package]
+name = "dayudb-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dayudb-encoding.workspace = true
+dayudb-storage.workspace = true
+thiserror.workspace = true

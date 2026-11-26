@@ -1,0 +1,566 @@
+use std::cmp::Ordering;
+use std::str::FromStr;
+
+use bigdecimal::{BigDecimal, RoundingMode};
+use dayudb_catalog::ColumnType;
+use time::macros::format_description;
+use time::{Date, Month, Time};
+
+use crate::{Error, Result};
+
+/// SQL 运行时值。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    BigInt(i64),
+    Double(f64),
+    Numeric(BigDecimal),
+    Text(String),
+    Boolean(bool),
+    Date(i32),
+    Time(i64),
+    Timestamp(i64),
+    TimestampTz(i64),
+    Interval { months: i32, days: i32, micros: i64 },
+    Bytea(Vec<u8>),
+}
+
+impl Value {
+    #[must_use]
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Null => "NULL",
+            Value::BigInt(_) => "BIGINT",
+            Value::Double(_) => "DOUBLE PRECISION",
+            Value::Numeric(_) => "NUMERIC",
+            Value::Text(_) => "TEXT",
+            Value::Boolean(_) => "BOOLEAN",
+            Value::Date(_) => "DATE",
+            Value::Time(_) => "TIME",
+            Value::Timestamp(_) => "TIMESTAMP",
+            Value::TimestampTz(_) => "TIMESTAMPTZ",
+            Value::Interval { .. } => "INTERVAL",
+            Value::Bytea(_) => "BYTEA",
+        }
+    }
+
+    #[must_use]
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    #[must_use]
+    pub fn truth(&self) -> Option<bool> {
+        match self {
+            Value::Null => None,
+            Value::Boolean(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// 行编码中的单列内容：类型标记 + 负载。
+    #[must_use]
+    pub fn encode_cell(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        match self {
+            Value::Null => return None,
+            Value::BigInt(value) => {
+                out.push(1);
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            Value::Double(value) => {
+                out.push(2);
+                out.extend_from_slice(&value.to_bits().to_be_bytes());
+            }
+            Value::Text(value) => {
+                out.push(3);
+                out.extend_from_slice(value.as_bytes());
+            }
+            Value::Boolean(value) => {
+                out.push(4);
+                out.push(u8::from(*value));
+            }
+            Value::Numeric(value) => {
+                out.push(5);
+                out.extend_from_slice(value.to_string().as_bytes());
+            }
+            Value::Date(value) => {
+                out.push(6);
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            Value::Time(value) | Value::Timestamp(value) | Value::TimestampTz(value) => {
+                out.push(match self {
+                    Value::Time(_) => 7,
+                    Value::Timestamp(_) => 8,
+                    _ => 9,
+                });
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            Value::Interval {
+                months,
+                days,
+                micros,
+            } => {
+                out.push(10);
+                out.extend_from_slice(&months.to_be_bytes());
+                out.extend_from_slice(&days.to_be_bytes());
+                out.extend_from_slice(&micros.to_be_bytes());
+            }
+            Value::Bytea(value) => {
+                out.push(11);
+                out.extend_from_slice(value);
+            }
+        }
+        Some(out)
+    }
+
+    pub fn decode_cell(ty: ColumnType, bytes: &[u8]) -> Result<Self> {
+        let Some((&tag, payload)) = bytes.split_first() else {
+            return Err(Error::internal("empty row cell"));
+        };
+        let expected = match ty {
+            ColumnType::BigInt => 1,
+            ColumnType::Double => 2,
+            ColumnType::Text => 3,
+            ColumnType::Boolean => 4,
+            ColumnType::Numeric { .. } => 5,
+            ColumnType::Date => 6,
+            ColumnType::Time => 7,
+            ColumnType::Timestamp => 8,
+            ColumnType::TimestampTz => 9,
+            ColumnType::Interval => 10,
+            ColumnType::Bytea => 11,
+        };
+        if tag != expected {
+            return Err(Error::internal(format!(
+                "row cell type mismatch: expected {}, got tag {tag}",
+                ty.name()
+            )));
+        }
+        match ty {
+            ColumnType::BigInt if payload.len() == 8 => Ok(Value::BigInt(i64::from_be_bytes(
+                payload.try_into().expect("length checked"),
+            ))),
+            ColumnType::Double if payload.len() == 8 => Ok(Value::Double(f64::from_bits(
+                u64::from_be_bytes(payload.try_into().expect("length checked")),
+            ))),
+            ColumnType::Text => String::from_utf8(payload.to_vec())
+                .map(Value::Text)
+                .map_err(|_| Error::internal("text cell is not valid UTF-8")),
+            ColumnType::Boolean if payload.len() == 1 => Ok(Value::Boolean(payload[0] != 0)),
+            ColumnType::Numeric { .. } => {
+                let text = std::str::from_utf8(payload)
+                    .map_err(|_| Error::internal("numeric cell is not valid UTF-8"))?;
+                BigDecimal::from_str(text)
+                    .map(Value::Numeric)
+                    .map_err(|_| Error::internal("numeric cell is invalid"))
+            }
+            ColumnType::Date if payload.len() == 4 => Ok(Value::Date(i32::from_be_bytes(
+                payload.try_into().expect("length checked"),
+            ))),
+            ColumnType::Time if payload.len() == 8 => Ok(Value::Time(i64::from_be_bytes(
+                payload.try_into().expect("length checked"),
+            ))),
+            ColumnType::Timestamp if payload.len() == 8 => Ok(Value::Timestamp(
+                i64::from_be_bytes(payload.try_into().expect("length checked")),
+            )),
+            ColumnType::TimestampTz if payload.len() == 8 => Ok(Value::TimestampTz(
+                i64::from_be_bytes(payload.try_into().expect("length checked")),
+            )),
+            ColumnType::Interval if payload.len() == 16 => {
+                let months = i32::from_be_bytes(payload[0..4].try_into().expect("length checked"));
+                let days = i32::from_be_bytes(payload[4..8].try_into().expect("length checked"));
+                let micros = i64::from_be_bytes(payload[8..16].try_into().expect("length checked"));
+                Ok(Value::Interval {
+                    months,
+                    days,
+                    micros,
+                })
+            }
+            ColumnType::Bytea => Ok(Value::Bytea(payload.to_vec())),
+            _ => Err(Error::internal(format!(
+                "row cell length mismatch for {}",
+                ty.name()
+            ))),
+        }
+    }
+
+    /// SQL 比较：NULL 返回 None；数值之间允许 BIGINT/DOUBLE/NUMERIC 跨类型比较。
+    #[must_use]
+    pub fn compare(&self, other: &Value) -> Option<Ordering> {
+        match (self, other) {
+            (Value::Null, _) | (_, Value::Null) => None,
+            (Value::BigInt(a), Value::BigInt(b)) => Some(a.cmp(b)),
+            (Value::Double(a), Value::Double(b)) => Some(a.total_cmp(b)),
+            (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+            (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
+            (Value::Date(a), Value::Date(b)) => Some(a.cmp(b)),
+            (Value::Time(a), Value::Time(b)) => Some(a.cmp(b)),
+            (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
+            (Value::TimestampTz(a), Value::TimestampTz(b)) => Some(a.cmp(b)),
+            (Value::Bytea(a), Value::Bytea(b)) => Some(a.cmp(b)),
+            (Value::Interval { .. }, Value::Interval { .. }) => None,
+            _ => {
+                let (a, b) = (numeric_value(self)?, numeric_value(other)?);
+                Some(a.cmp(&b))
+            }
+        }
+    }
+
+    /// 排序用全序：NULL 永远最小。
+    #[must_use]
+    pub fn total_cmp_for_sort(&self, other: &Value) -> Ordering {
+        match (self, other) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => Ordering::Less,
+            (_, Value::Null) => Ordering::Greater,
+            _ => self.compare(other).unwrap_or(Ordering::Equal),
+        }
+    }
+
+    #[must_use]
+    pub fn format(&self) -> String {
+        match self {
+            Value::Null => "NULL".into(),
+            Value::BigInt(value) => value.to_string(),
+            Value::Double(value) => {
+                if value.fract() == 0.0 && value.is_finite() {
+                    format!("{value:.1}")
+                } else {
+                    value.to_string()
+                }
+            }
+            Value::Numeric(value) => value.to_string(),
+            Value::Text(value) => value.clone(),
+            Value::Boolean(value) => if *value { "t" } else { "f" }.into(),
+            Value::Date(days) => format_date(*days),
+            Value::Time(micros) => format_time(*micros),
+            Value::Timestamp(micros) | Value::TimestampTz(micros) => format_timestamp(*micros),
+            Value::Interval {
+                months,
+                days,
+                micros,
+            } => format_interval(*months, *days, *micros),
+            Value::Bytea(bytes) => format_bytea(bytes),
+        }
+    }
+}
+
+fn numeric_value(value: &Value) -> Option<BigDecimal> {
+    match value {
+        Value::BigInt(value) => Some(BigDecimal::from(*value)),
+        Value::Double(value) => BigDecimal::from_str(&value.to_string()).ok(),
+        Value::Numeric(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// 按 NUMERIC(p,s) 做校验、舍入与补零。
+pub fn coerce_numeric(value: &Value, precision: u8, scale: u8) -> Result<BigDecimal> {
+    let raw = match value {
+        Value::BigInt(value) => BigDecimal::from(*value),
+        Value::Numeric(value) => value.clone(),
+        Value::Double(value) => BigDecimal::from_str(&value.to_string())
+            .map_err(|_| Error::sql("22P02", "invalid numeric value"))?,
+        Value::Text(value) => BigDecimal::from_str(value).map_err(|_| {
+            Error::sql(
+                "22P02",
+                format!("invalid input syntax for type numeric: {value}"),
+            )
+        })?,
+        other => {
+            return Err(Error::sql(
+                "42804",
+                format!("cannot cast {} to numeric", other.type_name()),
+            ))
+        }
+    };
+    let rounded = raw.with_scale_round(scale as i64, RoundingMode::HalfUp);
+    let text = rounded.abs().to_string();
+    let integer_digits = text
+        .split('.')
+        .next()
+        .unwrap_or("0")
+        .trim_start_matches('0')
+        .len();
+    if integer_digits > (precision as usize).saturating_sub(scale as usize) {
+        return Err(Error::sql(
+            "22003",
+            format!("numeric field overflow for NUMERIC({precision},{scale})"),
+        ));
+    }
+    Ok(rounded.with_scale(scale as i64))
+}
+
+// ---------------------------------------------------------------------------
+// 日期时间辅助
+// ---------------------------------------------------------------------------
+
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+const EPOCH_JULIAN: i64 = 2_440_588;
+
+fn days_to_date(days: i32) -> Result<Date> {
+    Date::from_julian_day(EPOCH_JULIAN as i32 + days)
+        .map_err(|_| Error::sql("22008", "date out of range"))
+}
+
+pub fn parse_date(text: &str) -> Result<i32> {
+    let date =
+        Date::parse(text.trim(), &format_description!("[year]-[month]-[day]")).map_err(|_| {
+            Error::sql(
+                "22007",
+                format!("invalid input syntax for type date: {text}"),
+            )
+        })?;
+    Ok(date.to_julian_day() - EPOCH_JULIAN as i32)
+}
+
+pub fn parse_time(text: &str) -> Result<i64> {
+    let (base, fraction) = split_fraction(text.trim());
+    let time =
+        Time::parse(base, &format_description!("[hour]:[minute]:[second]")).map_err(|_| {
+            Error::sql(
+                "22007",
+                format!("invalid input syntax for type time: {text}"),
+            )
+        })?;
+    let micros = time.hour() as i64 * 3_600_000_000
+        + time.minute() as i64 * 60_000_000
+        + time.second() as i64 * 1_000_000
+        + fraction;
+    if !(0..MICROS_PER_DAY).contains(&micros) {
+        return Err(Error::sql("22008", "time out of range"));
+    }
+    Ok(micros)
+}
+
+pub fn parse_timestamp(text: &str) -> Result<i64> {
+    let text = text.trim();
+    let (date_part, time_part) = text
+        .split_once(' ')
+        .or_else(|| text.split_once('T'))
+        .ok_or_else(|| Error::sql("22007", format!("invalid timestamp: {text}")))?;
+    let days = parse_date(date_part)? as i64;
+    let micros = parse_time(time_part)?;
+    Ok(days * MICROS_PER_DAY + micros)
+}
+
+pub fn parse_interval(text: &str) -> Result<Value> {
+    let mut months = 0i32;
+    let mut days = 0i32;
+    let mut micros = 0i64;
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    let mut index = 0;
+    while index < parts.len() {
+        let part = parts[index];
+        if part.contains(':') {
+            micros += parse_clock(part)?;
+            index += 1;
+            continue;
+        }
+        let amount: i64 = part
+            .parse()
+            .map_err(|_| Error::sql("22007", format!("invalid interval: {text}")))?;
+        let unit = parts
+            .get(index + 1)
+            .ok_or_else(|| Error::sql("22007", format!("missing interval unit after {part}")))?;
+        match unit.to_ascii_lowercase().trim_end_matches('s') {
+            "year" => months += (amount * 12) as i32,
+            "month" | "mon" => months += amount as i32,
+            "day" => days += amount as i32,
+            "hour" => micros += amount * 3_600_000_000,
+            "minute" | "min" => micros += amount * 60_000_000,
+            "second" | "sec" => micros += amount * 1_000_000,
+            other => {
+                return Err(Error::sql(
+                    "22007",
+                    format!("unsupported interval unit: {other}"),
+                ))
+            }
+        }
+        index += 2;
+    }
+    Ok(Value::Interval {
+        months,
+        days,
+        micros,
+    })
+}
+
+fn parse_clock(text: &str) -> Result<i64> {
+    let mut pieces = text.split(':');
+    let hours: i64 = pieces
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| Error::sql("22007", "invalid interval clock"))?;
+    let minutes: i64 = pieces
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| Error::sql("22007", "invalid interval clock"))?;
+    let seconds_text = pieces
+        .next()
+        .ok_or_else(|| Error::sql("22007", "invalid interval clock"))?;
+    let (second_text, fraction) = split_fraction(seconds_text);
+    let seconds: i64 = second_text
+        .parse()
+        .map_err(|_| Error::sql("22007", "invalid interval clock"))?;
+    Ok(hours * 3_600_000_000 + minutes * 60_000_000 + seconds * 1_000_000 + fraction)
+}
+
+fn split_fraction(text: &str) -> (&str, i64) {
+    match text.split_once('.') {
+        Some((base, fraction)) => {
+            let mut digits = fraction.chars().take(6).collect::<String>();
+            while digits.len() < 6 {
+                digits.push('0');
+            }
+            (base, digits.parse().unwrap_or(0))
+        }
+        None => (text, 0),
+    }
+}
+
+pub fn add_interval(timestamp: i64, months: i32, days: i32, micros: i64) -> Result<i64> {
+    let day = timestamp.div_euclid(MICROS_PER_DAY) as i32;
+    let time = timestamp.rem_euclid(MICROS_PER_DAY);
+    let date = days_to_date(day)?;
+    let total_months = date.year() * 12 + (date.month() as i32 - 1) + months;
+    let year = total_months.div_euclid(12);
+    let month = Month::try_from((total_months.rem_euclid(12) + 1) as u8)
+        .map_err(|_| Error::sql("22008", "timestamp out of range"))?;
+    let mut day_of_month = date.day();
+    while day_of_month > 1 && Date::from_calendar_date(year, month, day_of_month).is_err() {
+        day_of_month -= 1;
+    }
+    let new_date = Date::from_calendar_date(year, month, day_of_month)
+        .map_err(|_| Error::sql("22008", "timestamp out of range"))?;
+    let new_days = (new_date.to_julian_day() - EPOCH_JULIAN as i32) as i64 + days as i64;
+    Ok(new_days * MICROS_PER_DAY + time + micros)
+}
+
+fn format_date(days: i32) -> String {
+    days_to_date(days)
+        .map(|date| {
+            date.format(&format_description!("[year]-[month]-[day]"))
+                .unwrap_or_else(|_| days.to_string())
+        })
+        .unwrap_or_else(|_| days.to_string())
+}
+
+fn format_time(micros: i64) -> String {
+    let micros = micros.rem_euclid(MICROS_PER_DAY);
+    let hours = micros / 3_600_000_000;
+    let minutes = (micros % 3_600_000_000) / 60_000_000;
+    let seconds = (micros % 60_000_000) / 1_000_000;
+    let fraction = micros % 1_000_000;
+    if fraction == 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{hours:02}:{minutes:02}:{seconds:02}.{fraction:06}")
+    }
+}
+
+fn format_timestamp(micros: i64) -> String {
+    let days = micros.div_euclid(MICROS_PER_DAY) as i32;
+    let time = micros.rem_euclid(MICROS_PER_DAY);
+    format!("{} {}", format_date(days), format_time(time))
+}
+
+fn format_interval(months: i32, days: i32, micros: i64) -> String {
+    let hours = micros / 3_600_000_000;
+    let minutes = (micros % 3_600_000_000) / 60_000_000;
+    let seconds = (micros % 60_000_000) / 1_000_000;
+    format!("{months} mons {days} days {hours:02}:{minutes:02}:{seconds:02}")
+}
+
+fn format_bytea(bytes: &[u8]) -> String {
+    let mut out = String::from("\\x");
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+pub fn parse_bytea(text: &str) -> Result<Vec<u8>> {
+    let text = text.trim();
+    let Some(hex) = text.strip_prefix("\\x") else {
+        return Err(Error::sql(
+            "22P02",
+            format!("invalid input syntax for type bytea: {text}"),
+        ));
+    };
+    if hex.len() % 2 != 0 {
+        return Err(Error::sql("22P02", "bytea hex length must be even"));
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for chunk in hex.as_bytes().chunks(2) {
+        let value = std::str::from_utf8(chunk)
+            .ok()
+            .and_then(|part| u8::from_str_radix(part, 16).ok())
+            .ok_or_else(|| Error::sql("22P02", "invalid bytea hex"))?;
+        bytes.push(value);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_type_mismatch_is_error() {
+        let cell = Value::BigInt(1).encode_cell().unwrap();
+        assert!(Value::decode_cell(ColumnType::Text, &cell).is_err());
+        assert!(Value::decode_cell(ColumnType::BigInt, &[9, 0]).is_err());
+    }
+
+    #[test]
+    fn null_sorts_first_and_truth_is_three_valued() {
+        assert_eq!(
+            Value::Null.total_cmp_for_sort(&Value::BigInt(0)),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(Value::Null.truth(), None);
+        assert_eq!(Value::Boolean(true).truth(), Some(true));
+    }
+
+    #[test]
+    fn numeric_comparison_crosses_types() {
+        assert_eq!(
+            Value::BigInt(2).compare(&Value::Double(2.5)),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert_eq!(Value::Text("a".into()).compare(&Value::BigInt(1)), None);
+    }
+
+    #[test]
+    fn temporal_roundtrip() {
+        let days = parse_date("2026-01-02").unwrap();
+        assert_eq!(format_date(days), "2026-01-02");
+        let micros = parse_timestamp("2026-01-02 03:04:05.123456").unwrap();
+        assert_eq!(format_timestamp(micros), "2026-01-02 03:04:05.123456");
+        let interval = parse_interval("1 year 2 mons 3 days 04:05:06").unwrap();
+        assert_eq!(
+            interval,
+            Value::Interval {
+                months: 14,
+                days: 3,
+                micros: 14_706_000_000
+            }
+        );
+    }
+
+    #[test]
+    fn numeric_coercion_rounds_and_checks_overflow() {
+        let value = coerce_numeric(&Value::Numeric("1234.567".parse().unwrap()), 6, 2).unwrap();
+        assert_eq!(value.to_string(), "1234.57");
+        assert!(coerce_numeric(&Value::Numeric("1234.56".parse().unwrap()), 4, 2).is_err());
+    }
+
+    #[test]
+    fn bytea_roundtrip() {
+        let bytes = parse_bytea("\\x00ff10").unwrap();
+        assert_eq!(bytes, vec![0, 255, 16]);
+        assert_eq!(format_bytea(&bytes), "\\x00ff10");
+    }
+}

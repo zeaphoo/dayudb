@@ -1,0 +1,15 @@
+[package]
+name = "dayudb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dayudb-catalog.workspace = true
+dayudb-sql.workspace = true
+dayudb-storage.workspace = true
+dayudb-storage-fjall.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

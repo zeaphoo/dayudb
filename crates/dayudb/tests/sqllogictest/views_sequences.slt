@@ -1,0 +1,40 @@
+statement ok
+CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT DEFAULT 'anonymous')
+
+statement ok
+INSERT INTO users (id) VALUES (1), (2)
+
+statement ok
+CREATE VIEW named AS SELECT id, name FROM users WHERE name <> 'anonymous'
+
+query
+SELECT * FROM named ORDER BY id
+----
+
+statement ok
+CREATE SEQUENCE s START WITH 100 INCREMENT BY 10
+
+query
+SELECT nextval('s'), nextval('s')
+----
+100	110
+
+query
+SELECT currval('s')
+----
+110
+
+statement ok
+CREATE TABLE items (id BIGINT DEFAULT nextval('s') PRIMARY KEY, label TEXT)
+
+statement ok
+INSERT INTO items (label) VALUES ('a')
+
+statement ok
+INSERT INTO items DEFAULT VALUES
+
+query
+SELECT label FROM items ORDER BY id
+----
+a
+\N

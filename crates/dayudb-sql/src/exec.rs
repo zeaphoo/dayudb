@@ -1,0 +1,3124 @@
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use bigdecimal::{BigDecimal, ToPrimitive, Zero};
+use dayudb_catalog::{
+    self as catalog, CheckConstraint, ColumnType, Index, IndexColumn as CatalogIndexColumn,
+    Sequence, Table, UniqueConstraint, View,
+};
+use dayudb_encoding::{decode_revisioned, encode_key, encode_revisioned, encode_row, KeyPart};
+use dayudb_storage::{Engine, ReadTransaction, WriteTransaction};
+
+use crate::ast::{
+    BinOp, CheckDef, ColumnDef, Expr, FromItem, IndexColumnDef, JoinKind, OrderBy, Query,
+    QueryBody, Select, SelectItem, SetOp, Statement, UnOp, UniqueDef,
+};
+use crate::value::{add_interval, coerce_numeric, parse_interval};
+use crate::{ColumnInfo, Error, QueryResult, Result, Value};
+
+const ROW_TYPE: u8 = 2;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ColumnMeta {
+    pub qualifier: Option<String>,
+    pub name: String,
+    pub ty: ColumnType,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Relation {
+    pub columns: Vec<ColumnMeta>,
+    pub rows: Vec<Vec<Value>>,
+    pub keys: Vec<Vec<u8>>,
+}
+
+/// 执行期共享状态：引擎、序列锁、会话 currval、视图展开栈。
+pub struct ExecContext {
+    engine: Arc<dyn Engine>,
+    sequence_lock: Arc<Mutex<()>>,
+    pub currval: HashMap<String, i64>,
+    view_stack: Vec<String>,
+}
+
+impl ExecContext {
+    #[must_use]
+    pub fn new(engine: Arc<dyn Engine>) -> Self {
+        Self {
+            engine,
+            sequence_lock: Arc::new(Mutex::new(())),
+            currval: HashMap::new(),
+            view_stack: Vec::new(),
+        }
+    }
+
+    fn nextval(&mut self, name: &str) -> Result<i64> {
+        let _guard = self.sequence_lock.lock().expect("sequence lock poisoned");
+        let mut tx = self.engine.begin_write()?;
+        let mut sequence = catalog::get_sequence(&*tx, name)?
+            .ok_or_else(|| Error::sql("42P01", format!("sequence \"{name}\" does not exist")))?;
+        let next = if !sequence.called {
+            sequence.start
+        } else {
+            sequence
+                .current
+                .checked_add(sequence.increment)
+                .ok_or_else(|| Error::sql("55000", "sequence out of range"))?
+        };
+        let next = if next > sequence.max || next < sequence.min {
+            if sequence.cycle {
+                if sequence.increment > 0 {
+                    sequence.min
+                } else {
+                    sequence.max
+                }
+            } else {
+                return Err(Error::sql(
+                    "55000",
+                    format!("sequence \"{name}\" is out of range"),
+                ));
+            }
+        } else {
+            next
+        };
+        sequence.current = next;
+        sequence.called = true;
+        catalog::put_sequence(&mut *tx, &sequence)?;
+        tx.commit()?;
+        self.currval.insert(name.to_string(), next);
+        Ok(next)
+    }
+
+    fn setval(&mut self, name: &str, value: i64) -> Result<i64> {
+        let _guard = self.sequence_lock.lock().expect("sequence lock poisoned");
+        let mut tx = self.engine.begin_write()?;
+        let mut sequence = catalog::get_sequence(&*tx, name)?
+            .ok_or_else(|| Error::sql("42P01", format!("sequence \"{name}\" does not exist")))?;
+        sequence.current = value;
+        sequence.called = true;
+        catalog::put_sequence(&mut *tx, &sequence)?;
+        tx.commit()?;
+        self.currval.insert(name.to_string(), value);
+        Ok(value)
+    }
+}
+
+struct Env<'a> {
+    columns: &'a [ColumnMeta],
+    row: &'a [Value],
+    outer: Option<&'a Env<'a>>,
+}
+
+impl<'a> Env<'a> {
+    fn find_local(&self, name: &str) -> Result<Option<(usize, &'a ColumnMeta)>> {
+        if let Some((qualifier, column)) = name.split_once('.') {
+            return Ok(self.columns.iter().enumerate().find(|(_, meta)| {
+                meta.name == column && meta.qualifier.as_deref() == Some(qualifier)
+            }));
+        }
+        let matches: Vec<(usize, &ColumnMeta)> = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, meta)| meta.name == name)
+            .collect();
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matches[0])),
+            _ => Err(Error::sql(
+                "42702",
+                format!("column reference \"{name}\" is ambiguous"),
+            )),
+        }
+    }
+
+    fn value(&self, name: &str) -> Result<&'a Value> {
+        if let Some((index, _)) = self.find_local(name)? {
+            return Ok(&self.row[index]);
+        }
+        match self.outer {
+            Some(outer) => outer.value(name),
+            None => Err(Error::sql(
+                "42703",
+                format!("column \"{name}\" does not exist"),
+            )),
+        }
+    }
+
+    fn type_of(&self, name: &str) -> Result<ColumnType> {
+        if let Some((_, meta)) = self.find_local(name)? {
+            return Ok(meta.ty);
+        }
+        match self.outer {
+            Some(outer) => outer.type_of(name),
+            None => Err(Error::sql(
+                "42703",
+                format!("column \"{name}\" does not exist"),
+            )),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 查询执行
+// ---------------------------------------------------------------------------
+
+pub(crate) fn execute_query(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    query: &Query,
+    params: &[Value],
+) -> Result<Relation> {
+    execute_query_inner(rt, ctx, query, params, None)
+}
+
+fn execute_query_inner(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    query: &Query,
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<Relation> {
+    let mut relation = match &query.body {
+        QueryBody::Select(select) => execute_select(rt, ctx, select, query, params, outer)?,
+        QueryBody::Nested(inner) => execute_query_inner(rt, ctx, inner, params, outer)?,
+        QueryBody::SetOp {
+            op,
+            all,
+            left,
+            right,
+        } => {
+            let left = execute_query_inner(rt, ctx, left, params, outer)?;
+            let right = execute_query_inner(rt, ctx, right, params, outer)?;
+            set_operation(*op, *all, left, right)?
+        }
+    };
+
+    if !matches!(query.body, QueryBody::Select(_)) {
+        sort_relation(&mut relation, &query.order_by, params, None)?;
+        apply_limit(&mut relation, query.limit, query.offset);
+    }
+    Ok(relation)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_select(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    select: &Select,
+    query: &Query,
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<Relation> {
+    let from = match &select.from {
+        Some(FromItem::Table { name, alias }) if select.filter.is_some() => {
+            let table = load_table(rt, name)?;
+            let plan = estimate_access(rt, &table, select.filter.as_ref(), params)?;
+            if let AccessPath::Index(index) = plan.path {
+                scan_table_index(rt, &table, &index, alias.as_deref().unwrap_or(name))?
+            } else {
+                build_from(rt, ctx, select.from.as_ref().expect("from"), params, outer)?
+            }
+        }
+        Some(item) => build_from(rt, ctx, item, params, outer)?,
+        None => Relation {
+            columns: Vec::new(),
+            rows: vec![Vec::new()],
+            keys: Vec::new(),
+        },
+    };
+
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    for row in &from.rows {
+        let env = Env {
+            columns: &from.columns,
+            row,
+            outer,
+        };
+        if let Some(filter) = &select.filter {
+            if eval(filter, &env, ctx, params)?.truth() != Some(true) {
+                continue;
+            }
+        }
+        rows.push(row.clone());
+    }
+
+    let aggregate = !select.group_by.is_empty()
+        || select
+            .items
+            .iter()
+            .any(|item| matches!(item, SelectItem::Expr(expr, _) if has_aggregate(expr)))
+        || select.having.as_ref().is_some_and(has_aggregate)
+        || query
+            .order_by
+            .iter()
+            .any(|order| has_aggregate(&order.expr));
+
+    let mut projected: Vec<(Vec<Value>, Vec<Value>, Vec<u8>)> = Vec::new();
+    let mut output_columns: Vec<ColumnMeta> = Vec::new();
+
+    if aggregate {
+        let mut groups: Vec<(Vec<Value>, Vec<Vec<Value>>)> = Vec::new();
+        if rows.is_empty() && select.group_by.is_empty() {
+            groups.push((Vec::new(), Vec::new()));
+        }
+        for row in &rows {
+            let env = Env {
+                columns: &from.columns,
+                row,
+                outer,
+            };
+            let key = select
+                .group_by
+                .iter()
+                .map(|expr| eval(expr, &env, ctx, params))
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(group) = groups.iter_mut().find(|(existing, _)| *existing == key) {
+                group.1.push(row.clone());
+            } else {
+                groups.push((key, vec![row.clone()]));
+            }
+        }
+
+        for item in &select.items {
+            output_columns.push(output_meta(item, &from.columns)?);
+        }
+
+        for (_key, group_rows) in &groups {
+            let empty: Vec<Value> = Vec::new();
+            let base_columns: &[ColumnMeta] = if group_rows.is_empty() {
+                &[]
+            } else {
+                &from.columns
+            };
+            let base_row: &[Value] = group_rows.first().map_or(&empty, Vec::as_slice);
+            let env = Env {
+                columns: base_columns,
+                row: base_row,
+                outer,
+            };
+            let aggs =
+                compute_aggregates(select, query, group_rows, &from.columns, ctx, params, outer)?;
+            if let Some(having) = &select.having {
+                if eval_with_aggs(having, &env, &aggs, ctx, params)?.truth() != Some(true) {
+                    continue;
+                }
+            }
+            let values = select
+                .items
+                .iter()
+                .map(|item| eval_with_aggs(item_expr(item), &env, &aggs, ctx, params))
+                .collect::<Result<Vec<_>>>()?;
+            let mut keys = Vec::new();
+            for order in &query.order_by {
+                if let Expr::Column(name) = &order.expr {
+                    if let Some(index) = output_columns.iter().position(|c| &c.name == name) {
+                        keys.push(values[index].clone());
+                        continue;
+                    }
+                }
+                keys.push(eval_with_aggs(&order.expr, &env, &aggs, ctx, params)?);
+            }
+            projected.push((values, keys, Vec::new()));
+        }
+    } else {
+        for item in &select.items {
+            match item {
+                SelectItem::Star => {
+                    for column in &from.columns {
+                        output_columns.push(column.clone());
+                    }
+                }
+                SelectItem::Expr(expr, alias) => {
+                    let name = alias.clone().unwrap_or_else(|| match expr {
+                        Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
+                        _ => "?column?".into(),
+                    });
+                    output_columns.push(ColumnMeta {
+                        qualifier: None,
+                        name,
+                        ty: static_type(expr, &from.columns)?,
+                    });
+                }
+            }
+        }
+
+        for (row_index, row) in rows.iter().enumerate() {
+            let env = Env {
+                columns: &from.columns,
+                row,
+                outer,
+            };
+            let values = select
+                .items
+                .iter()
+                .flat_map(|item| match item {
+                    SelectItem::Star => from
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(index, _)| Ok(row[index].clone()))
+                        .collect::<Vec<Result<Value>>>(),
+                    SelectItem::Expr(expr, _) => vec![eval(expr, &env, ctx, params)],
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut keys = Vec::new();
+            for order in &query.order_by {
+                if let Expr::Column(name) = &order.expr {
+                    if let Some(index) = output_columns.iter().position(|c| &c.name == name) {
+                        keys.push(values[index].clone());
+                        continue;
+                    }
+                }
+                keys.push(eval(&order.expr, &env, ctx, params)?);
+            }
+            projected.push((
+                values,
+                keys,
+                from.keys.get(row_index).cloned().unwrap_or_default(),
+            ));
+        }
+    }
+
+    if select.distinct {
+        let mut seen: Vec<Vec<Value>> = Vec::new();
+        projected.retain(|(values, _, _)| {
+            if seen.contains(values) {
+                false
+            } else {
+                seen.push(values.clone());
+                true
+            }
+        });
+    }
+
+    if !query.order_by.is_empty() {
+        projected.sort_by(|(_, left, _), (_, right, _)| {
+            for (index, order) in query.order_by.iter().enumerate() {
+                let ordering = left[index].total_cmp_for_sort(&right[index]);
+                if ordering != Ordering::Equal {
+                    return if order.desc {
+                        ordering.reverse()
+                    } else {
+                        ordering
+                    };
+                }
+            }
+            Ordering::Equal
+        });
+    }
+
+    let mut relation = Relation {
+        columns: output_columns,
+        rows: projected
+            .iter()
+            .map(|(values, _, _)| values.clone())
+            .collect(),
+        keys: projected.into_iter().map(|(_, _, key)| key).collect(),
+    };
+    apply_limit(&mut relation, query.limit, query.offset);
+    Ok(relation)
+}
+
+fn item_expr(item: &SelectItem) -> &Expr {
+    match item {
+        SelectItem::Expr(expr, _) => expr,
+        SelectItem::Star => unreachable!("star is expanded before aggregation"),
+    }
+}
+
+fn output_meta(item: &SelectItem, columns: &[ColumnMeta]) -> Result<ColumnMeta> {
+    match item {
+        SelectItem::Star => Err(Error::internal("star cannot appear here")),
+        SelectItem::Expr(expr, alias) => {
+            let name = alias.clone().unwrap_or_else(|| match expr {
+                Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
+                _ => "?column?".into(),
+            });
+            Ok(ColumnMeta {
+                qualifier: None,
+                name,
+                ty: static_type(expr, columns)?,
+            })
+        }
+    }
+}
+
+fn has_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Func { name, .. } => matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max"),
+        Expr::Unary(_, inner) | Expr::IsNull(inner, _) | Expr::Cast(inner, _) => {
+            has_aggregate(inner)
+        }
+        Expr::Binary(_, left, right) => has_aggregate(left) || has_aggregate(right),
+        Expr::InList { expr, list, .. } => has_aggregate(expr) || list.iter().any(has_aggregate),
+        Expr::InSubquery { expr, .. } => has_aggregate(expr),
+        _ => false,
+    }
+}
+
+fn collect_aggregate_keys<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Func { name, .. }
+            if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") =>
+        {
+            if !out.iter().any(|item| std::ptr::eq(*item, expr)) {
+                out.push(expr);
+            }
+        }
+        Expr::Unary(_, inner) | Expr::IsNull(inner, _) | Expr::Cast(inner, _) => {
+            collect_aggregate_keys(inner, out);
+        }
+        Expr::Binary(_, left, right) => {
+            collect_aggregate_keys(left, out);
+            collect_aggregate_keys(right, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_aggregate_keys(expr, out);
+            for item in list {
+                collect_aggregate_keys(item, out);
+            }
+        }
+        Expr::InSubquery { expr, .. } => collect_aggregate_keys(expr, out),
+        _ => {}
+    }
+}
+
+fn compute_aggregates(
+    select: &Select,
+    query: &Query,
+    rows: &[Vec<Value>],
+    columns: &[ColumnMeta],
+    ctx: &mut ExecContext,
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<HashMap<String, Value>> {
+    let mut keys: Vec<&Expr> = Vec::new();
+    for item in &select.items {
+        if let SelectItem::Expr(expr, _) = item {
+            collect_aggregate_keys(expr, &mut keys);
+        }
+    }
+    for order in &query.order_by {
+        collect_aggregate_keys(&order.expr, &mut keys);
+    }
+    if let Some(having) = &select.having {
+        collect_aggregate_keys(having, &mut keys);
+    }
+
+    let mut result = HashMap::new();
+    for expr in keys {
+        let Expr::Func { name, args, star } = expr else {
+            continue;
+        };
+        let mut values = Vec::new();
+        for row in rows {
+            let env = Env {
+                columns,
+                row,
+                outer,
+            };
+            if *star {
+                values.push(Value::BigInt(1));
+            } else if let Some(arg) = args.first() {
+                values.push(eval(arg, &env, ctx, params)?);
+            }
+        }
+        let value = match name.as_str() {
+            "count" => Value::BigInt(values.iter().filter(|value| !value.is_null()).count() as i64),
+            "sum" | "avg" => {
+                let numbers: Vec<Value> = values
+                    .into_iter()
+                    .filter(|value| !value.is_null())
+                    .collect();
+                if numbers.is_empty() {
+                    Value::Null
+                } else {
+                    let mut sum = BigDecimal::zero();
+                    for number in &numbers {
+                        sum += as_decimal(number).ok_or_else(|| {
+                            Error::sql("42804", "aggregate requires a numeric argument")
+                        })?;
+                    }
+                    if name == "avg" {
+                        Value::Numeric(sum / BigDecimal::from(numbers.len() as i64))
+                    } else {
+                        Value::Numeric(sum)
+                    }
+                }
+            }
+            "min" | "max" => {
+                let mut best: Option<Value> = None;
+                for value in values.into_iter().filter(|value| !value.is_null()) {
+                    best = Some(match best {
+                        None => value,
+                        Some(current) => {
+                            let ordering = value.compare(&current).unwrap_or(Ordering::Equal);
+                            if (name == "min" && ordering == Ordering::Less)
+                                || (name == "max" && ordering == Ordering::Greater)
+                            {
+                                value
+                            } else {
+                                current
+                            }
+                        }
+                    });
+                }
+                best.unwrap_or(Value::Null)
+            }
+            _ => unreachable!(),
+        };
+        result.insert(format!("{expr:?}"), value);
+    }
+    Ok(result)
+}
+
+fn eval_with_aggs(
+    expr: &Expr,
+    env: &Env<'_>,
+    aggs: &HashMap<String, Value>,
+    ctx: &mut ExecContext,
+    params: &[Value],
+) -> Result<Value> {
+    if let Expr::Func { name, .. } = expr {
+        if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+            return Ok(aggs
+                .get(&format!("{expr:?}"))
+                .cloned()
+                .unwrap_or(Value::Null));
+        }
+    }
+    match expr {
+        Expr::Unary(op, inner) => {
+            let value = eval_with_aggs(inner, env, aggs, ctx, params)?;
+            eval_unary(*op, value)
+        }
+        Expr::Binary(op, left, right) => {
+            let left = eval_with_aggs(left, env, aggs, ctx, params)?;
+            let right = eval_with_aggs(right, env, aggs, ctx, params)?;
+            eval_binary(*op, left, right)
+        }
+        Expr::IsNull(inner, negated) => {
+            let value = eval_with_aggs(inner, env, aggs, ctx, params)?;
+            Ok(Value::Boolean(value.is_null() != *negated))
+        }
+        Expr::Cast(inner, ty) => cast(eval_with_aggs(inner, env, aggs, ctx, params)?, *ty),
+        Expr::Column(name) => Ok(env.value(name)?.clone()),
+        other => eval(other, env, ctx, params),
+    }
+}
+
+fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> Result<Value> {
+    match expr {
+        Expr::Literal(value) => Ok(value.clone()),
+        Expr::Param(index) => params
+            .get(index - 1)
+            .cloned()
+            .ok_or_else(|| Error::sql("42P02", format!("there is no parameter ${index}"))),
+        Expr::Column(name) => Ok(env.value(name)?.clone()),
+        Expr::Default => Err(Error::sql("42601", "DEFAULT is only allowed in INSERT")),
+        Expr::IsNull(inner, negated) => {
+            let value = eval(inner, env, ctx, params)?;
+            Ok(Value::Boolean(value.is_null() != *negated))
+        }
+        Expr::Cast(inner, ty) => cast(eval(inner, env, ctx, params)?, *ty),
+        Expr::Unary(op, inner) => eval_unary(*op, eval(inner, env, ctx, params)?),
+        Expr::Binary(op, left, right) => {
+            let left = eval(left, env, ctx, params)?;
+            let right = eval(right, env, ctx, params)?;
+            eval_binary(*op, left, right)
+        }
+        Expr::Func { name, args, .. } => eval_function(name, args, env, ctx, params),
+        Expr::Subquery(query) => {
+            let relation = execute_query_inner(
+                // 子查询读取同一快照：通过 env 无法拿到 rt，交给 ExecContext 中的 engine 新开快照
+                &*ctx.engine.begin_read()?,
+                ctx,
+                query,
+                params,
+                Some(env),
+            )?;
+            if relation.columns.len() != 1 {
+                return Err(Error::sql("42601", "subquery must return only one column"));
+            }
+            match relation.rows.len() {
+                0 => Ok(Value::Null),
+                1 => Ok(relation.rows[0][0].clone()),
+                _ => Err(Error::sql(
+                    "21000",
+                    "more than one row returned by a subquery",
+                )),
+            }
+        }
+        Expr::Exists(query) => {
+            let relation =
+                execute_query_inner(&*ctx.engine.begin_read()?, ctx, query, params, Some(env))?;
+            Ok(Value::Boolean(!relation.rows.is_empty()))
+        }
+        Expr::InSubquery {
+            expr,
+            query,
+            negated,
+        } => {
+            let value = eval(expr, env, ctx, params)?;
+            let relation =
+                execute_query_inner(&*ctx.engine.begin_read()?, ctx, query, params, Some(env))?;
+            in_values(
+                &value,
+                relation.rows.iter().map(|row| row[0].clone()),
+                *negated,
+            )
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let value = eval(expr, env, ctx, params)?;
+            let values = list
+                .iter()
+                .map(|item| eval(item, env, ctx, params))
+                .collect::<Result<Vec<_>>>()?;
+            in_values(&value, values, *negated)
+        }
+    }
+}
+
+fn eval_function(
+    name: &str,
+    args: &[Expr],
+    env: &Env<'_>,
+    ctx: &mut ExecContext,
+    params: &[Value],
+) -> Result<Value> {
+    let text_arg = |index: usize, args: &[Expr], ctx: &mut ExecContext| -> Result<String> {
+        let expr = args
+            .get(index)
+            .ok_or_else(|| Error::sql("42883", format!("function {name} requires an argument")))?;
+        match eval(expr, env, ctx, params)? {
+            Value::Text(value) => Ok(value),
+            other => Err(Error::sql(
+                "42804",
+                format!("sequence name must be TEXT, not {}", other.type_name()),
+            )),
+        }
+    };
+    match name {
+        "nextval" => {
+            let name = text_arg(0, args, ctx)?;
+            Ok(Value::BigInt(ctx.nextval(&name)?))
+        }
+        "currval" => {
+            let name = text_arg(0, args, ctx)?;
+            ctx.currval
+                .get(&name)
+                .copied()
+                .map(Value::BigInt)
+                .ok_or_else(|| {
+                    Error::sql(
+                        "55000",
+                        format!(
+                            "currval of sequence \"{name}\" is not yet defined in this session"
+                        ),
+                    )
+                })
+        }
+        "setval" => {
+            let name = text_arg(0, args, ctx)?;
+            let value_expr = args
+                .get(1)
+                .ok_or_else(|| Error::sql("42883", "setval requires two arguments"))?;
+            let value = match eval(value_expr, env, ctx, params)? {
+                Value::BigInt(value) => value,
+                other => {
+                    return Err(Error::sql(
+                        "42804",
+                        format!("setval value must be BIGINT, not {}", other.type_name()),
+                    ))
+                }
+            };
+            Ok(Value::BigInt(ctx.setval(&name, value)?))
+        }
+        "version" => Ok(Value::Text(
+            "PostgreSQL 16.0 (dayudb 0.1.0) on x86_64-pc-linux-gnu".into(),
+        )),
+        "current_database" | "current_catalog" => Ok(Value::Text("main".into())),
+        "current_schema" => Ok(Value::Text("main".into())),
+        "current_user" | "session_user" => Ok(Value::Text("dayudb".into())),
+        "pg_backend_pid" => Ok(Value::BigInt(std::process::id() as i64)),
+        "count" | "sum" | "avg" | "min" | "max" => Err(Error::sql(
+            "42803",
+            "aggregate function is not allowed here",
+        )),
+        other => Err(Error::sql(
+            "0A000",
+            format!("function {other} is not supported"),
+        )),
+    }
+}
+
+fn in_values(
+    value: &Value,
+    values: impl IntoIterator<Item = Value>,
+    negated: bool,
+) -> Result<Value> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut saw_null = false;
+    for candidate in values {
+        if candidate.is_null() {
+            saw_null = true;
+            continue;
+        }
+        if value.compare(&candidate) == Some(Ordering::Equal) {
+            return Ok(Value::Boolean(!negated));
+        }
+    }
+    if saw_null {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Boolean(negated))
+    }
+}
+
+fn eval_unary(op: UnOp, value: Value) -> Result<Value> {
+    match (op, value) {
+        (UnOp::Not, Value::Null) => Ok(Value::Null),
+        (UnOp::Not, Value::Boolean(value)) => Ok(Value::Boolean(!value)),
+        (UnOp::Not, other) => Err(Error::sql(
+            "42804",
+            format!("NOT requires BOOLEAN, not {}", other.type_name()),
+        )),
+        (UnOp::Neg, Value::Null) => Ok(Value::Null),
+        (UnOp::Neg, Value::BigInt(value)) => Ok(Value::BigInt(-value)),
+        (UnOp::Neg, Value::Double(value)) => Ok(Value::Double(-value)),
+        (UnOp::Neg, Value::Numeric(value)) => Ok(Value::Numeric(-value)),
+        (UnOp::Neg, other) => Err(Error::sql(
+            "42804",
+            format!("cannot negate {}", other.type_name()),
+        )),
+    }
+}
+
+fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value> {
+    match op {
+        BinOp::And => eval_and(&left, &right),
+        BinOp::Or => eval_or(&left, &right),
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            eval_compare(op, &left, &right)
+        }
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+            eval_arithmetic(op, &left, &right)
+        }
+    }
+}
+
+fn eval_and(left: &Value, right: &Value) -> Result<Value> {
+    let left = bool_operand(left)?;
+    let right = bool_operand(right)?;
+    if left == Some(false) || right == Some(false) {
+        return Ok(Value::Boolean(false));
+    }
+    if left.is_none() || right.is_none() {
+        return Ok(Value::Null);
+    }
+    Ok(Value::Boolean(true))
+}
+
+fn eval_or(left: &Value, right: &Value) -> Result<Value> {
+    let left = bool_operand(left)?;
+    let right = bool_operand(right)?;
+    if left == Some(true) || right == Some(true) {
+        return Ok(Value::Boolean(true));
+    }
+    if left.is_none() || right.is_none() {
+        return Ok(Value::Null);
+    }
+    Ok(Value::Boolean(false))
+}
+
+fn bool_operand(value: &Value) -> Result<Option<bool>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Boolean(value) => Ok(Some(*value)),
+        other => Err(Error::sql(
+            "42804",
+            format!(
+                "boolean operator requires BOOLEAN, not {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+fn eval_compare(op: BinOp, left: &Value, right: &Value) -> Result<Value> {
+    if left.is_null() || right.is_null() {
+        return Ok(Value::Null);
+    }
+    let ordering = left.compare(right).ok_or_else(|| {
+        Error::sql(
+            "42804",
+            format!(
+                "cannot compare values of type {} and {}",
+                left.type_name(),
+                right.type_name()
+            ),
+        )
+    })?;
+    let result = match op {
+        BinOp::Eq => ordering == Ordering::Equal,
+        BinOp::Ne => ordering != Ordering::Equal,
+        BinOp::Lt => ordering == Ordering::Less,
+        BinOp::Le => ordering != Ordering::Greater,
+        BinOp::Gt => ordering == Ordering::Greater,
+        BinOp::Ge => ordering != Ordering::Less,
+        _ => unreachable!(),
+    };
+    Ok(Value::Boolean(result))
+}
+
+fn eval_arithmetic(op: BinOp, left: &Value, right: &Value) -> Result<Value> {
+    if matches!(op, BinOp::Add) {
+        match (left, right) {
+            (
+                Value::Timestamp(value),
+                Value::Interval {
+                    months,
+                    days,
+                    micros,
+                },
+            ) => {
+                return Ok(Value::Timestamp(add_interval(
+                    *value, *months, *days, *micros,
+                )?))
+            }
+            (
+                Value::Interval {
+                    months,
+                    days,
+                    micros,
+                },
+                Value::Timestamp(value),
+            ) => {
+                return Ok(Value::Timestamp(add_interval(
+                    *value, *months, *days, *micros,
+                )?))
+            }
+            (
+                Value::TimestampTz(value),
+                Value::Interval {
+                    months,
+                    days,
+                    micros,
+                },
+            ) => {
+                return Ok(Value::TimestampTz(add_interval(
+                    *value, *months, *days, *micros,
+                )?))
+            }
+            _ => {}
+        }
+    }
+    if left.is_null() || right.is_null() {
+        return Ok(Value::Null);
+    }
+    if let (Value::BigInt(a), Value::BigInt(b)) = (left, right) {
+        let result = match op {
+            BinOp::Add => a.checked_add(*b),
+            BinOp::Sub => a.checked_sub(*b),
+            BinOp::Mul => a.checked_mul(*b),
+            BinOp::Div => {
+                if *b == 0 {
+                    return Err(Error::sql("22012", "division by zero"));
+                }
+                a.checked_div(*b)
+            }
+            BinOp::Mod => {
+                if *b == 0 {
+                    return Err(Error::sql("22012", "division by zero"));
+                }
+                a.checked_rem(*b)
+            }
+            _ => None,
+        };
+        return result
+            .map(Value::BigInt)
+            .ok_or_else(|| Error::sql("22003", "integer out of range"));
+    }
+    let (Some(a), Some(b)) = (as_decimal(left), as_decimal(right)) else {
+        return Err(Error::sql(
+            "42804",
+            format!(
+                "arithmetic requires numeric operands, got {} and {}",
+                left.type_name(),
+                right.type_name()
+            ),
+        ));
+    };
+    if matches!(op, BinOp::Div | BinOp::Mod) && b.is_zero() {
+        return Err(Error::sql("22012", "division by zero"));
+    }
+    Ok(match op {
+        BinOp::Add => Value::Numeric(a + b),
+        BinOp::Sub => Value::Numeric(a - b),
+        BinOp::Mul => Value::Numeric(a * b),
+        BinOp::Div => Value::Numeric(a / b),
+        BinOp::Mod => Value::Numeric(a % b),
+        _ => unreachable!(),
+    })
+}
+
+fn as_decimal(value: &Value) -> Option<BigDecimal> {
+    match value {
+        Value::BigInt(value) => Some(BigDecimal::from(*value)),
+        Value::Double(value) => value.to_string().parse().ok(),
+        Value::Numeric(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn cast(value: Value, ty: ColumnType) -> Result<Value> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let result = match ty {
+        ColumnType::BigInt => match &value {
+            Value::BigInt(v) => Value::BigInt(*v),
+            Value::Double(v) => Value::BigInt(*v as i64),
+            Value::Numeric(v) => Value::BigInt(
+                v.to_i64()
+                    .ok_or_else(|| Error::sql("22003", "numeric out of range for BIGINT"))?,
+            ),
+            Value::Text(v) => Value::BigInt(v.trim().parse().map_err(|_| {
+                Error::sql("22P02", format!("invalid input syntax for bigint: {v}"))
+            })?),
+            other => return Err(unsupported_cast(other, ty)),
+        },
+        ColumnType::Double => match &value {
+            Value::BigInt(v) => Value::Double(*v as f64),
+            Value::Double(v) => Value::Double(*v),
+            Value::Numeric(v) => Value::Double(
+                v.to_f64()
+                    .ok_or_else(|| Error::sql("22003", "numeric out of range for DOUBLE"))?,
+            ),
+            Value::Text(v) => Value::Double(v.trim().parse().map_err(|_| {
+                Error::sql("22P02", format!("invalid input syntax for double: {v}"))
+            })?),
+            other => return Err(unsupported_cast(other, ty)),
+        },
+        ColumnType::Numeric { precision, scale } => {
+            Value::Numeric(coerce_numeric(&value, precision, scale)?)
+        }
+        ColumnType::Text => Value::Text(value.format()),
+        ColumnType::Boolean => match &value {
+            Value::Boolean(v) => Value::Boolean(*v),
+            Value::Text(v) => match v.to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" => Value::Boolean(true),
+                "false" | "f" | "0" => Value::Boolean(false),
+                _ => return Err(Error::sql("22P02", format!("invalid boolean: {v}"))),
+            },
+            other => return Err(unsupported_cast(other, ty)),
+        },
+        ColumnType::Date => match &value {
+            Value::Date(v) => Value::Date(*v),
+            Value::Timestamp(v) | Value::TimestampTz(v) => {
+                Value::Date(v.div_euclid(86_400_000_000) as i32)
+            }
+            Value::Text(v) => Value::Date(crate::value::parse_date(v)?),
+            other => return Err(unsupported_cast(other, ty)),
+        },
+        ColumnType::Time => match &value {
+            Value::Time(v) => Value::Time(*v),
+            Value::Text(v) => Value::Time(crate::value::parse_time(v)?),
+            other => return Err(unsupported_cast(other, ty)),
+        },
+        ColumnType::Timestamp | ColumnType::TimestampTz => match &value {
+            Value::Timestamp(v) | Value::TimestampTz(v) => {
+                if matches!(ty, ColumnType::Timestamp) {
+                    Value::Timestamp(*v)
+                } else {
+                    Value::TimestampTz(*v)
+                }
+            }
+            Value::Date(v) => {
+                let micros = *v as i64 * 86_400_000_000;
+                if matches!(ty, ColumnType::Timestamp) {
+                    Value::Timestamp(micros)
+                } else {
+                    Value::TimestampTz(micros)
+                }
+            }
+            Value::Text(v) => {
+                let micros = crate::value::parse_timestamp(v)?;
+                if matches!(ty, ColumnType::Timestamp) {
+                    Value::Timestamp(micros)
+                } else {
+                    Value::TimestampTz(micros)
+                }
+            }
+            other => return Err(unsupported_cast(other, ty)),
+        },
+        ColumnType::Interval => match &value {
+            Value::Interval { .. } => value,
+            Value::Text(v) => parse_interval(v)?,
+            other => return Err(unsupported_cast(other, ty)),
+        },
+        ColumnType::Bytea => match &value {
+            Value::Bytea(v) => Value::Bytea(v.clone()),
+            Value::Text(v) => Value::Bytea(crate::value::parse_bytea(v)?),
+            other => return Err(unsupported_cast(other, ty)),
+        },
+    };
+    Ok(result)
+}
+
+fn unsupported_cast(value: &Value, ty: ColumnType) -> Error {
+    Error::sql(
+        "42846",
+        format!("cannot cast type {} to {}", value.type_name(), ty.name()),
+    )
+}
+
+fn static_type(expr: &Expr, columns: &[ColumnMeta]) -> Result<ColumnType> {
+    match expr {
+        Expr::Literal(value) => Ok(match value {
+            Value::BigInt(_) => ColumnType::BigInt,
+            Value::Double(_) => ColumnType::Double,
+            Value::Numeric(_) => ColumnType::Numeric {
+                precision: 38,
+                scale: 9,
+            },
+            Value::Boolean(_) => ColumnType::Boolean,
+            Value::Date(_) => ColumnType::Date,
+            Value::Time(_) => ColumnType::Time,
+            Value::Timestamp(_) => ColumnType::Timestamp,
+            Value::TimestampTz(_) => ColumnType::TimestampTz,
+            Value::Interval { .. } => ColumnType::Interval,
+            Value::Bytea(_) => ColumnType::Bytea,
+            Value::Null | Value::Text(_) => ColumnType::Text,
+        }),
+        Expr::Param(_) => Ok(ColumnType::Text),
+        Expr::Cast(_, ty) => Ok(*ty),
+        Expr::Column(name) => {
+            let env = Env {
+                columns,
+                row: &[],
+                outer: None,
+            };
+            Ok(env.type_of(name).unwrap_or(ColumnType::Text))
+        }
+        Expr::IsNull(_, _) | Expr::Exists(_) | Expr::InSubquery { .. } | Expr::InList { .. } => {
+            Ok(ColumnType::Boolean)
+        }
+        Expr::Unary(UnOp::Not, _) => Ok(ColumnType::Boolean),
+        Expr::Unary(UnOp::Neg, inner) => static_type(inner, columns),
+        Expr::Func { name, args, .. } => match name.as_str() {
+            "count" => Ok(ColumnType::BigInt),
+            "sum" | "avg" => Ok(ColumnType::Numeric {
+                precision: 38,
+                scale: 9,
+            }),
+            "min" | "max" => args
+                .first()
+                .map_or(Ok(ColumnType::Text), |arg| static_type(arg, columns)),
+            "nextval" | "currval" | "setval" => Ok(ColumnType::BigInt),
+            _ => Err(Error::sql(
+                "0A000",
+                format!("function {name} is not supported"),
+            )),
+        },
+        Expr::Subquery(_) => Ok(ColumnType::Text),
+        Expr::Default => Ok(ColumnType::Text),
+        Expr::Binary(op, left, right) => match op {
+            BinOp::And
+            | BinOp::Or
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge => Ok(ColumnType::Boolean),
+            _ => {
+                let left = static_type(left, columns)?;
+                let right = static_type(right, columns)?;
+                if matches!(left, ColumnType::Double) || matches!(right, ColumnType::Double) {
+                    Ok(ColumnType::Double)
+                } else if matches!(left, ColumnType::Numeric { .. })
+                    || matches!(right, ColumnType::Numeric { .. })
+                {
+                    Ok(ColumnType::Numeric {
+                        precision: 38,
+                        scale: 9,
+                    })
+                } else {
+                    Ok(ColumnType::BigInt)
+                }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FROM / JOIN
+// ---------------------------------------------------------------------------
+
+fn build_from(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    item: &FromItem,
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<Relation> {
+    match item {
+        FromItem::Table { name, alias } => {
+            load_relation(rt, ctx, name, alias.as_deref(), params, outer)
+        }
+        FromItem::Derived { query, alias } => {
+            let mut relation = execute_query_inner(rt, ctx, query, params, outer)?;
+            for column in &mut relation.columns {
+                column.qualifier = Some(alias.clone());
+            }
+            Ok(relation)
+        }
+        FromItem::Join {
+            left,
+            right,
+            kind,
+            on,
+            using,
+        } => {
+            let left = build_from(rt, ctx, left, params, outer)?;
+            let right = build_from(rt, ctx, right, params, outer)?;
+            join_relations(
+                rt,
+                ctx,
+                left,
+                right,
+                *kind,
+                on.as_ref(),
+                using,
+                params,
+                outer,
+            )
+        }
+    }
+}
+
+fn load_relation(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    name: &str,
+    alias: Option<&str>,
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<Relation> {
+    if matches!(
+        name,
+        "pg_catalog.pg_tables" | "pg_tables" | "information_schema.tables"
+    ) {
+        let qualifier = Some(alias.unwrap_or(name).to_string());
+        let columns = vec![
+            ColumnMeta {
+                qualifier: qualifier.clone(),
+                name: "schemaname".into(),
+                ty: ColumnType::Text,
+            },
+            ColumnMeta {
+                qualifier: qualifier.clone(),
+                name: "tablename".into(),
+                ty: ColumnType::Text,
+            },
+            ColumnMeta {
+                qualifier: qualifier.clone(),
+                name: "tableowner".into(),
+                ty: ColumnType::Text,
+            },
+            ColumnMeta {
+                qualifier,
+                name: "hasindexes".into(),
+                ty: ColumnType::Boolean,
+            },
+        ];
+        let mut rows = Vec::new();
+        for table in catalog::list_tables(rt)? {
+            let has_indexes = !catalog::list_indexes(rt, Some(&table.name))?.is_empty();
+            rows.push(vec![
+                Value::Text("main".into()),
+                Value::Text(table.name),
+                Value::Text("dayudb".into()),
+                Value::Boolean(has_indexes),
+            ]);
+        }
+        return Ok(Relation {
+            columns,
+            rows,
+            keys: Vec::new(),
+        });
+    }
+    if let Some(table) = catalog::get_table(rt, name)? {
+        let mut columns = Vec::new();
+        for column in &table.columns {
+            columns.push(ColumnMeta {
+                qualifier: Some(alias.unwrap_or(name).to_string()),
+                name: column.name.clone(),
+                ty: column.ty,
+            });
+        }
+        let mut rows = Vec::new();
+        let mut keys = Vec::new();
+        for item in rt.scan_prefix(&catalog::row_prefix(name))? {
+            let (key, bytes) = item?;
+            rows.push(decode_stored_row(&table, &bytes)?);
+            keys.push(key);
+        }
+        return Ok(Relation {
+            columns,
+            rows,
+            keys,
+        });
+    }
+    if let Some(view) = catalog::get_view(rt, name)? {
+        if ctx.view_stack.iter().any(|item| item == name) {
+            return Err(Error::sql(
+                "42P17",
+                format!("infinite recursion detected in view \"{name}\""),
+            ));
+        }
+        let statement = crate::parser::parse(&view.sql)?;
+        let Statement::Select(query) = statement else {
+            return Err(Error::sql(
+                "42P17",
+                format!("view \"{name}\" is not a SELECT"),
+            ));
+        };
+        ctx.view_stack.push(name.to_string());
+        let relation = execute_query_inner(rt, ctx, &query, params, outer);
+        ctx.view_stack.pop();
+        let mut relation = relation?;
+        if !view.columns.is_empty() {
+            if view.columns.len() != relation.columns.len() {
+                return Err(Error::sql(
+                    "42P17",
+                    format!("view \"{name}\" column count does not match"),
+                ));
+            }
+            for (column, name) in relation.columns.iter_mut().zip(&view.columns) {
+                column.name = name.clone();
+            }
+        }
+        for column in &mut relation.columns {
+            column.qualifier = Some(alias.unwrap_or(name).to_string());
+        }
+        return Ok(relation);
+    }
+    Err(Error::sql(
+        "42P01",
+        format!("relation \"{name}\" does not exist"),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn join_relations(
+    _rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    left: Relation,
+    right: Relation,
+    kind: JoinKind,
+    on: Option<&Expr>,
+    using: &[String],
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<Relation> {
+    let mut columns = left.columns.clone();
+    let right_using: Vec<usize> = using
+        .iter()
+        .filter_map(|name| right.columns.iter().position(|column| &column.name == name))
+        .collect();
+    let left_using: Vec<usize> = using
+        .iter()
+        .filter_map(|name| left.columns.iter().position(|column| &column.name == name))
+        .collect();
+    if using.len() != right_using.len() || using.len() != left_using.len() {
+        return Err(Error::sql(
+            "42703",
+            "USING column does not exist on both sides",
+        ));
+    }
+    for (index, column) in right.columns.iter().enumerate() {
+        if !right_using.contains(&index) {
+            columns.push(ColumnMeta {
+                qualifier: column.qualifier.clone(),
+                name: column.name.clone(),
+                ty: column.ty,
+            });
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut left_matched = vec![false; left.rows.len()];
+    let mut right_matched = vec![false; right.rows.len()];
+
+    for (li, lrow) in left.rows.iter().enumerate() {
+        for (ri, rrow) in right.rows.iter().enumerate() {
+            let combined = combine_rows(lrow, rrow, &left.columns, &right.columns, &right_using);
+            let env = Env {
+                columns: &columns,
+                row: &combined,
+                outer,
+            };
+            let matched = if !using.is_empty() {
+                using
+                    .iter()
+                    .zip(&left_using)
+                    .zip(&right_using)
+                    .all(|((_, li), ri)| lrow[*li].compare(&rrow[*ri]) == Some(Ordering::Equal))
+            } else if let Some(on) = on {
+                eval(on, &env, ctx, params)?.truth() == Some(true)
+            } else {
+                kind == JoinKind::Cross
+            };
+            if matched {
+                left_matched[li] = true;
+                right_matched[ri] = true;
+                rows.push(combined);
+            }
+        }
+    }
+
+    if matches!(kind, JoinKind::Left | JoinKind::Full) {
+        for (index, lrow) in left.rows.iter().enumerate() {
+            if !left_matched[index] {
+                let nulls = vec![Value::Null; right.columns.len()];
+                rows.push(combine_rows(
+                    lrow,
+                    &nulls,
+                    &left.columns,
+                    &right.columns,
+                    &right_using,
+                ));
+            }
+        }
+    }
+    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+        for (index, rrow) in right.rows.iter().enumerate() {
+            if !right_matched[index] {
+                let nulls = vec![Value::Null; left.columns.len()];
+                rows.push(combine_rows(
+                    &nulls,
+                    rrow,
+                    &left.columns,
+                    &right.columns,
+                    &right_using,
+                ));
+            }
+        }
+    }
+
+    Ok(Relation {
+        columns,
+        rows,
+        keys: Vec::new(),
+    })
+}
+
+fn combine_rows(
+    left: &[Value],
+    right: &[Value],
+    left_columns: &[ColumnMeta],
+    right_columns: &[ColumnMeta],
+    right_using: &[usize],
+) -> Vec<Value> {
+    let mut combined = left.to_vec();
+    for (index, value) in right.iter().enumerate() {
+        if right_using.contains(&index) {
+            continue;
+        }
+        combined.push(value.clone());
+    }
+    // USING 列在左表为 NULL 时用右表值补齐。
+    let _ = (left_columns, right_columns);
+    combined
+}
+
+// ---------------------------------------------------------------------------
+// 集合运算 / 排序 / LIMIT
+// ---------------------------------------------------------------------------
+
+fn set_operation(op: SetOp, all: bool, mut left: Relation, right: Relation) -> Result<Relation> {
+    if left.columns.len() != right.columns.len() {
+        return Err(Error::sql(
+            "42601",
+            "each UNION/INTERSECT/EXCEPT query must have the same number of columns",
+        ));
+    }
+    for (left_column, right_column) in left.columns.iter().zip(&right.columns) {
+        if !compatible_types(left_column.ty, right_column.ty) {
+            return Err(Error::sql(
+                "42804",
+                format!(
+                    "set operation types {} and {} cannot be matched",
+                    left_column.ty.name(),
+                    right_column.ty.name()
+                ),
+            ));
+        }
+    }
+
+    let left_rows = std::mem::take(&mut left.rows);
+    let mut result_rows = Vec::new();
+    match op {
+        SetOp::Union if all => {
+            result_rows.extend(left_rows);
+            result_rows.extend(right.rows);
+        }
+        SetOp::Union => {
+            let mut seen: Vec<Vec<Value>> = Vec::new();
+            for row in left_rows.into_iter().chain(right.rows) {
+                if !seen.contains(&row) {
+                    seen.push(row.clone());
+                    result_rows.push(row);
+                }
+            }
+        }
+        SetOp::Intersect => {
+            let mut right_counts = count_rows(&right.rows);
+            for row in left_rows {
+                let key = row_identity(&row);
+                if let Some(count) = right_counts.get_mut(&key) {
+                    if *count > 0 {
+                        *count -= 1;
+                        result_rows.push(row);
+                    }
+                }
+            }
+        }
+        SetOp::Except => {
+            let mut right_counts = count_rows(&right.rows);
+            for row in left_rows {
+                let key = row_identity(&row);
+                if let Some(count) = right_counts.get_mut(&key) {
+                    if *count > 0 {
+                        *count -= 1;
+                        continue;
+                    }
+                }
+                result_rows.push(row);
+            }
+        }
+    }
+    Ok(Relation {
+        columns: left.columns,
+        rows: result_rows,
+        keys: Vec::new(),
+    })
+}
+
+fn compatible_types(left: ColumnType, right: ColumnType) -> bool {
+    use ColumnType::*;
+    matches!(
+        (left, right),
+        (BigInt, BigInt | Double | Numeric { .. })
+            | (Double, BigInt | Double | Numeric { .. })
+            | (Numeric { .. }, BigInt | Double | Numeric { .. })
+            | (Text, Text)
+            | (Boolean, Boolean)
+            | (Date, Date)
+            | (Time, Time)
+            | (Timestamp, Timestamp | TimestampTz)
+            | (TimestampTz, Timestamp | TimestampTz)
+            | (Interval, Interval)
+            | (Bytea, Bytea)
+    )
+}
+
+fn count_rows(rows: &[Vec<Value>]) -> HashMap<Vec<u8>, usize> {
+    let mut counts = HashMap::new();
+    for row in rows {
+        *counts.entry(row_identity(row)).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn row_identity(row: &[Value]) -> Vec<u8> {
+    let mut key = Vec::new();
+    for value in row {
+        match value.encode_cell() {
+            None => key.push(0),
+            Some(bytes) => {
+                key.push(1);
+                key.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                key.extend_from_slice(&bytes);
+            }
+        }
+    }
+    key
+}
+
+fn sort_relation(
+    relation: &mut Relation,
+    order_by: &[OrderBy],
+    params: &[Value],
+    _outer: Option<&Env<'_>>,
+) -> Result<()> {
+    if order_by.is_empty() {
+        return Ok(());
+    }
+    let mut keys = Vec::new();
+    for order in order_by {
+        if let Expr::Literal(Value::BigInt(index)) = &order.expr {
+            let index = *index as usize;
+            if index == 0 || index > relation.columns.len() {
+                return Err(Error::sql("42P10", "ORDER BY position is out of range"));
+            }
+            keys.push(index - 1);
+        } else if let Expr::Column(name) = &order.expr {
+            let index = relation
+                .columns
+                .iter()
+                .position(|column| &column.name == name)
+                .ok_or_else(|| Error::sql("42703", format!("column \"{name}\" does not exist")))?;
+            keys.push(index);
+        } else {
+            return Err(Error::sql(
+                "0A000",
+                "ORDER BY on a set operation only supports output columns",
+            ));
+        }
+    }
+    let _ = params;
+    relation.rows.sort_by(|left, right| {
+        for (position, order) in order_by.iter().enumerate() {
+            let ordering = left[keys[position]].total_cmp_for_sort(&right[keys[position]]);
+            if ordering != Ordering::Equal {
+                return if order.desc {
+                    ordering.reverse()
+                } else {
+                    ordering
+                };
+            }
+        }
+        Ordering::Equal
+    });
+    Ok(())
+}
+
+fn apply_limit(relation: &mut Relation, limit: Option<u64>, offset: Option<u64>) {
+    let offset = offset.unwrap_or(0) as usize;
+    relation.rows = std::mem::take(&mut relation.rows)
+        .into_iter()
+        .skip(offset)
+        .take(limit.map_or(usize::MAX, |limit| limit as usize))
+        .collect();
+}
+
+// ---------------------------------------------------------------------------
+// DML / DDL（复用 M1 逻辑，加上默认值、视图、序列）
+// ---------------------------------------------------------------------------
+
+pub(crate) fn execute_mutation(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    statement: Statement,
+    params: &[Value],
+) -> Result<QueryResult> {
+    match statement {
+        Statement::CreateTable {
+            name,
+            columns,
+            primary_key,
+            unique_constraints,
+            checks,
+            if_not_exists,
+        } => create_table(
+            tx,
+            name,
+            columns,
+            primary_key,
+            unique_constraints,
+            checks,
+            if_not_exists,
+        ),
+        Statement::DropTable { name, if_exists } => drop_table(tx, &name, if_exists),
+        Statement::CreateIndex {
+            name,
+            table,
+            columns,
+            unique,
+            if_not_exists,
+        } => create_index(tx, name, &table, columns, unique, if_not_exists),
+        Statement::DropIndex { name, if_exists } => drop_index(tx, &name, if_exists),
+        Statement::CreateView {
+            name,
+            columns,
+            sql,
+            or_replace,
+        } => create_view(tx, name, columns, sql, or_replace),
+        Statement::DropView { name, if_exists } => drop_view(tx, &name, if_exists),
+        Statement::CreateSequence {
+            name,
+            if_not_exists,
+            start,
+            increment,
+            min,
+            max,
+            cycle,
+        } => create_sequence(tx, name, if_not_exists, start, increment, min, max, cycle),
+        Statement::DropSequence { name, if_exists } => drop_sequence(tx, &name, if_exists),
+        Statement::Insert {
+            table,
+            columns,
+            rows,
+        } => insert(tx, ctx, &table, columns.as_deref(), &rows, params),
+        Statement::Update {
+            table,
+            assignments,
+            filter,
+        } => update(tx, ctx, &table, &assignments, filter.as_ref(), params),
+        Statement::Delete { table, filter } => delete(tx, ctx, &table, filter.as_ref(), params),
+        Statement::Analyze { table } => analyze(tx, table.as_deref()),
+        _ => Err(Error::internal("statement is not a mutation")),
+    }
+}
+
+// 以下函数从 M1 延续，签名增加 ctx 以支持 DEFAULT 中的 nextval。
+
+fn create_table(
+    tx: &mut dyn WriteTransaction,
+    name: String,
+    columns: Vec<ColumnDef>,
+    primary_key: Vec<String>,
+    unique_defs: Vec<UniqueDef>,
+    check_defs: Vec<CheckDef>,
+    if_not_exists: bool,
+) -> Result<QueryResult> {
+    if catalog::get_table(tx.as_read(), &name)?.is_some()
+        || catalog::get_view(tx.as_read(), &name)?.is_some()
+    {
+        if if_not_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P07",
+            format!("relation \"{name}\" already exists"),
+        ));
+    }
+    if columns.is_empty() {
+        return Err(Error::sql("42601", "table must have at least one column"));
+    }
+    if primary_key.is_empty() {
+        return Err(Error::sql(
+            "0A000",
+            "tables without PRIMARY KEY are not supported",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for column in &columns {
+        if !seen.insert(column.name.clone()) {
+            return Err(Error::sql(
+                "42701",
+                format!("column \"{}\" specified more than once", column.name),
+            ));
+        }
+    }
+    for key in &primary_key {
+        if !columns.iter().any(|column| &column.name == key) {
+            return Err(Error::sql(
+                "42703",
+                format!("column \"{key}\" named in key does not exist"),
+            ));
+        }
+    }
+
+    let mut unique_constraints: Vec<UniqueConstraint> = Vec::new();
+    for column in &columns {
+        if column.unique {
+            unique_constraints.push(UniqueConstraint {
+                name: format!("{name}_{}_key", column.name),
+                columns: vec![column.name.clone()],
+            });
+        }
+    }
+    for def in unique_defs {
+        let constraint_name = def
+            .name
+            .unwrap_or_else(|| format!("{}_{}_key", name, def.columns.join("_")));
+        for column in &def.columns {
+            if !columns.iter().any(|item| &item.name == column) {
+                return Err(Error::sql(
+                    "42703",
+                    format!("column \"{column}\" named in unique constraint does not exist"),
+                ));
+            }
+        }
+        unique_constraints.push(UniqueConstraint {
+            name: constraint_name,
+            columns: def.columns,
+        });
+    }
+
+    let mut checks = Vec::new();
+    for def in check_defs {
+        let expression = def.expression.trim().to_string();
+        crate::parser::parse_expression(&expression)?;
+        checks.push(CheckConstraint {
+            name: def
+                .name
+                .unwrap_or_else(|| format!("{name}_check{}", checks.len() + 1)),
+            expression,
+        });
+    }
+
+    let table = Table {
+        name,
+        columns: columns
+            .into_iter()
+            .map(|column| catalog::Column {
+                name: column.name,
+                ty: column.ty,
+                not_null: column.not_null || column.primary,
+                default: column.default,
+            })
+            .collect(),
+        primary_key,
+        unique_constraints,
+        checks,
+    };
+    catalog::create_table(tx, &table)?;
+    Ok(QueryResult::empty())
+}
+
+fn create_view(
+    tx: &mut dyn WriteTransaction,
+    name: String,
+    columns: Vec<String>,
+    sql: String,
+    or_replace: bool,
+) -> Result<QueryResult> {
+    if catalog::get_table(tx.as_read(), &name)?.is_some() {
+        return Err(Error::sql(
+            "42P07",
+            format!("relation \"{name}\" already exists"),
+        ));
+    }
+    if !or_replace && catalog::get_view(tx.as_read(), &name)?.is_some() {
+        return Err(Error::sql(
+            "42P07",
+            format!("view \"{name}\" already exists"),
+        ));
+    }
+    let Statement::Select(_) = crate::parser::parse(&sql)? else {
+        return Err(Error::sql("42601", "view must be defined by SELECT"));
+    };
+    let view = View { name, columns, sql };
+    if or_replace {
+        catalog::replace_view(tx, &view)?;
+    } else {
+        catalog::create_view(tx, &view)?;
+    }
+    Ok(QueryResult::empty())
+}
+
+fn drop_view(tx: &mut dyn WriteTransaction, name: &str, if_exists: bool) -> Result<QueryResult> {
+    if !catalog::drop_view(tx, name)? {
+        if if_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P01",
+            format!("view \"{name}\" does not exist"),
+        ));
+    }
+    Ok(QueryResult::empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_sequence(
+    tx: &mut dyn WriteTransaction,
+    name: String,
+    if_not_exists: bool,
+    start: i64,
+    increment: i64,
+    min: Option<i64>,
+    max: Option<i64>,
+    cycle: bool,
+) -> Result<QueryResult> {
+    if catalog::get_sequence(tx.as_read(), &name)?.is_some() {
+        if if_not_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P07",
+            format!("sequence \"{name}\" already exists"),
+        ));
+    }
+    if increment == 0 {
+        return Err(Error::sql("22023", "sequence increment must not be zero"));
+    }
+    let min = min.unwrap_or(if increment > 0 { 1 } else { i64::MIN });
+    let max = max.unwrap_or(if increment > 0 { i64::MAX } else { -1 });
+    if min > max {
+        return Err(Error::sql(
+            "22023",
+            "sequence minvalue must not exceed maxvalue",
+        ));
+    }
+    if start < min || start > max {
+        return Err(Error::sql("22023", "sequence start is out of range"));
+    }
+    let sequence = Sequence {
+        name,
+        start,
+        increment,
+        min,
+        max,
+        cycle,
+        current: start,
+        called: false,
+    };
+    catalog::create_sequence(tx, &sequence)?;
+    Ok(QueryResult::empty())
+}
+
+fn drop_sequence(
+    tx: &mut dyn WriteTransaction,
+    name: &str,
+    if_exists: bool,
+) -> Result<QueryResult> {
+    if !catalog::drop_sequence(tx, name)? {
+        if if_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P01",
+            format!("sequence \"{name}\" does not exist"),
+        ));
+    }
+    Ok(QueryResult::empty())
+}
+
+fn load_table(tx: &dyn ReadTransaction, name: &str) -> Result<Table> {
+    catalog::get_table(tx, name)?
+        .ok_or_else(|| Error::sql("42P01", format!("relation \"{name}\" does not exist")))
+}
+
+fn table_lock_key(table: &str) -> Vec<u8> {
+    format!("__table__/{table}").into_bytes()
+}
+
+fn load_checks(table: &Table) -> Result<Vec<(String, Expr)>> {
+    table
+        .checks
+        .iter()
+        .map(|check| {
+            Ok((
+                check.name.clone(),
+                crate::parser::parse_expression(&check.expression)?,
+            ))
+        })
+        .collect()
+}
+
+fn evaluate_checks(
+    table: &Table,
+    checks: &[(String, Expr)],
+    values: &[Value],
+    ctx: &mut ExecContext,
+    params: &[Value],
+) -> Result<()> {
+    for (name, expression) in checks {
+        let env = Env {
+            columns: &table
+                .columns
+                .iter()
+                .map(|column| ColumnMeta {
+                    qualifier: None,
+                    name: column.name.clone(),
+                    ty: column.ty,
+                })
+                .collect::<Vec<_>>(),
+            row: values,
+            outer: None,
+        };
+        if eval(expression, &env, ctx, params)?.truth() == Some(false) {
+            return Err(Error::sql(
+                "23514",
+                format!("new row violates check constraint \"{name}\""),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn scan_rows(tx: &dyn ReadTransaction, table: &Table) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+    let mut rows = Vec::new();
+    for item in tx.scan_prefix(&catalog::row_prefix(&table.name))? {
+        let (key, bytes) = item?;
+        rows.push((key, decode_stored_row(table, &bytes)?));
+    }
+    Ok(rows)
+}
+
+fn encode_stored_row(values: &[Value]) -> Vec<u8> {
+    let cells: Vec<Option<Vec<u8>>> = values.iter().map(Value::encode_cell).collect();
+    encode_revisioned(ROW_TYPE, 1, &encode_row(&cells))
+}
+
+fn decode_stored_row(table: &Table, bytes: &[u8]) -> Result<Vec<Value>> {
+    let payload = decode_revisioned(bytes, ROW_TYPE, 1)?;
+    let cells = dayudb_encoding::decode_row(payload)?;
+    if cells.len() != table.columns.len() {
+        return Err(Error::internal("row column count does not match schema"));
+    }
+    let mut values = Vec::with_capacity(cells.len());
+    for (cell, column) in cells.into_iter().zip(&table.columns) {
+        values.push(match cell {
+            None => Value::Null,
+            Some(bytes) => Value::decode_cell(column.ty, &bytes)?,
+        });
+    }
+    Ok(values)
+}
+
+fn row_key(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
+    let mut parts = Vec::with_capacity(table.primary_key.len());
+    for index in table.primary_key_indices() {
+        let value = &values[index];
+        if value.is_null() {
+            return Err(Error::sql(
+                "23502",
+                format!(
+                    "null value in column \"{}\" violates not-null constraint",
+                    table.columns[index].name
+                ),
+            ));
+        }
+        parts.push(key_part(value)?);
+    }
+    Ok(catalog::row_key(&table.name, &encode_key(&parts)))
+}
+
+fn key_part(value: &Value) -> Result<KeyPart<'_>> {
+    Ok(match value {
+        Value::BigInt(value) => KeyPart::Int(*value),
+        Value::Double(value) => KeyPart::Float(*value),
+        Value::Numeric(value) => KeyPart::Numeric(value),
+        Value::Text(value) => KeyPart::Text(value),
+        Value::Boolean(value) => KeyPart::Bool(*value),
+        Value::Date(value) => KeyPart::Date(*value),
+        Value::Time(value) => KeyPart::Time(*value),
+        Value::Timestamp(value) => KeyPart::Timestamp(*value),
+        Value::TimestampTz(value) => KeyPart::TimestampTz(*value),
+        Value::Interval {
+            months,
+            days,
+            micros,
+        } => KeyPart::Interval(*months, *days, *micros),
+        Value::Bytea(value) => KeyPart::Bytes(value),
+        Value::Null => KeyPart::Null,
+    })
+}
+
+fn extract_pk(table: &Table, key: &[u8]) -> Result<Vec<u8>> {
+    let prefix = catalog::row_prefix(&table.name);
+    key.strip_prefix(prefix.as_slice())
+        .map(|value| value.to_vec())
+        .ok_or_else(|| Error::internal("row key does not match table prefix"))
+}
+
+fn validate_row(table: &Table, values: &[Value]) -> Result<()> {
+    for (index, column) in table.columns.iter().enumerate() {
+        let is_pk = table.primary_key.iter().any(|name| name == &column.name);
+        if (column.not_null || is_pk) && values[index].is_null() {
+            return Err(Error::sql(
+                "23502",
+                format!(
+                    "null value in column \"{}\" violates not-null constraint",
+                    column.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_unique_constraints(
+    tx: &dyn ReadTransaction,
+    table: &Table,
+    values: &[Value],
+    skip_key: Option<&[u8]>,
+) -> Result<()> {
+    for (name, indices) in table.unique_column_groups() {
+        if indices.iter().any(|index| values[*index].is_null()) {
+            continue;
+        }
+        for (key, row) in scan_rows(tx, table)? {
+            if skip_key.is_some_and(|skip| skip == key.as_slice()) {
+                continue;
+            }
+            if indices
+                .iter()
+                .all(|index| row[*index].compare(&values[*index]) == Some(Ordering::Equal))
+            {
+                return Err(Error::sql(
+                    "23505",
+                    format!("duplicate key value violates unique constraint \"{name}\""),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn coerce(value: Value, ty: ColumnType, column: &str) -> Result<Value> {
+    let result = match (value, ty) {
+        (Value::Null, _) => Value::Null,
+        (Value::BigInt(value), ColumnType::BigInt) => Value::BigInt(value),
+        (Value::BigInt(value), ColumnType::Double) => Value::Double(value as f64),
+        (Value::Double(value), ColumnType::Double) => Value::Double(value),
+        (Value::Numeric(value), ColumnType::Numeric { .. }) => Value::Numeric(value),
+        (
+            value @ (Value::BigInt(_) | Value::Double(_) | Value::Text(_)),
+            ColumnType::Numeric { precision, scale },
+        ) => Value::Numeric(coerce_numeric(&value, precision, scale)?),
+        (Value::Text(value), ColumnType::Text) => Value::Text(value),
+        (Value::Boolean(value), ColumnType::Boolean) => Value::Boolean(value),
+        (Value::Date(value), ColumnType::Date) => Value::Date(value),
+        (Value::Time(value), ColumnType::Time) => Value::Time(value),
+        (Value::Timestamp(value), ColumnType::Timestamp) => Value::Timestamp(value),
+        (Value::Timestamp(value), ColumnType::TimestampTz) => Value::TimestampTz(value),
+        (Value::TimestampTz(value), ColumnType::TimestampTz) => Value::TimestampTz(value),
+        (
+            Value::Interval {
+                months,
+                days,
+                micros,
+            },
+            ColumnType::Interval,
+        ) => Value::Interval {
+            months,
+            days,
+            micros,
+        },
+        (Value::Bytea(value), ColumnType::Bytea) => Value::Bytea(value),
+        (value, ty) => {
+            return Err(Error::sql(
+                "42804",
+                format!(
+                    "column \"{column}\" is of type {} but expression is of type {}",
+                    ty.name(),
+                    value.type_name()
+                ),
+            ))
+        }
+    };
+    Ok(result)
+}
+
+fn decode_default(table: &Table, index: usize) -> Result<Option<Expr>> {
+    table.columns[index]
+        .default
+        .as_deref()
+        .map(crate::parser::parse_expression)
+        .transpose()
+}
+
+fn insert(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    table_name: &str,
+    columns: Option<&[String]>,
+    rows: &[Vec<Expr>],
+    params: &[Value],
+) -> Result<QueryResult> {
+    let table = load_table(tx.as_read(), table_name)?;
+    let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
+    let checks = load_checks(&table)?;
+    tx.lock(&table_lock_key(table_name), false)?;
+
+    let targets: Vec<usize> = match columns {
+        Some(names) => {
+            let mut seen = std::collections::HashSet::new();
+            let mut targets = Vec::with_capacity(names.len());
+            for name in names {
+                if !seen.insert(name) {
+                    return Err(Error::sql(
+                        "42701",
+                        format!("column \"{name}\" specified more than once"),
+                    ));
+                }
+                let (index, _) = table.column(name).ok_or_else(|| {
+                    Error::sql(
+                        "42703",
+                        format!(
+                            "column \"{name}\" of relation \"{}\" does not exist",
+                            table.name
+                        ),
+                    )
+                })?;
+                targets.push(index);
+            }
+            targets
+        }
+        None => (0..table.columns.len()).collect(),
+    };
+
+    let mut affected = 0;
+    for expressions in rows {
+        let defaults_only = expressions.is_empty() && columns.is_none();
+        if !defaults_only && expressions.len() != targets.len() {
+            return Err(Error::sql(
+                "42601",
+                format!(
+                    "INSERT has {} expressions but {} target columns",
+                    expressions.len(),
+                    targets.len()
+                ),
+            ));
+        }
+        let mut values = vec![Value::Null; table.columns.len()];
+        let empty: &[Value] = &[];
+        let env = Env {
+            columns: &[],
+            row: empty,
+            outer: None,
+        };
+        if defaults_only {
+            for (index, _) in table.columns.iter().enumerate() {
+                if let Some(default) = decode_default(&table, index)? {
+                    values[index] = eval(&default, &env, ctx, params)?;
+                }
+            }
+        } else {
+            for (expression, index) in expressions.iter().zip(&targets) {
+                values[*index] = match expression {
+                    Expr::Default => match decode_default(&table, *index)? {
+                        Some(default) => eval(&default, &env, ctx, params)?,
+                        None => Value::Null,
+                    },
+                    other => eval(other, &env, ctx, params)?,
+                };
+            }
+            for (index, _) in table.columns.iter().enumerate() {
+                if !targets.contains(&index) {
+                    if let Some(default) = decode_default(&table, index)? {
+                        values[index] = eval(&default, &env, ctx, params)?;
+                    }
+                }
+            }
+        }
+        for (index, column) in table.columns.iter().enumerate() {
+            values[index] = coerce(values[index].clone(), column.ty, &column.name)?;
+        }
+        validate_row(&table, &values)?;
+        evaluate_checks(&table, &checks, &values, ctx, params)?;
+
+        let key = row_key(&table, &values)?;
+        if tx.get(&key)?.is_some() {
+            return Err(Error::sql(
+                "23505",
+                format!(
+                    "duplicate key value violates unique constraint \"{}_pkey\"",
+                    table.name
+                ),
+            ));
+        }
+        check_unique_constraints(tx.as_read(), &table, &values, None)?;
+        check_unique_indexes(tx.as_read(), &indexes, &table, &values, None)?;
+        tx.set(&key, &encode_stored_row(&values))?;
+        write_index_entries(tx, &indexes, &table, &values, &extract_pk(&table, &key)?)?;
+        affected += 1;
+    }
+    Ok(QueryResult {
+        affected,
+        ..QueryResult::default()
+    })
+}
+
+fn update(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    table_name: &str,
+    assignments: &[(String, Expr)],
+    filter: Option<&Expr>,
+    params: &[Value],
+) -> Result<QueryResult> {
+    let table = load_table(tx.as_read(), table_name)?;
+    let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
+    let checks = load_checks(&table)?;
+    tx.lock(&table_lock_key(table_name), false)?;
+
+    let mut seen = std::collections::HashSet::new();
+    for (name, _) in assignments {
+        if !seen.insert(name.clone()) {
+            return Err(Error::sql(
+                "42601",
+                format!("column \"{name}\" assigned more than once"),
+            ));
+        }
+        if table.column(name).is_none() {
+            return Err(Error::sql(
+                "42703",
+                format!(
+                    "column \"{name}\" of relation \"{}\" does not exist",
+                    table.name
+                ),
+            ));
+        }
+    }
+
+    let mut affected = 0;
+    for (key, row) in scan_rows(tx.as_read(), &table)? {
+        let columns = table
+            .columns
+            .iter()
+            .map(|column| ColumnMeta {
+                qualifier: None,
+                name: column.name.clone(),
+                ty: column.ty,
+            })
+            .collect::<Vec<_>>();
+        let env = Env {
+            columns: &columns,
+            row: &row,
+            outer: None,
+        };
+        if let Some(filter) = filter {
+            if eval(filter, &env, ctx, params)?.truth() != Some(true) {
+                continue;
+            }
+        }
+        let mut values = row.clone();
+        for (name, expression) in assignments {
+            let (index, column) = table.column(name).expect("validated above");
+            values[index] = coerce(eval(expression, &env, ctx, params)?, column.ty, name)?;
+        }
+        validate_row(&table, &values)?;
+        evaluate_checks(&table, &checks, &values, ctx, params)?;
+
+        let new_key = row_key(&table, &values)?;
+        if new_key != key && tx.get(&new_key)?.is_some() {
+            return Err(Error::sql(
+                "23505",
+                format!(
+                    "duplicate key value violates unique constraint \"{}_pkey\"",
+                    table.name
+                ),
+            ));
+        }
+        let old_pk = extract_pk(&table, &key)?;
+        check_unique_constraints(tx.as_read(), &table, &values, Some(&key))?;
+        check_unique_indexes(
+            tx.as_read(),
+            &indexes,
+            &table,
+            &values,
+            Some((&key, &old_pk)),
+        )?;
+
+        delete_index_entries(tx, &indexes, &table, &row, &old_pk)?;
+        if new_key != key {
+            tx.delete(&key)?;
+        }
+        let new_pk = extract_pk(&table, &new_key)?;
+        tx.set(&new_key, &encode_stored_row(&values))?;
+        write_index_entries(tx, &indexes, &table, &values, &new_pk)?;
+        affected += 1;
+    }
+    Ok(QueryResult {
+        affected,
+        ..QueryResult::default()
+    })
+}
+
+fn delete(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    table_name: &str,
+    filter: Option<&Expr>,
+    params: &[Value],
+) -> Result<QueryResult> {
+    let table = load_table(tx.as_read(), table_name)?;
+    let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
+    tx.lock(&table_lock_key(table_name), false)?;
+    let mut affected = 0;
+    for (key, row) in scan_rows(tx.as_read(), &table)? {
+        let columns = table
+            .columns
+            .iter()
+            .map(|column| ColumnMeta {
+                qualifier: None,
+                name: column.name.clone(),
+                ty: column.ty,
+            })
+            .collect::<Vec<_>>();
+        let env = Env {
+            columns: &columns,
+            row: &row,
+            outer: None,
+        };
+        if let Some(filter) = filter {
+            if eval(filter, &env, ctx, params)?.truth() != Some(true) {
+                continue;
+            }
+        }
+        let pk = extract_pk(&table, &key)?;
+        delete_index_entries(tx, &indexes, &table, &row, &pk)?;
+        tx.delete(&key)?;
+        affected += 1;
+    }
+    Ok(QueryResult {
+        affected,
+        ..QueryResult::default()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 索引
+// ---------------------------------------------------------------------------
+
+fn encode_index_values(index: &Index, table: &Table, row: &[Value]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for column in &index.columns {
+        let (idx, _) = table.column(&column.name).ok_or_else(|| {
+            Error::sql(
+                "42703",
+                format!("index column \"{}\" does not exist", column.name),
+            )
+        })?;
+        let mut encoded = encode_key(&[key_part(&row[idx])?]);
+        if column.desc {
+            for byte in &mut encoded {
+                *byte ^= 0xFF;
+            }
+        }
+        out.extend_from_slice(&encoded);
+    }
+    Ok(out)
+}
+
+fn values_contain_null(index: &Index, row: &[Value], table: &Table) -> Result<bool> {
+    for column in &index.columns {
+        let (idx, _) = table.column(&column.name).ok_or_else(|| {
+            Error::sql(
+                "42703",
+                format!("index column \"{}\" does not exist", column.name),
+            )
+        })?;
+        if row[idx].is_null() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn write_index_entries(
+    tx: &mut dyn WriteTransaction,
+    indexes: &[Index],
+    table: &Table,
+    values: &[Value],
+    pk: &[u8],
+) -> Result<()> {
+    for index in indexes {
+        let encoded = encode_index_values(index, table, values)?;
+        tx.set(&catalog::index_entry_key(&index.name, &encoded, pk), pk)?;
+    }
+    Ok(())
+}
+
+fn delete_index_entries(
+    tx: &mut dyn WriteTransaction,
+    indexes: &[Index],
+    table: &Table,
+    values: &[Value],
+    pk: &[u8],
+) -> Result<()> {
+    for index in indexes {
+        let encoded = encode_index_values(index, table, values)?;
+        tx.delete(&catalog::index_entry_key(&index.name, &encoded, pk))?;
+    }
+    Ok(())
+}
+
+fn delete_all_index_entries(tx: &mut dyn WriteTransaction, name: &str) -> Result<()> {
+    let keys: Vec<Vec<u8>> = tx
+        .scan_prefix(&catalog::index_data_prefix(name))?
+        .map(|item| item.map(|(key, _)| key))
+        .collect::<std::result::Result<_, _>>()?;
+    for key in keys {
+        tx.delete(&key)?;
+    }
+    Ok(())
+}
+
+fn first_index_entry(
+    tx: &dyn ReadTransaction,
+    index: &Index,
+    encoded_values: &[u8],
+) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let item = tx
+        .scan_prefix(&catalog::index_values_prefix(&index.name, encoded_values))?
+        .next()
+        .transpose()?;
+    Ok(item)
+}
+
+fn check_unique_indexes(
+    tx: &dyn ReadTransaction,
+    indexes: &[Index],
+    table: &Table,
+    values: &[Value],
+    skip: Option<(&[u8], &[u8])>,
+) -> Result<()> {
+    for index in indexes.iter().filter(|index| index.unique) {
+        if values_contain_null(index, values, table)? {
+            continue;
+        }
+        let encoded = encode_index_values(index, table, values)?;
+        if let Some((_, existing)) = first_index_entry(tx, index, &encoded)? {
+            if let Some((_, old_pk)) = skip {
+                if existing == old_pk {
+                    continue;
+                }
+            }
+            return Err(Error::sql(
+                "23505",
+                format!(
+                    "duplicate key value violates unique constraint \"{}\"",
+                    index.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn create_index(
+    tx: &mut dyn WriteTransaction,
+    name: String,
+    table_name: &str,
+    columns: Vec<IndexColumnDef>,
+    unique: bool,
+    if_not_exists: bool,
+) -> Result<QueryResult> {
+    if catalog::get_index(tx.as_read(), &name)?.is_some() {
+        if if_not_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P07",
+            format!("index \"{name}\" already exists"),
+        ));
+    }
+    let table = load_table(tx.as_read(), table_name)?;
+    let mut index_columns = Vec::new();
+    for column in &columns {
+        if table.column(&column.name).is_none() {
+            return Err(Error::sql(
+                "42703",
+                format!(
+                    "column \"{}\" of relation \"{table_name}\" does not exist",
+                    column.name
+                ),
+            ));
+        }
+        index_columns.push(CatalogIndexColumn {
+            name: column.name.clone(),
+            desc: column.desc,
+        });
+    }
+    let index = Index {
+        name: name.clone(),
+        table: table_name.to_string(),
+        columns: index_columns,
+        unique,
+    };
+    tx.lock(&table_lock_key(table_name), true)?;
+    for (key, row) in scan_rows(tx.as_read(), &table)? {
+        let encoded = encode_index_values(&index, &table, &row)?;
+        let pk = extract_pk(&table, &key)?;
+        if unique && !values_contain_null(&index, &row, &table)? {
+            if let Some((_, existing)) = first_index_entry(tx.as_read(), &index, &encoded)? {
+                if existing != pk {
+                    return Err(Error::sql(
+                        "23505",
+                        format!("duplicate key value violates unique constraint \"{name}\""),
+                    ));
+                }
+            }
+        }
+        tx.set(&catalog::index_entry_key(&name, &encoded, &pk), &pk)?;
+    }
+    catalog::create_index(tx, &index)?;
+    Ok(QueryResult::empty())
+}
+
+fn drop_index(tx: &mut dyn WriteTransaction, name: &str, if_exists: bool) -> Result<QueryResult> {
+    if catalog::get_index(tx.as_read(), name)?.is_none() {
+        if if_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42704",
+            format!("index \"{name}\" does not exist"),
+        ));
+    }
+    delete_all_index_entries(tx, name)?;
+    catalog::drop_index(tx, name)?;
+    Ok(QueryResult::empty())
+}
+
+fn drop_table(tx: &mut dyn WriteTransaction, name: &str, if_exists: bool) -> Result<QueryResult> {
+    if catalog::get_table(tx.as_read(), name)?.is_none() {
+        if if_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P01",
+            format!("relation \"{name}\" does not exist"),
+        ));
+    }
+    for index in catalog::list_indexes(tx.as_read(), Some(name))? {
+        delete_all_index_entries(tx, &index.name)?;
+        catalog::drop_index(tx, &index.name)?;
+    }
+    let keys: Vec<Vec<u8>> = tx
+        .scan_prefix(&catalog::row_prefix(name))?
+        .map(|item| item.map(|(key, _)| key))
+        .collect::<std::result::Result<_, _>>()?;
+    for key in keys {
+        tx.delete(&key)?;
+    }
+    catalog::drop_table(tx, name)?;
+    Ok(QueryResult::empty())
+}
+
+// ---------------------------------------------------------------------------
+// EXPLAIN
+// ---------------------------------------------------------------------------
+
+pub(crate) fn explain(
+    statement: &Statement,
+    tx: &dyn ReadTransaction,
+    _ctx: &mut ExecContext,
+    params: &[Value],
+) -> Result<QueryResult> {
+    let mut lines = Vec::new();
+    match statement {
+        Statement::Select(query) => explain_query(tx, query, &mut lines, 0, params)?,
+        Statement::Insert { table, .. } => lines.push(format!("Insert on {table}")),
+        Statement::Update { table, .. } => lines.push(format!("Update on {table}")),
+        Statement::Delete { table, .. } => lines.push(format!("Delete on {table}")),
+        Statement::CreateTable { name, .. } => lines.push(format!("CreateTable {name}")),
+        Statement::DropTable { name, .. } => lines.push(format!("DropTable {name}")),
+        Statement::CreateIndex { name, .. } => lines.push(format!("CreateIndex {name}")),
+        Statement::DropIndex { name, .. } => lines.push(format!("DropIndex {name}")),
+        Statement::CreateView { name, .. } => lines.push(format!("CreateView {name}")),
+        Statement::DropView { name, .. } => lines.push(format!("DropView {name}")),
+        Statement::CreateSequence { name, .. } => lines.push(format!("CreateSequence {name}")),
+        Statement::DropSequence { name, .. } => lines.push(format!("DropSequence {name}")),
+        _ => {
+            return Err(Error::sql(
+                "0A000",
+                "EXPLAIN is not supported for this statement",
+            ))
+        }
+    }
+    Ok(QueryResult {
+        columns: vec![ColumnInfo {
+            name: "QUERY PLAN".into(),
+            ty: ColumnType::Text,
+        }],
+        rows: lines
+            .into_iter()
+            .map(|line| vec![Value::Text(line)])
+            .collect(),
+        affected: 0,
+    })
+}
+
+fn explain_query(
+    tx: &dyn ReadTransaction,
+    query: &Query,
+    lines: &mut Vec<String>,
+    indent: usize,
+    params: &[Value],
+) -> Result<()> {
+    let pad = "  ".repeat(indent);
+    match &query.body {
+        QueryBody::Select(select) => {
+            if select.distinct {
+                lines.push(format!("{pad}Distinct"));
+            }
+            let aggregate = !select.group_by.is_empty()
+                || select
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, SelectItem::Expr(expr, _) if has_aggregate(expr)));
+            if aggregate {
+                lines.push(format!("{pad}HashAggregate"));
+            }
+            if let Some(FromItem::Table { name, .. }) = &select.from {
+                let table = load_table(tx, name)?;
+                let plan = estimate_access(tx, &table, select.filter.as_ref(), params)?;
+                let stats = if plan.has_stats { "" } else { ", no stats" };
+                match plan.path {
+                    AccessPath::Index(index) => lines.push(format!(
+                        "{pad}IndexScan using {} on {} (rows={:.0}, cost={:.2}{})",
+                        index.name, name, plan.rows, plan.cost, stats
+                    )),
+                    AccessPath::Seq => lines.push(format!(
+                        "{pad}SeqScan on {name} (rows={:.0}, cost={:.2}{})",
+                        plan.rows, plan.cost, stats
+                    )),
+                }
+            } else if let Some(from) = &select.from {
+                explain_from(tx, from, lines, indent + 1)?;
+            }
+            if select.filter.is_some() {
+                lines.push(format!("{pad}Filter"));
+            }
+            lines.push(format!("{pad}Project"));
+            if !query.order_by.is_empty() {
+                lines.push(format!("{pad}Sort"));
+            }
+            if query.limit.is_some() {
+                lines.push(format!("{pad}Limit"));
+            }
+        }
+        QueryBody::Nested(inner) => explain_query(tx, inner, lines, indent, params)?,
+        QueryBody::SetOp {
+            op,
+            all,
+            left,
+            right,
+        } => {
+            let name = match op {
+                SetOp::Union => "Union",
+                SetOp::Intersect => "Intersect",
+                SetOp::Except => "Except",
+            };
+            lines.push(format!(
+                "{pad}SetOp {name}{}",
+                if *all { " ALL" } else { "" }
+            ));
+            explain_query(tx, left, lines, indent + 1, params)?;
+            explain_query(tx, right, lines, indent + 1, params)?;
+        }
+    }
+    Ok(())
+}
+
+fn analyze(tx: &mut dyn WriteTransaction, table: Option<&str>) -> Result<QueryResult> {
+    let tables = match table {
+        Some(name) => vec![load_table(tx.as_read(), name)?],
+        None => catalog::list_tables(tx.as_read())?,
+    };
+    for table in tables {
+        let rows = scan_rows(tx.as_read(), &table)?;
+        let row_count = rows.len() as f64;
+        let mut total_bytes = 0.0;
+        let mut columns: Vec<catalog::ColumnStats> = table
+            .columns
+            .iter()
+            .map(|_| catalog::ColumnStats {
+                null_frac: 0.0,
+                distinct: 0.0,
+                min: None,
+                max: None,
+                avg_width: 0.0,
+            })
+            .collect();
+        let mut distinct_sets: Vec<std::collections::HashSet<Vec<u8>>> = (0..table.columns.len())
+            .map(|_| std::collections::HashSet::new())
+            .collect();
+        let mut null_counts = vec![0usize; table.columns.len()];
+        let mut widths = vec![0usize; table.columns.len()];
+        for (_, row) in &rows {
+            for (index, value) in row.iter().enumerate() {
+                total_bytes += value.encode_cell().map_or(1.0, |cell| cell.len() as f64);
+                match value.encode_cell() {
+                    None => null_counts[index] += 1,
+                    Some(cell) => {
+                        widths[index] += cell.len();
+                        distinct_sets[index].insert(cell);
+                        let less = match &columns[index].min {
+                            None => true,
+                            Some(min) => {
+                                value.compare(
+                                    &Value::decode_cell(table.columns[index].ty, min.as_slice())
+                                        .unwrap_or(Value::Null),
+                                ) == Some(Ordering::Less)
+                            }
+                        };
+                        if less {
+                            columns[index].min = value.encode_cell();
+                        }
+                        let greater = match &columns[index].max {
+                            None => true,
+                            Some(max) => {
+                                value.compare(
+                                    &Value::decode_cell(table.columns[index].ty, max.as_slice())
+                                        .unwrap_or(Value::Null),
+                                ) == Some(Ordering::Greater)
+                            }
+                        };
+                        if greater {
+                            columns[index].max = value.encode_cell();
+                        }
+                    }
+                }
+            }
+        }
+        for (index, stats) in columns.iter_mut().enumerate() {
+            stats.null_frac = if row_count > 0.0 {
+                null_counts[index] as f64 / row_count
+            } else {
+                0.0
+            };
+            stats.distinct = distinct_sets[index].len() as f64;
+            stats.avg_width = if row_count > 0.0 {
+                widths[index] as f64 / row_count
+            } else {
+                0.0
+            };
+        }
+        catalog::put_stats(
+            tx,
+            &table.name,
+            &catalog::TableStats {
+                row_count,
+                total_bytes: total_bytes.max(8192.0),
+                columns,
+            },
+        )?;
+    }
+    Ok(QueryResult::empty())
+}
+
+fn explain_from(
+    tx: &dyn ReadTransaction,
+    item: &FromItem,
+    lines: &mut Vec<String>,
+    indent: usize,
+) -> Result<()> {
+    let pad = "  ".repeat(indent);
+    match item {
+        FromItem::Table { name, .. } => {
+            let table = load_table(tx, name)?;
+            let stats = catalog::get_stats(tx, name)?;
+            let rows = stats.as_ref().map_or(1000.0, |stats| stats.row_count);
+            let cost = estimate_seq_cost(&table, stats.as_ref(), rows);
+            lines.push(format!(
+                "{pad}SeqScan on {name} (rows={rows:.0}, cost={cost:.2}{})",
+                if stats.is_some() { "" } else { ", no stats" }
+            ));
+        }
+        FromItem::Derived { alias, .. } => {
+            lines.push(format!("{pad}Subquery {alias}"));
+        }
+        FromItem::Join {
+            left,
+            right,
+            kind,
+            on,
+            ..
+        } => {
+            let join = if on.is_some() && matches!(kind, JoinKind::Inner | JoinKind::Cross) {
+                "HashJoin"
+            } else {
+                "NestedLoopJoin"
+            };
+            lines.push(format!("{pad}{join} (rows=?, cost=?)"));
+            explain_from(tx, left, lines, indent + 1)?;
+            explain_from(tx, right, lines, indent + 1)?;
+        }
+    }
+    Ok(())
+}
+
+const DEFAULT_ROWS: f64 = 1000.0;
+const DEFAULT_DISTINCT: f64 = 100.0;
+const SEQ_PAGE_COST: f64 = 1.0;
+const RANDOM_PAGE_COST: f64 = 4.0;
+const CPU_TUPLE_COST: f64 = 0.01;
+const CPU_INDEX_TUPLE_COST: f64 = 0.005;
+
+#[derive(Clone)]
+enum AccessPath {
+    Seq,
+    Index(Index),
+}
+
+struct AccessPlan {
+    path: AccessPath,
+    rows: f64,
+    cost: f64,
+    has_stats: bool,
+}
+
+fn estimate_seq_cost(_table: &Table, stats: Option<&catalog::TableStats>, rows: f64) -> f64 {
+    let total_bytes = stats.map_or(rows * 64.0, |stats| stats.total_bytes.max(8192.0));
+    let pages = (total_bytes / 8192.0).max(1.0);
+    pages * SEQ_PAGE_COST + rows * CPU_TUPLE_COST
+}
+
+fn estimate_access(
+    tx: &dyn ReadTransaction,
+    table: &Table,
+    filter: Option<&Expr>,
+    params: &[Value],
+) -> Result<AccessPlan> {
+    let stats = catalog::get_stats(tx, &table.name)?;
+    let row_count = stats
+        .as_ref()
+        .map_or(DEFAULT_ROWS, |stats| stats.row_count.max(1.0));
+    let selectivity = filter.map_or(1.0, |filter| {
+        estimate_selectivity(filter, table, stats.as_ref(), params)
+    });
+    let matched = (row_count * selectivity).max(1.0).min(row_count);
+    let seq_cost = estimate_seq_cost(table, stats.as_ref(), matched);
+    let mut best = AccessPlan {
+        path: AccessPath::Seq,
+        rows: matched,
+        cost: seq_cost,
+        has_stats: stats.is_some(),
+    };
+
+    let indexes = catalog::list_indexes(tx, Some(&table.name))?;
+    for index in indexes {
+        if !index_supports_predicate(&index, filter, params) {
+            continue;
+        }
+        let index_cost = 0.2
+            + 0.2 * row_count.log10().max(1.0)
+            + matched * (CPU_INDEX_TUPLE_COST + RANDOM_PAGE_COST * 0.25);
+        if index_cost < best.cost {
+            best = AccessPlan {
+                path: AccessPath::Index(index),
+                rows: matched,
+                cost: index_cost,
+                has_stats: stats.is_some(),
+            };
+        }
+    }
+    Ok(best)
+}
+
+fn index_supports_predicate(index: &Index, filter: Option<&Expr>, params: &[Value]) -> bool {
+    let Some(filter) = filter else {
+        return false;
+    };
+    let Some(first) = index.columns.first() else {
+        return false;
+    };
+    conjuncts(filter).iter().any(|expr| match expr {
+        Expr::Binary(op, left, right) => {
+            matches!(
+                op,
+                BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) && ((column_name(left).is_some_and(|name| name == first.name)
+                && const_value(right, params).is_some())
+                || (column_name(right).is_some_and(|name| name == first.name)
+                    && const_value(left, params).is_some()))
+        }
+        Expr::InList { expr, .. } => column_name(expr).is_some_and(|name| name == first.name),
+        _ => false,
+    })
+}
+
+fn estimate_selectivity(
+    expr: &Expr,
+    table: &Table,
+    stats: Option<&catalog::TableStats>,
+    params: &[Value],
+) -> f64 {
+    match expr {
+        Expr::Binary(BinOp::And, left, right) => {
+            estimate_selectivity(left, table, stats, params)
+                * estimate_selectivity(right, table, stats, params)
+        }
+        Expr::Binary(BinOp::Or, left, right) => {
+            let left = estimate_selectivity(left, table, stats, params);
+            let right = estimate_selectivity(right, table, stats, params);
+            1.0 - (1.0 - left) * (1.0 - right)
+        }
+        Expr::Unary(UnOp::Not, inner) => 1.0 - estimate_selectivity(inner, table, stats, params),
+        Expr::Binary(op, left, right) => {
+            if let Some((column, constant, swapped)) = column_constant(left, right, params) {
+                let Some((index, column_meta)) = table.column(&column) else {
+                    return 0.33;
+                };
+                let column_stats = stats.and_then(|stats| stats.columns.get(index));
+                match op {
+                    BinOp::Eq => {
+                        1.0 / column_stats.map_or(DEFAULT_DISTINCT, |stats| stats.distinct.max(1.0))
+                    }
+                    BinOp::Ne => {
+                        1.0 - 1.0
+                            / column_stats.map_or(DEFAULT_DISTINCT, |stats| stats.distinct.max(1.0))
+                    }
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        range_selectivity(*op, swapped, column_meta.ty, column_stats, &constant)
+                    }
+                    _ => 0.33,
+                }
+            } else {
+                0.33
+            }
+        }
+        Expr::IsNull(inner, negated) => {
+            if let Some(name) = column_name(inner) {
+                if let Some((index, _)) = table.column(&name) {
+                    let null_frac = stats
+                        .and_then(|stats| stats.columns.get(index))
+                        .map_or(0.0, |stats| stats.null_frac);
+                    return if *negated { 1.0 - null_frac } else { null_frac };
+                }
+            }
+            0.33
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            if let Some(name) = column_name(expr) {
+                if let Some((index, _)) = table.column(&name) {
+                    let distinct = stats
+                        .and_then(|stats| stats.columns.get(index))
+                        .map_or(DEFAULT_DISTINCT, |stats| stats.distinct.max(1.0));
+                    let fraction = (list.len() as f64 / distinct).min(1.0);
+                    return if *negated { 1.0 - fraction } else { fraction };
+                }
+            }
+            0.33
+        }
+        _ => 0.33,
+    }
+}
+
+fn column_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Column(name) => Some(name.rsplit('.').next().unwrap_or(name).to_string()),
+        Expr::Cast(inner, _) => column_name(inner),
+        _ => None,
+    }
+}
+
+fn column_constant(left: &Expr, right: &Expr, params: &[Value]) -> Option<(String, Value, bool)> {
+    if let (Some(name), Some(value)) = (column_name(left), const_value(right, params)) {
+        return Some((name, value, false));
+    }
+    if let (Some(name), Some(value)) = (column_name(right), const_value(left, params)) {
+        return Some((name, value, true));
+    }
+    None
+}
+
+fn const_value(expr: &Expr, params: &[Value]) -> Option<Value> {
+    match expr {
+        Expr::Literal(value) => Some(value.clone()),
+        Expr::Param(index) => params.get(index - 1).cloned(),
+        Expr::Cast(inner, ty) => const_value(inner, params).and_then(|value| cast(value, *ty).ok()),
+        _ => None,
+    }
+}
+
+fn range_selectivity(
+    op: BinOp,
+    swapped: bool,
+    ty: ColumnType,
+    stats: Option<&catalog::ColumnStats>,
+    value: &Value,
+) -> f64 {
+    let Some(stats) = stats else {
+        return 0.33;
+    };
+    let (Some(min), Some(max)) = (&stats.min, &stats.max) else {
+        return 0.33;
+    };
+    let (Ok(min), Ok(max)) = (Value::decode_cell(ty, min), Value::decode_cell(ty, max)) else {
+        return 0.33;
+    };
+    let Some((min, max, value)) = numeric_triplet(&min, &max, value) else {
+        return 0.33;
+    };
+    if (max - min).abs() < f64::EPSILON {
+        return 0.33;
+    }
+    let op = if swapped {
+        match op {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::Le => BinOp::Ge,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::Ge => BinOp::Le,
+            other => other,
+        }
+    } else {
+        op
+    };
+    let fraction = match op {
+        BinOp::Lt | BinOp::Le => (value - min) / (max - min),
+        BinOp::Gt | BinOp::Ge => (max - value) / (max - min),
+        _ => 0.33,
+    };
+    fraction.clamp(0.0, 1.0)
+}
+
+fn numeric_triplet(min: &Value, max: &Value, value: &Value) -> Option<(f64, f64, f64)> {
+    let to_f64 = |value: &Value| match value {
+        Value::BigInt(value) => Some(*value as f64),
+        Value::Double(value) => Some(*value),
+        Value::Numeric(value) => value.to_f64(),
+        Value::Date(value) => Some(*value as f64),
+        Value::Time(value) | Value::Timestamp(value) | Value::TimestampTz(value) => {
+            Some(*value as f64)
+        }
+        _ => None,
+    };
+    Some((to_f64(min)?, to_f64(max)?, to_f64(value)?))
+}
+
+fn scan_table_index(
+    rt: &dyn ReadTransaction,
+    table: &Table,
+    index: &Index,
+    alias: &str,
+) -> Result<Relation> {
+    let columns = table
+        .columns
+        .iter()
+        .map(|column| ColumnMeta {
+            qualifier: Some(alias.to_string()),
+            name: column.name.clone(),
+            ty: column.ty,
+        })
+        .collect();
+    let mut rows = Vec::new();
+    let mut keys = Vec::new();
+    for item in rt.scan_prefix(&catalog::index_data_prefix(&index.name))? {
+        let (_, pk) = item?;
+        let key = catalog::row_key(&table.name, &pk);
+        if let Some(bytes) = rt.get(&key)? {
+            rows.push(decode_stored_row(table, &bytes)?);
+            keys.push(key);
+        }
+    }
+    Ok(Relation {
+        columns,
+        rows,
+        keys,
+    })
+}
+
+fn conjuncts(expr: &Expr) -> Vec<&Expr> {
+    match expr {
+        Expr::Binary(BinOp::And, left, right) => {
+            let mut out = conjuncts(left);
+            out.extend(conjuncts(right));
+            out
+        }
+        other => vec![other],
+    }
+}

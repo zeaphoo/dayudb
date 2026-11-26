@@ -1,0 +1,21 @@
+statement ok
+CREATE TABLE o (id BIGINT PRIMARY KEY, v BIGINT)
+
+statement ok
+INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+
+query
+SELECT count(*), sum(v) FROM o
+----
+3	60
+
+statement ok
+ANALYZE o
+
+query
+SELECT id FROM o WHERE id = 2
+----
+2
+
+statement error 42P01
+ANALYZE missing

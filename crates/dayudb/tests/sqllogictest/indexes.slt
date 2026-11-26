@@ -1,0 +1,42 @@
+statement ok
+CREATE TABLE i (id BIGINT PRIMARY KEY, name TEXT, age BIGINT, CHECK (age >= 0))
+
+statement ok
+INSERT INTO i VALUES (1, 'alice', 30), (2, 'bob', 20), (3, 'carol', 20)
+
+statement ok
+CREATE INDEX i_age ON i (age, name DESC)
+
+statement ok
+CREATE UNIQUE INDEX i_name ON i (name)
+
+query
+SELECT id FROM i WHERE age = 20 ORDER BY id
+----
+2
+3
+
+statement ok
+UPDATE i SET age = 31 WHERE id = 2
+
+query
+SELECT id FROM i WHERE age = 20
+----
+3
+
+query
+SELECT id FROM i WHERE age = 31
+----
+2
+
+statement error 23505
+INSERT INTO i VALUES (4, 'alice', 40)
+
+statement ok
+DELETE FROM i WHERE id = 3
+
+query
+SELECT id FROM i ORDER BY id
+----
+1
+2

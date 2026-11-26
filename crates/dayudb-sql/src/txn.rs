@@ -1,0 +1,402 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use dayudb_storage::{
+    Engine, Error, KeyIter, KeyRange, KvPair, ReadTransaction, Result, WriteTransaction,
+};
+
+use crate::ast::Isolation;
+
+/// 行级锁管理器：进程内共享，嵌入式与服务端共用。
+#[derive(Debug)]
+pub struct LockManager {
+    state: Mutex<LockState>,
+    wake: Condvar,
+    timeout: Mutex<Duration>,
+    next_tx: Mutex<u64>,
+}
+
+#[derive(Debug, Default)]
+struct LockState {
+    holders: HashMap<Vec<u8>, Vec<(u64, bool)>>,
+    held_by: HashMap<u64, HashSet<Vec<u8>>>,
+    waiting: HashMap<u64, Vec<u8>>,
+    aborted: HashSet<u64>,
+}
+
+impl Default for LockManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LockManager {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(LockState::default()),
+            wake: Condvar::new(),
+            timeout: Mutex::new(Duration::from_secs(5)),
+            next_tx: Mutex::new(1),
+        }
+    }
+
+    pub fn set_timeout(&self, timeout: Duration) {
+        *self.timeout.lock().expect("lock timeout poisoned") = timeout;
+    }
+
+    fn allocate(&self) -> u64 {
+        let mut next = self.next_tx.lock().expect("lock tx counter poisoned");
+        let id = *next;
+        *next += 1;
+        id
+    }
+
+    fn acquire(&self, tx: u64, key: &[u8], exclusive: bool) -> Result<()> {
+        let timeout = *self.timeout.lock().expect("lock timeout poisoned");
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().expect("lock state poisoned");
+
+        loop {
+            if state.aborted.remove(&tx) {
+                state.waiting.remove(&tx);
+                return Err(Error::Deadlock);
+            }
+            if compatible(&state, key, tx, exclusive) {
+                add_holder(&mut state, tx, key, exclusive);
+                state.waiting.remove(&tx);
+                return Ok(());
+            }
+
+            state.waiting.insert(tx, key.to_vec());
+            if let Some(victim) = detect_deadlock(&mut state, tx) {
+                state.aborted.insert(victim);
+                state.waiting.remove(&victim);
+                self.wake.notify_all();
+                if victim == tx {
+                    return Err(Error::Deadlock);
+                }
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                state.waiting.remove(&tx);
+                return Err(Error::LockTimeout);
+            }
+            let (guard, result) = self
+                .wake
+                .wait_timeout(state, deadline - now)
+                .expect("lock state poisoned");
+            state = guard;
+            if result.timed_out() {
+                state.waiting.remove(&tx);
+                return Err(Error::LockTimeout);
+            }
+        }
+    }
+
+    fn release_all(&self, tx: u64) {
+        let mut state = self.state.lock().expect("lock state poisoned");
+        if let Some(keys) = state.held_by.remove(&tx) {
+            for key in keys {
+                if let Some(holders) = state.holders.get_mut(&key) {
+                    holders.retain(|(owner, _)| *owner != tx);
+                    if holders.is_empty() {
+                        state.holders.remove(&key);
+                    }
+                }
+            }
+        }
+        state.waiting.remove(&tx);
+        state.aborted.remove(&tx);
+        self.wake.notify_all();
+    }
+}
+
+fn compatible(state: &LockState, key: &[u8], tx: u64, exclusive: bool) -> bool {
+    let Some(holders) = state.holders.get(key) else {
+        return true;
+    };
+    holders
+        .iter()
+        .all(|(owner, held_exclusive)| *owner == tx || (!exclusive && !*held_exclusive))
+}
+
+fn add_holder(state: &mut LockState, tx: u64, key: &[u8], exclusive: bool) {
+    let entry = state.holders.entry(key.to_vec()).or_default();
+    if let Some(existing) = entry.iter_mut().find(|(owner, _)| *owner == tx) {
+        existing.1 |= exclusive;
+    } else {
+        entry.push((tx, exclusive));
+    }
+    state.held_by.entry(tx).or_default().insert(key.to_vec());
+}
+
+fn detect_deadlock(state: &mut LockState, requester: u64) -> Option<u64> {
+    fn dfs(
+        state: &LockState,
+        current: u64,
+        requester: u64,
+        visited: &mut HashSet<u64>,
+        path: &mut Vec<u64>,
+    ) -> Option<Vec<u64>> {
+        if current == requester && !path.is_empty() {
+            return Some(path.clone());
+        }
+        if !visited.insert(current) {
+            return None;
+        }
+        path.push(current);
+        if let Some(key) = state.waiting.get(&current) {
+            if let Some(holders) = state.holders.get(key) {
+                for (holder, _) in holders {
+                    if let Some(found) = dfs(state, *holder, requester, visited, path) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        path.pop();
+        None
+    }
+
+    let mut visited = HashSet::new();
+    let mut path = Vec::new();
+    let cycle = dfs(state, requester, requester, &mut visited, &mut path)?;
+    cycle.into_iter().max()
+}
+
+type Savepoint = (
+    String,
+    BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+);
+
+/// 写缓冲事务：RC 用语句级快照，RR 用事务级快照；提交时一次性应用。
+pub struct BufferedTxn {
+    engine: Arc<dyn Engine>,
+    snapshot: Box<dyn ReadTransaction>,
+    writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    before: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    locks: Arc<LockManager>,
+    tx_id: u64,
+    isolation: Isolation,
+    savepoints: Vec<Savepoint>,
+    finished: bool,
+    started: bool,
+}
+
+impl BufferedTxn {
+    pub fn new(
+        engine: Arc<dyn Engine>,
+        locks: Arc<LockManager>,
+        isolation: Isolation,
+    ) -> Result<Self> {
+        let snapshot = engine.begin_read()?;
+        let tx_id = locks.allocate();
+        Ok(Self {
+            engine,
+            snapshot,
+            writes: BTreeMap::new(),
+            before: BTreeMap::new(),
+            locks,
+            tx_id,
+            isolation,
+            savepoints: Vec::new(),
+            finished: false,
+            started: false,
+        })
+    }
+
+    pub fn set_isolation(&mut self, isolation: Isolation) -> Result<()> {
+        if self.started {
+            return Err(Error::Unsupported(
+                "cannot change isolation level after the transaction started".into(),
+            ));
+        }
+        self.isolation = isolation;
+        Ok(())
+    }
+
+    /// READ COMMITTED 在每条语句前刷新语句级快照。
+    pub fn refresh_snapshot(&mut self) -> Result<()> {
+        if self.isolation == Isolation::ReadCommitted {
+            self.snapshot = self.engine.begin_read()?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_started(&mut self) {
+        self.started = true;
+    }
+
+    pub fn savepoint(&mut self, name: &str) {
+        let snapshot = (name.to_string(), self.writes.clone(), self.before.clone());
+        if let Some(existing) = self.savepoints.iter_mut().find(|(item, _, _)| item == name) {
+            *existing = snapshot;
+        } else {
+            self.savepoints.push(snapshot);
+        }
+    }
+
+    pub fn rollback_to(&mut self, name: &str) -> Result<()> {
+        let position = self
+            .savepoints
+            .iter()
+            .rposition(|(item, _, _)| item == name)
+            .ok_or_else(|| Error::Unsupported(format!("savepoint \"{name}\" does not exist")))?;
+        let (_, writes, before) = self.savepoints[position].clone();
+        self.writes = writes;
+        self.before = before;
+        // 保留该保存点，允许重复回滚（PostgreSQL 行为）
+        self.savepoints.truncate(position + 1);
+        Ok(())
+    }
+
+    pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        let position = self
+            .savepoints
+            .iter()
+            .rposition(|(item, _, _)| item == name)
+            .ok_or_else(|| Error::Unsupported(format!("savepoint \"{name}\" does not exist")))?;
+        self.savepoints.remove(position);
+        Ok(())
+    }
+
+    pub fn commit(self) -> Result<()> {
+        self.commit_inner()
+    }
+
+    pub fn rollback(mut self) {
+        self.rollback_inner();
+    }
+
+    fn merged_scan(&self, range: &KeyRange) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        if let Ok(items) = self.snapshot.scan(range.clone()) {
+            for item in items.flatten() {
+                merged.insert(item.0, item.1);
+            }
+        }
+        for (key, value) in &self.writes {
+            match value {
+                Some(value) => {
+                    if dayudb_storage::range_contains(range, key) {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                }
+                None => {
+                    merged.remove(key);
+                }
+            }
+        }
+        merged.into_iter().collect()
+    }
+
+    fn commit_inner(mut self) -> Result<()> {
+        self.finished = true;
+        let mut apply = self.engine.begin_write()?;
+
+        if self.isolation == Isolation::RepeatableRead {
+            for (key, before) in &self.before {
+                let current = apply.get(key)?;
+                if current != *before {
+                    self.locks.release_all(self.tx_id);
+                    return Err(Error::Conflict);
+                }
+            }
+        }
+
+        for (key, value) in &self.writes {
+            match value {
+                Some(value) => apply.set(key, value)?,
+                None => apply.delete(key)?,
+            }
+        }
+        let result = apply.commit();
+        self.locks.release_all(self.tx_id);
+        result
+    }
+
+    fn rollback_inner(&mut self) {
+        self.finished = true;
+        self.writes.clear();
+        self.before.clear();
+        self.locks.release_all(self.tx_id);
+    }
+}
+
+impl Drop for BufferedTxn {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.locks.release_all(self.tx_id);
+        }
+    }
+}
+
+impl ReadTransaction for BufferedTxn {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(value) = self.writes.get(key) {
+            return Ok(value.clone());
+        }
+        self.snapshot.get(key)
+    }
+
+    fn scan(&self, range: KeyRange) -> Result<KeyIter<'_>> {
+        let pairs: Vec<Result<KvPair>> = self.merged_scan(&range).into_iter().map(Ok).collect();
+        Ok(Box::new(pairs.into_iter()))
+    }
+
+    fn scan_reverse(&self, range: KeyRange) -> Result<KeyIter<'_>> {
+        let pairs: Vec<Result<KvPair>> =
+            self.merged_scan(&range).into_iter().rev().map(Ok).collect();
+        Ok(Box::new(pairs.into_iter()))
+    }
+}
+
+impl WriteTransaction for BufferedTxn {
+    fn set(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.started = true;
+        self.locks.acquire(self.tx_id, key, true)?;
+        if !self.before.contains_key(key) {
+            let before = self.snapshot.get(key)?;
+            if self.isolation == Isolation::ReadCommitted
+                && self.engine.begin_read()?.get(key)? != before
+            {
+                self.locks.release_all(self.tx_id);
+                return Err(Error::Conflict);
+            }
+            self.before.insert(key.to_vec(), before);
+        }
+        self.writes.insert(key.to_vec(), Some(value.to_vec()));
+        Ok(())
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<()> {
+        self.started = true;
+        self.locks.acquire(self.tx_id, key, true)?;
+        if !self.before.contains_key(key) {
+            let before = self.snapshot.get(key)?;
+            self.before.insert(key.to_vec(), before);
+        }
+        self.writes.insert(key.to_vec(), None);
+        Ok(())
+    }
+
+    fn as_read(&self) -> &dyn ReadTransaction {
+        self
+    }
+
+    fn lock(&mut self, key: &[u8], exclusive: bool) -> Result<()> {
+        self.locks.acquire(self.tx_id, key, exclusive)
+    }
+
+    fn commit(self: Box<Self>) -> Result<()> {
+        self.commit_inner()
+    }
+
+    fn rollback(mut self: Box<Self>) {
+        self.rollback_inner();
+    }
+}

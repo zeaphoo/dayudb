@@ -1,0 +1,9 @@
+[package]
+name = "dayudb-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dayudb-encoding.workspace = true
+thiserror.workspace = true

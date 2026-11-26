@@ -1,0 +1,22 @@
+[package]
+name = "dayudb-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dayudb-server"
+path = "src/main.rs"
+
+[dependencies]
+dayudb.workspace = true
+clap.workspace = true
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = "0.12"
+base64 = "0.22"
+rand = "0.8"
+signal-hook = "0.3"
+
+[dev-dependencies]
+tempfile.workspace = true

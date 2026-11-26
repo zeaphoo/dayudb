@@ -1,0 +1,37 @@
+statement ok
+CREATE TABLE a (id BIGINT PRIMARY KEY, name TEXT)
+
+statement ok
+CREATE TABLE b (id BIGINT PRIMARY KEY, a_id BIGINT, tag TEXT)
+
+statement ok
+INSERT INTO a VALUES (1, 'one'), (2, 'two'), (3, 'three')
+
+statement ok
+INSERT INTO b VALUES (10, 1, 'x'), (11, 1, 'y'), (12, 2, 'z')
+
+query
+SELECT a.id, b.tag FROM a JOIN b ON a.id = b.a_id ORDER BY b.id
+----
+1	x
+1	y
+2	z
+
+query
+SELECT a.id, b.tag FROM a LEFT JOIN b ON a.id = b.a_id ORDER BY a.id, b.tag
+----
+1	x
+1	y
+2	z
+3	\N
+
+query
+SELECT count(*) FROM a CROSS JOIN b
+----
+9
+
+query
+SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id) ORDER BY a.id
+----
+1
+2

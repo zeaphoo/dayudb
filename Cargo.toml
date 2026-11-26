@@ -1,0 +1,40 @@
+[workspace]
+members = [
+  "crates/dayudb-encoding",
+  "crates/dayudb-storage",
+  "crates/dayudb-storage-fjall",
+  "crates/dayudb-catalog",
+  "crates/dayudb-sql",
+  "crates/dayudb",
+  "crates/dayudb-cli",
+  "crates/dayudb-server",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["xornot developers"]
+license = "MIT OR Apache-2.0"
+rust-version = "1.90"
+
+[workspace.dependencies]
+dayudb-encoding = { path = "crates/dayudb-encoding" }
+dayudb-storage = { path = "crates/dayudb-storage" }
+dayudb-storage-fjall = { path = "crates/dayudb-storage-fjall" }
+dayudb-catalog = { path = "crates/dayudb-catalog" }
+dayudb-sql = { path = "crates/dayudb-sql" }
+dayudb = { path = "crates/dayudb" }
+fjall = "=3.1.13"
+bigdecimal = "0.4"
+time = { version = "0.3", features = ["macros", "parsing", "formatting", "local-offset"] }
+thiserror = "2"
+tracing = "0.1"
+clap = { version = "4", features = ["derive"] }
+rustyline = "19"
+anyhow = "1"
+tempfile = "3"
+proptest = "1"
+
+[profile.release]
+lto = "thin"

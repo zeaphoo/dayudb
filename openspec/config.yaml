@@ -1,0 +1,35 @@
+schema: spec-driven
+
+context: |
+  Language: zh-CN
+  All artifacts must be written in zh-CN.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  ## 项目
+  dayudb（大鱼数据库）：纯 Rust 编写的单机关系型数据库，目标能力对标 PostgreSQL，
+  部分企业特性参考 Oracle。项目定位、能力矩阵与里程碑见仓库根目录 `PLAN.md`。
+
+  - 两种部署形态共用同一套内核：嵌入式 Rust 库；独立服务端（pgwire，psql/JDBC 可连）。
+  - 存储层只使用 Fjall（纯 Rust LSM）作为唯一生产后端，另保留仅测试用的内存后端。
+  - 明确不做：分布式、Raft、复制、自研 LSM/B+Tree、多模型、WASM。
+
+  ## 架构约束
+  - 依赖方向：dayudb-cli / dayudb-server → dayudb-sql → dayudb-exec → dayudb-txn →
+    dayudb-catalog → dayudb-storage（trait）→ dayudb-storage-fjall。
+  - 存储与执行核心保持同步；只有 server 边界使用 tokio + spawn_blocking。
+  - 库 crate 不使用 anyhow；错误用 thiserror 定义并携带 SQLSTATE。
+  - SQL 层只依赖 Engine / Transaction 抽象，不直接接触 Fjall 类型。
+  - 磁盘格式：有序 key 编码 + revisioned value 编码（magic + type_tag + version + payload）；
+    任何格式变更 MUST 提供向后兼容解码。
+  - 所有测试与文档使用中文注释与说明；代码标识符、关键词使用英文。
+
+  ## 当前阶段
+  阶段 M0（本 change）：内核骨架。只交付可运行的嵌入式最小闭环与 Fjall 持久化，
+  不实现 pgwire 服务端、优化器、join、MVCC 隔离级别扩展。
+  后续里程碑（M1–M7）在 PLAN.md 中定义，各自另立 change。
+
+  ## 硬约束（M0）
+  - 唯一生产 KV 后端是 Fjall，版本精确 pin `=3.1.13`。
+  - 数据目录同一时间只允许一个进程打开；冲突时 MUST 返回明确错误而不是损坏数据。
+  - 已提交事务在进程被 kill -9 后 MUST 可恢复；未提交事务 MUST NOT 可见。
+  - SQL 只支持单语句执行，不支持多语句拼接（M4 再扩展）。
