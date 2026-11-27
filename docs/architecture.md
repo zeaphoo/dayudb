@@ -110,3 +110,7 @@ M1 在存储抽象之上增加事务管理器与锁管理器：
 - Catalog 兼容视图由 `catalog_views` 模块按需从存储 Catalog 投影：`pg_class`、
   `pg_attribute`、`pg_index`、`pg_constraint`、`pg_database`、`pg_proc` 与
   `information_schema` 等；psql 元命令查询直接复用这些视图。
+- COPY 使用 `CopyInResponse`/`CopyData`/`CopyDone` 与 `CopyOutResponse`；通知使用
+  `NotificationResponse` 异步写入；TLS 使用 rustls，读线程解密后通过通道交给协议层。
+- `CancelRequest` 通过 BackendKeyData 的 `(pid, secret)` 注册表关闭目标连接；
+  SIGINT/SIGTERM 后关闭活跃连接并 join 线程。

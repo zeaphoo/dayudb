@@ -198,11 +198,160 @@ impl Parser<'_> {
             return Ok(Statement::Begin { isolation });
         }
         if self.eat_word("set") {
-            self.expect_word("transaction")?;
-            self.expect_word("isolation")?;
-            self.expect_word("level")?;
-            let isolation = self.parse_isolation_level()?;
-            return Ok(Statement::SetTransaction { isolation });
+            if self.eat_word("transaction") {
+                self.expect_word("isolation")?;
+                self.expect_word("level")?;
+                let isolation = self.parse_isolation_level()?;
+                return Ok(Statement::SetTransaction { isolation });
+            }
+            self.eat_word("session");
+            self.eat_word("local");
+            let name = self.ident()?;
+            if !self.eat_word("to") {
+                self.expect_symbol("=")?;
+            }
+            let start = self.pos;
+            while !matches!(self.peek(), TokenKind::Eof | TokenKind::Symbol(";")) {
+                self.next();
+            }
+            let value = self.text_between(start, self.pos);
+            return Ok(Statement::SetVariable { name, value });
+        }
+        if self.eat_word("show") {
+            if self.eat_word("all") {
+                return Ok(Statement::Show { name: "all".into() });
+            }
+            let start = self.pos;
+            while !matches!(self.peek(), TokenKind::Eof | TokenKind::Symbol(";")) {
+                self.next();
+            }
+            let name = self.text_between(start, self.pos).to_ascii_lowercase();
+            return Ok(Statement::Show { name });
+        }
+        if self.eat_word("reset") {
+            if self.eat_word("all") {
+                return Ok(Statement::ResetVariable { name: None });
+            }
+            return Ok(Statement::ResetVariable {
+                name: Some(self.ident()?),
+            });
+        }
+        if self.eat_word("prepare") {
+            let name = self.ident()?;
+            if self.eat_symbol("(") && !self.eat_symbol(")") {
+                loop {
+                    let _ = self.parse_type()?;
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+            }
+            self.expect_word("as")?;
+            let statement = self.parse_statement()?;
+            return Ok(Statement::Prepare {
+                name,
+                statement: Box::new(statement),
+            });
+        }
+        if self.eat_word("execute") {
+            let name = self.ident()?;
+            let mut params = Vec::new();
+            if self.eat_symbol("(") && !self.eat_symbol(")") {
+                loop {
+                    params.push(self.parse_expr()?);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+            }
+            return Ok(Statement::ExecutePrepared { name, params });
+        }
+        if self.eat_word("deallocate") {
+            self.eat_word("prepare");
+            let name = if self.eat_word("all") {
+                None
+            } else {
+                Some(self.ident()?)
+            };
+            return Ok(Statement::Deallocate { name });
+        }
+        if self.eat_word("declare") {
+            let name = self.ident()?;
+            self.eat_word("binary");
+            self.eat_word("no");
+            self.eat_word("scroll");
+            self.expect_word("cursor")?;
+            let mut hold = false;
+            if self.eat_word("with") {
+                self.expect_word("hold")?;
+                hold = true;
+            } else if self.eat_word("without") {
+                self.expect_word("hold")?;
+            }
+            self.expect_word("for")?;
+            let query = self.parse_query()?;
+            return Ok(Statement::DeclareCursor {
+                name,
+                query: Box::new(query),
+                hold,
+            });
+        }
+        if self.eat_word("fetch") || self.eat_word("move") {
+            let is_move = self.tokens[self.pos - 1].is_word("move");
+            let (direction, count, all) = self.parse_fetch_direction()?;
+            self.eat_word("from");
+            self.eat_word("in");
+            let name = self.ident()?;
+            return if is_move {
+                Ok(Statement::Move {
+                    name,
+                    direction,
+                    count,
+                    all,
+                })
+            } else {
+                Ok(Statement::Fetch {
+                    name,
+                    direction,
+                    count,
+                    all,
+                })
+            };
+        }
+        if self.eat_word("listen") {
+            return Ok(Statement::Listen {
+                channel: self.ident()?,
+            });
+        }
+        if self.eat_word("unlisten") {
+            let channel = if self.eat_symbol("*") {
+                None
+            } else {
+                Some(self.ident()?)
+            };
+            return Ok(Statement::Unlisten { channel });
+        }
+        if self.eat_word("notify") {
+            let channel = self.ident()?;
+            let payload = if self.eat_symbol(",") {
+                match self.next() {
+                    TokenKind::String(value) => value,
+                    _ => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            return Ok(Statement::Notify { channel, payload });
+        }
+        if self.eat_word("close") {
+            let name = if self.eat_word("all") {
+                None
+            } else {
+                Some(self.ident()?)
+            };
+            return Ok(Statement::CloseCursor { name });
         }
         if self.eat_word("commit") {
             self.eat_word("transaction");
@@ -226,6 +375,45 @@ impl Parser<'_> {
             return Ok(Statement::ReleaseSavepoint(self.ident()?));
         }
         Err(Error::at("42601", "expected a SQL statement", self.pos()))
+    }
+
+    fn skip_window_clause(&mut self) -> Result<()> {
+        if !self.eat_word("over") {
+            return Ok(());
+        }
+        self.expect_symbol("(")?;
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.next() {
+                TokenKind::Symbol("(") => depth += 1,
+                TokenKind::Symbol(")") => depth -= 1,
+                TokenKind::Eof => {
+                    return Err(Error::at("42601", "unterminated OVER clause", self.pos()))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_fetch_direction(&mut self) -> Result<(FetchDirection, Option<u64>, bool)> {
+        let direction = if self.eat_word("backward") || self.eat_word("prior") {
+            FetchDirection::Backward
+        } else {
+            self.eat_word("forward");
+            self.eat_word("next");
+            FetchDirection::Forward
+        };
+        if self.eat_word("all") {
+            return Ok((direction, None, true));
+        }
+        if let TokenKind::Number(text) = self.peek().clone() {
+            if let Ok(count) = text.parse::<u64>() {
+                self.next();
+                return Ok((direction, Some(count), false));
+            }
+        }
+        Ok((direction, None, false))
     }
 
     fn parse_isolation_clause(&mut self) -> Result<Option<Isolation>> {
@@ -586,6 +774,7 @@ impl Parser<'_> {
             }
             "text" | "varchar" | "char" | "string" | "name" | "regclass" | "regtype"
             | "regproc" | "regnamespace" | "regrole" => Ok(ColumnType::Text),
+            "oid" | "xid" | "cid" => Ok(ColumnType::BigInt),
             "boolean" | "bool" => Ok(ColumnType::Boolean),
             "date" => Ok(ColumnType::Date),
             "time" => {
@@ -1126,6 +1315,43 @@ impl Parser<'_> {
         } else {
             None
         };
+        if op == Some(BinOp::Eq) && self.eat_word("any") {
+            self.expect_symbol("(")?;
+            if self.eat_word("array") && self.eat_symbol("[") {
+                let mut list = Vec::new();
+                if !self.eat_symbol("]") {
+                    loop {
+                        list.push(self.parse_expr()?);
+                        if !self.eat_symbol(",") {
+                            break;
+                        }
+                    }
+                    self.expect_symbol("]")?;
+                }
+                self.expect_symbol(")")?;
+                return Ok(Expr::InList {
+                    expr: Box::new(left),
+                    list,
+                    negated: false,
+                });
+            }
+            if self.tokens[self.pos].is_word("select") {
+                let query = self.parse_query()?;
+                self.expect_symbol(")")?;
+                return Ok(Expr::InSubquery {
+                    expr: Box::new(left),
+                    query: Box::new(query),
+                    negated: false,
+                });
+            }
+            let expr = self.parse_expr()?;
+            self.expect_symbol(")")?;
+            return Ok(Expr::InList {
+                expr: Box::new(left),
+                list: vec![expr],
+                negated: false,
+            });
+        }
         if let Some(op) = op {
             let right = self.parse_additive()?;
             let right = self.parse_collate(right)?;
@@ -1136,10 +1362,45 @@ impl Parser<'_> {
             self.expect_word("null")?;
             return Ok(Expr::IsNull(Box::new(left), negated));
         }
-        let negated = if self.eat_word("not") {
+        if self.eat_word("not") {
+            if self.eat_word("like") {
+                let right = self.parse_additive()?;
+                return Ok(Expr::Binary(
+                    BinOp::NotLike,
+                    Box::new(left),
+                    Box::new(right),
+                ));
+            }
             self.expect_word("in")?;
-            true
-        } else if self.eat_word("in") {
+            self.expect_symbol("(")?;
+            if self.tokens[self.pos].is_word("select") {
+                let query = self.parse_query()?;
+                self.expect_symbol(")")?;
+                return Ok(Expr::InSubquery {
+                    expr: Box::new(left),
+                    query: Box::new(query),
+                    negated: true,
+                });
+            }
+            let mut list = Vec::new();
+            loop {
+                list.push(self.parse_expr()?);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+            return Ok(Expr::InList {
+                expr: Box::new(left),
+                list,
+                negated: true,
+            });
+        }
+        if self.eat_word("like") {
+            let right = self.parse_additive()?;
+            return Ok(Expr::Binary(BinOp::Like, Box::new(left), Box::new(right)));
+        }
+        let negated = if self.eat_word("in") {
             false
         } else {
             return Ok(left);
@@ -1257,6 +1518,9 @@ impl Parser<'_> {
             let _ = self.parse_expr()?;
             self.expect_symbol("]")?;
         }
+        while self.eat_symbol(".") {
+            let _ = self.ident()?;
+        }
         Ok(expr)
     }
 
@@ -1279,8 +1543,16 @@ impl Parser<'_> {
             TokenKind::Param(index) => Ok(Expr::Param(index)),
             TokenKind::QuotedIdent(name) => {
                 if self.eat_symbol(".") {
-                    let column = self.ident()?;
-                    Ok(Expr::Column(format!("{name}.{column}")))
+                    let mut parts = vec![self.ident()?];
+                    while self.eat_symbol(".") {
+                        parts.push(self.ident()?);
+                    }
+                    let column = if parts.len() >= 2 {
+                        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+                    } else {
+                        format!("{name}.{}", parts[0])
+                    };
+                    Ok(Expr::Column(column))
                 } else {
                     Ok(Expr::Column(name))
                 }
@@ -1337,9 +1609,29 @@ impl Parser<'_> {
                 if lower == "default" {
                     return Ok(Expr::Default);
                 }
+                if lower == "array" && self.eat_symbol("[") {
+                    let mut list = Vec::new();
+                    if !self.eat_symbol("]") {
+                        loop {
+                            list.push(self.parse_expr()?);
+                            if !self.eat_symbol(",") {
+                                break;
+                            }
+                        }
+                        self.expect_symbol("]")?;
+                    }
+                    return Ok(Expr::Func {
+                        name: "array".into(),
+                        args: list,
+                        star: false,
+                    });
+                }
                 if self.eat_symbol(".") {
-                    let column = self.ident()?;
-                    if self.eat_symbol("(") {
+                    let mut parts = vec![self.ident()?];
+                    while self.eat_symbol(".") {
+                        parts.push(self.ident()?);
+                    }
+                    if parts.len() == 1 && self.eat_symbol("(") {
                         let mut args = Vec::new();
                         let mut star = false;
                         if self.eat_symbol("*") {
@@ -1356,13 +1648,19 @@ impl Parser<'_> {
                             }
                             self.expect_symbol(")")?;
                         }
+                        self.skip_window_clause()?;
                         return Ok(Expr::Func {
-                            name: column,
+                            name: parts[0].clone(),
                             args,
                             star,
                         });
                     }
-                    return Ok(Expr::Column(format!("{lower}.{column}")));
+                    let column = if parts.len() >= 2 {
+                        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+                    } else {
+                        format!("{lower}.{}", parts[0])
+                    };
+                    return Ok(Expr::Column(column));
                 }
                 if self.eat_symbol("(") {
                     let name = lower;
@@ -1385,8 +1683,18 @@ impl Parser<'_> {
                                 break;
                             }
                         }
+                        if self.eat_word("order") {
+                            self.expect_word("by")?;
+                            loop {
+                                let _ = self.parse_expr()?;
+                                if !self.eat_symbol(",") {
+                                    break;
+                                }
+                            }
+                        }
                         self.expect_symbol(")")?;
                     }
+                    self.skip_window_clause()?;
                     return Ok(Expr::Func { name, args, star });
                 }
                 const RESERVED: &[&str] = &[

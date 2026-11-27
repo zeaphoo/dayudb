@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PORT="${PORT:-7891}"
+DATA="$(mktemp -d)"
+OUT="$(mktemp -d)"
+LOG="$OUT/server.log"
+PID=""
+
+cleanup() {
+    if [[ -n "$PID" ]]; then
+        kill "$PID" 2>/dev/null || true
+        wait "$PID" 2>/dev/null || true
+    fi
+    rm -rf "$DATA" "$OUT"
+}
+trap cleanup EXIT
+
+cargo build -p dayudb-server >/dev/null
+./target/debug/dayudb-server --data "$DATA" --listen "127.0.0.1:$PORT" >"$LOG" 2>&1 &
+PID=$!
+sleep 1
+
+if ! kill -0 "$PID" 2>/dev/null; then
+    echo "dayudb-server failed to start:" >&2
+    cat "$LOG" >&2
+    exit 1
+fi
+
+PSQL_BIN="$(command -v psql || true)"
+if [[ -z "$PSQL_BIN" ]]; then
+    echo "psql not found in PATH" >&2
+    exit 1
+fi
+BINDIR="$(dirname "$PSQL_BIN")"
+
+PG_REGRESS="${PG_REGRESS:-$(command -v pg_regress || true)}"
+if [[ -z "$PG_REGRESS" ]]; then
+    PG_REGRESS="$(find /usr/lib/postgresql -path '*/test/regress/pg_regress' 2>/dev/null | sort -V | tail -1)"
+fi
+if [[ -z "$PG_REGRESS" || ! -x "$PG_REGRESS" ]]; then
+    echo "pg_regress not found; set PG_REGRESS or install PostgreSQL test tools" >&2
+    exit 1
+fi
+
+LC_ALL=C "$PG_REGRESS" \
+    --use-existing \
+    --host=127.0.0.1 \
+    --port="$PORT" \
+    --user=test \
+    --dbname=test \
+    --inputdir=tests/pg_regress \
+    --outputdir="$OUT" \
+    --bindir="$BINDIR" \
+    dayudb_basic

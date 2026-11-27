@@ -9,7 +9,8 @@ dayudb-server --data ./data --listen 127.0.0.1:7890
 - `--data` 不存在时自动创建；同一目录只允许一个进程打开。
 - `--listen` 默认 `127.0.0.1:7890`；端口占用时启动失败。
 - 未提供 `--password` 时为 trust 认证；提供后为 SCRAM-SHA-256。
-- 仍无 TLS，口令握手可能被嗅探，只用于本地或可信网络。
+- 提供 `--tls-cert` / `--tls-key` 时启用 TLS；建议公网/共享环境始终启用。
+- 服务端在 SIGINT/SIGTERM 后停止 accept、关闭活跃连接并等待线程退出。
 
 ## 连接
 
@@ -25,7 +26,8 @@ psql "host=127.0.0.1 port=7890 user=test dbname=test"
 ## 限制
 
 - 线程-连接模型，无连接池与限流。
-- 无 TLS；SCRAM-SHA-256 已支持，但口令握手在无 TLS 时可能被嗅探。
-- `COPY`、`LISTEN/NOTIFY`、SQL 游标与取消键尚未实现。
-- 简单查询按词法切分（引号、注释、美元引号），但仍不支持 `COPY` 等流式语句。
+- 未启用 TLS 时口令握手可能被嗅探。
+- `COPY` 仅支持文本格式（不支持 CSV/BINARY）；`\N` 表示 NULL。
+- 取消请求通过关闭目标连接实现；长查询不会立即收到算子级取消。
+- `LISTEN/NOTIFY` 为单机内存实现，重启后监听注册清空。
 - 扩展查询的二进制格式覆盖常用类型；NUMERIC 的 NaN/Infinity 暂不支持。

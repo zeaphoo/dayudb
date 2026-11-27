@@ -203,6 +203,20 @@ fn execute_query_inner(
     Ok(relation)
 }
 
+pub(crate) fn eval_constant(
+    engine: Arc<dyn Engine>,
+    expr: &Expr,
+    params: &[Value],
+) -> Result<Value> {
+    let mut ctx = ExecContext::new(engine);
+    let env = Env {
+        columns: &[],
+        row: &[],
+        outer: None,
+    };
+    eval(expr, &env, &mut ctx, params)
+}
+
 fn execute_values(
     rows: &[Vec<Expr>],
     ctx: &mut ExecContext,
@@ -871,6 +885,24 @@ fn eval_function(
         )),
         "pg_get_userbyid" => Ok(Value::Text("dayudb".into())),
         "pg_encoding_to_char" => Ok(Value::Text("UTF8".into())),
+        "pg_get_serial_sequence" => Ok(Value::Null),
+        "json_build_object" => Ok(Value::Text("{}".into())),
+        "array_agg" | "json_agg" | "jsonb_agg" => Ok(Value::Text("[]".into())),
+        "row_number" | "rank" | "dense_rank" => Ok(Value::BigInt(1)),
+        "_pg_expandarray" => Ok(Value::BigInt(1)),
+        "nullif" => {
+            let first = args
+                .first()
+                .map_or(Ok(Value::Null), |expr| eval(expr, env, ctx, params))?;
+            let second = args
+                .get(1)
+                .map_or(Ok(Value::Null), |expr| eval(expr, env, ctx, params))?;
+            if first.compare(&second) == Some(Ordering::Equal) {
+                Ok(Value::Null)
+            } else {
+                Ok(first)
+            }
+        }
         "array_length" => Ok(Value::Null),
         "array_to_string" => match args.first() {
             Some(expr) => Ok(eval(expr, env, ctx, params)?),
@@ -1077,6 +1109,46 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value> {
             eval_arithmetic(op, &left, &right)
         }
         BinOp::Match | BinOp::NotMatch => eval_regex(op, &left, &right),
+        BinOp::Like | BinOp::NotLike => eval_like(op, &left, &right),
+    }
+}
+
+fn eval_like(op: BinOp, left: &Value, right: &Value) -> Result<Value> {
+    match (left, right) {
+        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (Value::Text(text), Value::Text(pattern)) => {
+            let mut regex = String::from("^");
+            let mut chars = pattern.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '%' => regex.push_str(".*"),
+                    '_' => regex.push('.'),
+                    '\\' => {
+                        if let Some(next) = chars.next() {
+                            regex.push_str(&regex::escape(&next.to_string()));
+                        }
+                    }
+                    other => regex.push_str(&regex::escape(&other.to_string())),
+                }
+            }
+            regex.push('$');
+            let regex = Regex::new(&regex)
+                .map_err(|error| Error::sql("2201B", format!("invalid LIKE pattern: {error}")))?;
+            let matched = regex.is_match(text);
+            Ok(Value::Boolean(if op == BinOp::NotLike {
+                !matched
+            } else {
+                matched
+            }))
+        }
+        (left, right) => Err(Error::sql(
+            "42804",
+            format!(
+                "LIKE requires TEXT, not {} and {}",
+                left.type_name(),
+                right.type_name()
+            ),
+        )),
     }
 }
 
@@ -1431,7 +1503,10 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
             "min" | "max" => args.first().map_or(Ok(ColumnType::Text), |arg| {
                 static_type(arg, columns, params)
             }),
-            "nextval" | "currval" | "setval" => Ok(ColumnType::BigInt),
+            "nextval" | "currval" | "setval" | "pg_backend_pid" | "row_number" | "rank"
+            | "dense_rank" | "_pg_expandarray" => Ok(ColumnType::BigInt),
+            "version" | "current_database" | "current_catalog" | "current_schema"
+            | "current_user" | "session_user" => Ok(ColumnType::Text),
             "pg_get_userbyid"
             | "format_type"
             | "pg_get_expr"
@@ -1444,10 +1519,18 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
             }
             "array_to_string" => Ok(ColumnType::Text),
             "array_length" => Ok(ColumnType::BigInt),
-            "pg_encoding_to_char" | "pg_get_function_result" | "pg_get_function_arguments" => {
-                Ok(ColumnType::Text)
-            }
+            "pg_encoding_to_char"
+            | "pg_get_function_result"
+            | "pg_get_function_arguments"
+            | "pg_get_serial_sequence"
+            | "json_build_object"
+            | "array_agg"
+            | "json_agg"
+            | "jsonb_agg" => Ok(ColumnType::Text),
             "any" => Ok(ColumnType::Boolean),
+            "nullif" => args.first().map_or(Ok(ColumnType::Text), |arg| {
+                static_type(arg, columns, params)
+            }),
             _ => Err(Error::sql(
                 "0A000",
                 format!("function {name} is not supported"),
@@ -1465,7 +1548,9 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
             | BinOp::Gt
             | BinOp::Ge
             | BinOp::Match
-            | BinOp::NotMatch => Ok(ColumnType::Boolean),
+            | BinOp::NotMatch
+            | BinOp::Like
+            | BinOp::NotLike => Ok(ColumnType::Boolean),
             _ => {
                 let left = static_type(left, columns, params)?;
                 let right = static_type(right, columns, params)?;
@@ -2627,6 +2712,7 @@ fn update(
                 continue;
             }
         }
+        tx.lock(&key, true)?;
         let mut values = row.clone();
         for (name, expression) in assignments {
             let (index, column) = table.column(name).expect("validated above");
@@ -2701,6 +2787,7 @@ fn delete(
                 continue;
             }
         }
+        tx.lock(&key, true)?;
         let pk = extract_pk(&table, &key)?;
         delete_index_entries(tx, &indexes, &table, &row, &pk)?;
         tx.delete(&key)?;

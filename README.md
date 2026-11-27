@@ -3,11 +3,10 @@
 纯 Rust 编写的单机关系型数据库。目标能力对标 PostgreSQL，部分企业特性参考 Oracle；
 提供**嵌入式库**与**独立服务端**两种形态，共用同一套内核。
 
-> 当前状态：M4 服务端（协议与元数据兼容收尾中）。已完成 pgwire v3 启动、简单/扩展查询、
-> SCRAM-SHA-256、Describe 元数据、文本/二进制格式码、portal 分批、错误恢复，以及
-> `pg_catalog`/`information_schema` 只读兼容视图与 psql `\d`/`\dt`/`\di`/`\dv`/`\dn`/`\l`/`\df`；
-> TLS、`COPY`、`LISTEN/NOTIFY`、SQL 游标、取消键与 `pg_regress` 仍待完成
-> （见 `PLAN.md` 与 `openspec/`）。
+> 当前状态：M4 服务端已完成。包含 pgwire v3 简单/扩展查询、SCRAM、TLS、COPY、
+> LISTEN/NOTIFY、SQL 游标、SQL 预处理语句、`pg_catalog`/`information_schema`
+> 只读兼容视图、取消请求与优雅关闭；psql/psycopg2/SQLAlchemy/JDBC 已冒烟验证，
+> `pg_regress` 适配子集通过（见 `docs/compatibility.md`）。
 
 ## 能力（M4）
 
@@ -33,10 +32,12 @@
   psql `\d`/`\dt`/`\di`/`\dv`/`\dn`/`\l`/`\df` 可用。
 - 索引：复合索引、`ASC`/`DESC`、唯一索引、规则化索引选择。
 - 事务：`READ COMMITTED`（默认）、`REPEATABLE READ`、行级锁、死锁检测（`40P01`）、锁超时（`55P03`）。
+- 服务端能力：TLS（rustls）、`COPY`（文本）、`LISTEN/NOTIFY`、SQL 游标、
+  `PREPARE/EXECUTE/DEALLOCATE`、`SET/SHOW/RESET`、取消请求与优雅关闭。
 - 接口：Rust 嵌入式 API；`dayudb` CLI（REPL + `-c` 非交互）。
 
-M4 尚未完成：TLS、`COPY`、`LISTEN/NOTIFY`、SQL 游标、取消键、`pg_regress` 与外部驱动矩阵、
-连接池；窗口函数/CTE/外键/物化视图仍待后续；复制与分布式仍不做。
+M4 不承诺：CSV/BINARY COPY、复制、两阶段提交、完整 PostgreSQL 回归套件；
+窗口函数/CTE/外键/物化视图、权限/RLS 等属于后续里程碑；复制与分布式仍不做。
 
 ## 构建与测试
 
@@ -44,6 +45,7 @@ M4 尚未完成：TLS、`COPY`、`LISTEN/NOTIFY`、SQL 游标、取消键、`pg_
 cargo build --release
 cargo test --workspace
 ./scripts/ci          # fmt + 依赖方向 + clippy + test + openspec 校验
+./scripts/pg-regress  # 启动临时服务端并跑 pg_regress 适配子集
 ```
 
 ## 嵌入式使用
@@ -89,7 +91,18 @@ psql "host=127.0.0.1 port=7890 user=test dbname=test" \
 ```
 
 未提供 `--password` 时为 trust 认证；提供后启用 SCRAM-SHA-256。
-服务端支持 SIGINT/SIGTERM 停止接受新连接。目前仍无 TLS，口令握手可能被嗅探，只用于可信网络。
+服务端支持 SIGINT/SIGTERM 停止接受新连接、关闭活跃连接并等待线程退出。
+
+启用 TLS：
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout key.pem -out cert.pem -days 1 -subj "/CN=localhost"
+dayudb-server --data ./data --tls-cert cert.pem --tls-key key.pem \
+  --user fish --password secret
+psql "host=127.0.0.1 port=7890 user=fish dbname=test sslmode=require"
+```
+
 
 ## 命令行
 
@@ -111,6 +124,7 @@ dayudb ./data
 - `openspec/changes/bootstrap-dayudb/`：M0 的 proposal / design / tasks / specs。
 - `docs/architecture.md`：crate 分层与请求路径。
 - `docs/storage-format.md`：key 布局与磁盘编码。
+- `docs/compatibility.md`：客户端兼容性矩阵、已验证能力与已知差异。
 
 ## 许可
 

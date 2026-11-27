@@ -121,6 +121,13 @@ impl QueryResult {
     }
 }
 
+#[derive(Debug, Clone)]
+struct Cursor {
+    result: QueryResult,
+    position: usize,
+    hold: bool,
+}
+
 pub struct Session {
     engine: Arc<dyn Engine>,
     locks: Arc<LockManager>,
@@ -128,6 +135,9 @@ pub struct Session {
     tx: Option<txn::BufferedTxn>,
     aborted: bool,
     cache: HashMap<String, ast::Statement>,
+    prepared: HashMap<String, ast::Statement>,
+    cursors: HashMap<String, Cursor>,
+    settings: HashMap<String, String>,
 }
 
 impl Session {
@@ -145,6 +155,9 @@ impl Session {
             tx: None,
             aborted: false,
             cache: HashMap::new(),
+            prepared: HashMap::new(),
+            cursors: HashMap::new(),
+            settings: default_settings(),
         }
     }
 
@@ -194,6 +207,14 @@ impl Session {
             parsed
         };
 
+        self.execute_statement(statement, params)
+    }
+
+    fn execute_statement(
+        &mut self,
+        statement: ast::Statement,
+        params: &[Value],
+    ) -> Result<QueryResult> {
         if self.aborted
             && !matches!(
                 statement,
@@ -255,6 +276,7 @@ impl Session {
                     tx.commit()?;
                 }
                 self.aborted = false;
+                self.cursors.retain(|_, cursor| cursor.hold);
                 Ok(QueryResult::empty())
             }
             ast::Statement::Rollback => {
@@ -262,6 +284,7 @@ impl Session {
                     tx.rollback();
                 }
                 self.aborted = false;
+                self.cursors.clear();
                 Ok(QueryResult::empty())
             }
             ast::Statement::Savepoint(name) => {
@@ -319,9 +342,202 @@ impl Session {
                     Ok(result)
                 }
             }
+            ast::Statement::Prepare { name, statement } => {
+                if self.prepared.contains_key(&name) {
+                    return Err(Error::sql(
+                        "42P05",
+                        format!("prepared statement \"{name}\" already exists"),
+                    ));
+                }
+                self.prepared.insert(name, *statement);
+                Ok(QueryResult::empty())
+            }
+            ast::Statement::ExecutePrepared { name, params } => {
+                let Some(statement) = self.prepared.get(&name).cloned() else {
+                    return Err(Error::sql(
+                        "26000",
+                        format!("prepared statement \"{name}\" does not exist"),
+                    ));
+                };
+                let values = params
+                    .iter()
+                    .map(|expr| exec::eval_constant(Arc::clone(&self.engine), expr, &[]))
+                    .collect::<Result<Vec<_>>>()?;
+                self.execute_statement(statement, &values)
+            }
+            ast::Statement::Deallocate { name } => {
+                if let Some(name) = name {
+                    if self.prepared.remove(&name).is_none() {
+                        return Err(Error::sql(
+                            "26000",
+                            format!("prepared statement \"{name}\" does not exist"),
+                        ));
+                    }
+                } else {
+                    self.prepared.clear();
+                }
+                Ok(QueryResult::empty())
+            }
+            ast::Statement::DeclareCursor { name, query, hold } => {
+                if self.tx.is_none() {
+                    return Err(Error::sql(
+                        "25P01",
+                        "DECLARE CURSOR can only be used in transaction blocks",
+                    ));
+                }
+                if self.cursors.contains_key(&name) {
+                    return Err(Error::sql(
+                        "42P03",
+                        format!("cursor \"{name}\" already exists"),
+                    ));
+                }
+                let result = self.select(&query, params)?;
+                self.cursors.insert(
+                    name,
+                    Cursor {
+                        position: 0,
+                        result,
+                        hold,
+                    },
+                );
+                Ok(QueryResult::empty())
+            }
+            ast::Statement::Fetch {
+                name,
+                direction,
+                count,
+                all,
+            } => self.fetch_cursor(&name, direction, count, all, false),
+            ast::Statement::Move {
+                name,
+                direction,
+                count,
+                all,
+            } => self.fetch_cursor(&name, direction, count, all, true),
+            ast::Statement::CloseCursor { name } => {
+                if let Some(name) = name {
+                    if self.cursors.remove(&name).is_none() {
+                        return Err(Error::sql(
+                            "34000",
+                            format!("cursor \"{name}\" does not exist"),
+                        ));
+                    }
+                } else {
+                    self.cursors.clear();
+                }
+                Ok(QueryResult::empty())
+            }
+            ast::Statement::SetVariable { name, value } => {
+                let value = value
+                    .trim()
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .to_string();
+                self.settings.insert(name.to_ascii_lowercase(), value);
+                Ok(QueryResult::empty())
+            }
+            ast::Statement::Show { name } => {
+                if name == "all" {
+                    let columns = vec![
+                        ColumnInfo {
+                            name: "name".into(),
+                            ty: dayudb_catalog::ColumnType::Text,
+                        },
+                        ColumnInfo {
+                            name: "setting".into(),
+                            ty: dayudb_catalog::ColumnType::Text,
+                        },
+                    ];
+                    let mut rows: Vec<Vec<Value>> = self
+                        .settings
+                        .iter()
+                        .map(|(name, value)| {
+                            vec![Value::Text(name.clone()), Value::Text(value.clone())]
+                        })
+                        .collect();
+                    rows.sort_by(|a, b| a[0].format().cmp(&b[0].format()));
+                    return Ok(QueryResult {
+                        columns,
+                        rows,
+                        affected: 0,
+                    });
+                }
+                let key = name.to_ascii_lowercase();
+                let value = self.settings.get(&key).cloned().unwrap_or_default();
+                Ok(QueryResult {
+                    columns: vec![ColumnInfo {
+                        name,
+                        ty: dayudb_catalog::ColumnType::Text,
+                    }],
+                    rows: vec![vec![Value::Text(value)]],
+                    affected: 0,
+                })
+            }
+            ast::Statement::Listen { .. }
+            | ast::Statement::Unlisten { .. }
+            | ast::Statement::Notify { .. } => Ok(QueryResult::empty()),
+            ast::Statement::ResetVariable { name } => {
+                if let Some(name) = name {
+                    self.settings.remove(&name.to_ascii_lowercase());
+                } else {
+                    self.settings = default_settings();
+                }
+                Ok(QueryResult::empty())
+            }
             ast::Statement::Select(query) => self.select(&query, params),
             other => self.mutate(other, params),
         }
+    }
+
+    fn fetch_cursor(
+        &mut self,
+        name: &str,
+        direction: ast::FetchDirection,
+        count: Option<u64>,
+        all: bool,
+        move_only: bool,
+    ) -> Result<QueryResult> {
+        let Some(cursor) = self.cursors.get_mut(name) else {
+            return Err(Error::sql(
+                "34000",
+                format!("cursor \"{name}\" does not exist"),
+            ));
+        };
+        let total = cursor.result.rows.len();
+        let amount = if all {
+            total
+        } else {
+            count.unwrap_or(1) as usize
+        };
+        let (start, end) = match direction {
+            ast::FetchDirection::Forward => {
+                let start = cursor.position.min(total);
+                let end = start.saturating_add(amount).min(total);
+                cursor.position = end;
+                (start, end)
+            }
+            ast::FetchDirection::Backward => {
+                let end = cursor.position.min(total);
+                let start = end.saturating_sub(amount);
+                cursor.position = start;
+                (start, end)
+            }
+        };
+        let mut rows = cursor.result.rows[start..end].to_vec();
+        if direction == ast::FetchDirection::Backward {
+            rows.reverse();
+        }
+        if move_only {
+            return Ok(QueryResult {
+                affected: rows.len() as u64,
+                ..QueryResult::empty()
+            });
+        }
+        Ok(QueryResult {
+            columns: cursor.result.columns.clone(),
+            rows,
+            affected: 0,
+        })
     }
 
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
@@ -399,6 +615,29 @@ impl Session {
         }
         result
     }
+}
+
+fn default_settings() -> HashMap<String, String> {
+    [
+        ("application_name", ""),
+        ("client_encoding", "UTF8"),
+        ("DateStyle", "ISO, MDY"),
+        ("default_transaction_isolation", "read committed"),
+        ("integer_datetimes", "on"),
+        ("IntervalStyle", "postgres"),
+        ("is_superuser", "on"),
+        ("max_identifier_length", "63"),
+        ("search_path", "main"),
+        ("server_version", "16.0"),
+        ("server_version_num", "160000"),
+        ("session_authorization", "dayudb"),
+        ("standard_conforming_strings", "on"),
+        ("TimeZone", "UTC"),
+        ("transaction isolation level", "read committed"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect()
 }
 
 fn is_schema_statement(statement: &ast::Statement) -> bool {

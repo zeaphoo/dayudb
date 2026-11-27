@@ -83,6 +83,63 @@ pub enum Statement {
         analyze: bool,
         statement: Box<Statement>,
     },
+    Prepare {
+        name: String,
+        statement: Box<Statement>,
+    },
+    ExecutePrepared {
+        name: String,
+        params: Vec<Expr>,
+    },
+    Deallocate {
+        name: Option<String>,
+    },
+    DeclareCursor {
+        name: String,
+        query: Box<Query>,
+        hold: bool,
+    },
+    Fetch {
+        name: String,
+        direction: FetchDirection,
+        count: Option<u64>,
+        all: bool,
+    },
+    Move {
+        name: String,
+        direction: FetchDirection,
+        count: Option<u64>,
+        all: bool,
+    },
+    CloseCursor {
+        name: Option<String>,
+    },
+    SetVariable {
+        name: String,
+        value: String,
+    },
+    Show {
+        name: String,
+    },
+    ResetVariable {
+        name: Option<String>,
+    },
+    Listen {
+        channel: String,
+    },
+    Unlisten {
+        channel: Option<String>,
+    },
+    Notify {
+        channel: String,
+        payload: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchDirection {
+    Forward,
+    Backward,
 }
 
 #[derive(Debug, Clone)]
@@ -266,4 +323,6 @@ pub enum BinOp {
     Mod,
     Match,
     NotMatch,
+    Like,
+    NotLike,
 }

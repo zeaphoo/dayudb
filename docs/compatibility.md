@@ -1,0 +1,71 @@
+# PostgreSQL 兼容性
+
+本文件记录 dayudb 当前实际验证过的客户端与工具行为。验证环境为 Linux 上的
+PostgreSQL 17 客户端工具与 dayudb `dayudb-server`。
+
+## 客户端矩阵
+
+| 客户端 | 状态 | 已验证能力 |
+| --- | --- | --- |
+| psql | ✅ | 连接、SELECT/DML/DDL、事务、`\d`、`\dt`、`\di`、`\dv`、`\dn`、`\l`、`\df`、`COPY` |
+| psycopg2 | ✅ | 参数化查询、事务、`LISTEN/NOTIFY`、TLS |
+| SQLAlchemy | ✅ | 连接、DML、`get_table_names`、`get_columns` |
+| PostgreSQL JDBC | ✅ | 连接、Statement、PreparedStatement、`DatabaseMetaData.getTables/getColumns/getPrimaryKeys` |
+| pg_regress | ✅ | 适配子集 `tests/pg_regress` 通过 |
+
+## SQL 元数据
+
+已提供只读 `pg_catalog` 视图：
+
+- `pg_class`、`pg_namespace`、`pg_am`
+- `pg_attribute`、`pg_attrdef`
+- `pg_type`、`pg_index`、`pg_constraint`
+- `pg_database`、`pg_proc`、`pg_roles`
+- `pg_collation`、`pg_policy`、`pg_enum`
+- `pg_description`、`pg_shdescription`
+- `pg_sequence`、`pg_statistic_ext`、`pg_publication*`、`pg_inherits`
+- `pg_settings`、`pg_tablespace`
+
+已提供只读 `information_schema` 视图：
+
+- `tables`、`columns`、`schemata`
+- `views`、`sequences`
+- `table_constraints`、`key_column_usage`、`referential_constraints`
+
+高级对象（RLS 策略、发布订阅、继承/分区、外部表）返回空集，但查询不会报错。
+
+## 协议能力
+
+- pgwire v3 Startup、SSLRequest、CancelRequest、Terminate
+- trust 与 SCRAM-SHA-256 认证
+- Simple Query、Extended Query（Parse/Bind/Describe/Execute/Sync/Close）
+- 文本与常用二进制格式码
+- `PortalSuspended` 与 `max_rows`
+- `CopyInResponse` / `CopyOutResponse` / `CopyData` / `CopyDone`
+- 异步 `NotificationResponse`
+- TLS（rustls）
+
+## 已知差异
+
+- `COPY` 仅支持文本格式，不支持 `CSV` / `BINARY`。
+- 取消请求通过关闭连接实现，不保证正在执行的算子立即中断。
+- `LISTEN/NOTIFY` 是单机内存实现，不持久化；服务重启后监听注册清空。
+- 没有复制、逻辑复制、两阶段提交。
+- `pg_regress` 仅包含适配 dayudb 的小子集，不代表完整 PostgreSQL 回归套件。
+- 未实现 M5 的权限、RLS、触发器、存储过程、物化视图、分区等。
+
+## 复现命令
+
+```bash
+# psql
+psql "host=127.0.0.1 port=7890 user=test dbname=test"
+
+# TLS
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout key.pem -out cert.pem -days 1 -subj "/CN=localhost"
+dayudb-server --data ./data --tls-cert cert.pem --tls-key key.pem
+psql "host=127.0.0.1 port=7890 user=test dbname=test sslmode=require"
+
+# pg_regress 子集
+./scripts/pg-regress
+```

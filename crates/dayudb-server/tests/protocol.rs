@@ -500,3 +500,121 @@ fn startup_reports_driver_parameter_statuses() {
         .iter()
         .any(|status| status == "application_name=migration-test="));
 }
+
+#[test]
+fn copy_from_stdin_and_to_stdout() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, name TEXT)",
+    );
+    read_until_ready(&mut stream);
+
+    send_query(&mut stream, "COPY c (id, name) FROM STDIN");
+    expect_kind(&mut stream, b'G');
+    send(&mut stream, b'd', b"1\talice\n2\tbob\n");
+    send(&mut stream, b'c', &[]);
+    let complete = expect_kind(&mut stream, b'C');
+    assert!(complete.starts_with(b"COPY 2"));
+    expect_kind(&mut stream, b'Z');
+
+    send_query(&mut stream, "COPY c TO STDOUT");
+    expect_kind(&mut stream, b'H');
+    let mut data = Vec::new();
+    loop {
+        let (kind, payload) = read_message(&mut stream);
+        if kind == b'd' {
+            data.extend_from_slice(&payload);
+        } else if kind == b'c' {
+            let complete = read_message(&mut stream);
+            assert_eq!(complete.0, b'C');
+            break;
+        }
+    }
+    assert_eq!(data, b"1\talice\n2\tbob\n");
+    expect_kind(&mut stream, b'Z');
+}
+
+#[test]
+fn listen_notify_delivers_async_notification() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(Database::open(dir.path()).unwrap());
+    let hub = Arc::new(dayudb_server::NotifyHub::default());
+    let listener_socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener_socket.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener_socket.accept() {
+                let database = Arc::clone(&database);
+                let hub = Arc::clone(&hub);
+                thread::spawn(move || {
+                    let _ = dayudb_server::handshake(
+                        &mut stream,
+                        &dayudb_server::AuthConfig::default(),
+                    );
+                    let _ = dayudb_server::serve_connection_with_hub(stream, database, hub);
+                });
+            }
+        }
+    });
+
+    let mut listener = TcpStream::connect(&address).unwrap();
+    startup(&mut listener);
+    send_query(&mut listener, "LISTEN chan");
+    let messages = read_until_ready(&mut listener);
+    assert!(messages.iter().any(|(kind, _)| *kind == b'C'));
+
+    let mut notifier = TcpStream::connect(&address).unwrap();
+    startup(&mut notifier);
+    send_query(&mut notifier, "NOTIFY chan, 'hello'");
+    read_until_ready(&mut notifier);
+
+    let notification = expect_kind(&mut listener, b'A');
+    assert!(notification.windows(5).any(|window| window == b"hello"));
+    assert!(notification.windows(4).any(|window| window == b"chan"));
+}
+
+#[test]
+fn cancel_request_closes_target_connection() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(&address).unwrap();
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&196608u32.to_be_bytes());
+    payload.extend_from_slice(b"user\0test\0\0");
+    stream
+        .write_all(&((payload.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(&payload).unwrap();
+    let mut key = None;
+    loop {
+        let (kind, payload) = read_message(&mut stream);
+        if kind == b'K' {
+            let pid = i32::from_be_bytes(payload[0..4].try_into().unwrap());
+            let secret = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+            key = Some((pid, secret));
+        }
+        if kind == b'Z' {
+            break;
+        }
+    }
+    let (pid, secret) = key.expect("BackendKeyData");
+
+    let mut cancel = TcpStream::connect(&address).unwrap();
+    let mut request = Vec::new();
+    request.extend_from_slice(&16u32.to_be_bytes());
+    request.extend_from_slice(&80877102u32.to_be_bytes());
+    request.extend_from_slice(&pid.to_be_bytes());
+    request.extend_from_slice(&secret.to_be_bytes());
+    cancel.write_all(&request).unwrap();
+    drop(cancel);
+
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let result = stream.read(&mut byte);
+    assert!(matches!(result, Ok(0) | Err(_)));
+}

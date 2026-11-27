@@ -281,6 +281,12 @@ fn for_update_blocks_writer() {
     exec(&db, "INSERT INTO t VALUES (1, 0)");
     let db = Arc::new(db);
 
+    let mut reader = db.connect();
+    reader.execute("BEGIN", &[]).unwrap();
+    reader
+        .execute("SELECT * FROM t WHERE id = 1 FOR UPDATE", &[])
+        .unwrap();
+
     let (started_tx, started_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
     let writer_db = Arc::clone(&db);
@@ -290,12 +296,6 @@ fn for_update_blocks_writer() {
         let result = session.execute("UPDATE t SET value = 1 WHERE id = 1", &[]);
         done_tx.send(result.map(|_| ())).unwrap();
     });
-
-    let mut reader = db.connect();
-    reader.execute("BEGIN", &[]).unwrap();
-    reader
-        .execute("SELECT * FROM t WHERE id = 1 FOR UPDATE", &[])
-        .unwrap();
     started_rx.recv().unwrap();
     std::thread::sleep(Duration::from_millis(100));
     if let Ok(result) = done_rx.try_recv() {

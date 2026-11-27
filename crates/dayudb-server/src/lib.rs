@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 
 use dayudb::{
     parse_bytea, parse_date, parse_interval, parse_numeric, parse_time, parse_timestamp,
@@ -14,6 +16,11 @@ use dayudb::{
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
 static BACKEND_SECRET: AtomicU32 = AtomicU32::new(1);
+static CANCEL_TARGETS: OnceLock<Mutex<HashMap<(i32, u32), TcpStream>>> = OnceLock::new();
+
+fn cancel_targets() -> &'static Mutex<HashMap<(i32, u32), TcpStream>> {
+    CANCEL_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Clone)]
 struct PreparedStatement {
@@ -59,14 +66,232 @@ impl ProtocolError {
     }
 }
 
-pub fn serve_connection(mut stream: TcpStream, database: Arc<Database>) -> io::Result<()> {
+struct TlsWriter {
+    connection: Arc<Mutex<rustls::ServerConnection>>,
+    stream: TcpStream,
+}
+
+impl TlsWriter {
+    fn message(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| io::Error::other("TLS state poisoned"))?;
+        write_message(&mut connection.writer(), kind, payload)?;
+        while connection.wants_write() {
+            connection.write_tls(&mut self.stream)?;
+        }
+        self.stream.flush()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum WireWriter {
+    Plain(Arc<Mutex<TcpStream>>),
+    Tls(Arc<Mutex<TlsWriter>>),
+}
+
+impl WireWriter {
+    fn new_plain(stream: TcpStream) -> Self {
+        WireWriter::Plain(Arc::new(Mutex::new(stream)))
+    }
+
+    fn message(&self, kind: u8, payload: &[u8]) -> io::Result<()> {
+        match self {
+            WireWriter::Plain(stream) => {
+                let mut stream = stream
+                    .lock()
+                    .map_err(|_| io::Error::other("connection writer poisoned"))?;
+                write_message(&mut *stream, kind, payload)
+            }
+            WireWriter::Tls(stream) => {
+                let mut stream = stream
+                    .lock()
+                    .map_err(|_| io::Error::other("connection writer poisoned"))?;
+                stream.message(kind, payload)
+            }
+        }
+    }
+}
+
+struct ChannelReader {
+    receiver: Receiver<Vec<u8>>,
+    buffer: Vec<u8>,
+    position: usize,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.position == self.buffer.len() {
+            self.buffer = self.receiver.recv().map_err(|_| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "TLS connection closed")
+            })?;
+            self.position = 0;
+        }
+        let count = output.len().min(self.buffer.len() - self.position);
+        output[..count].copy_from_slice(&self.buffer[self.position..self.position + count]);
+        self.position += count;
+        Ok(count)
+    }
+}
+
+fn spawn_tls_reader(
+    connection: Arc<Mutex<rustls::ServerConnection>>,
+    mut stream: TcpStream,
+) -> io::Result<ChannelReader> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut raw = [0u8; 16 * 1024];
+        loop {
+            let count = match stream.read(&mut raw) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            let mut connection = match connection.lock() {
+                Ok(connection) => connection,
+                Err(_) => break,
+            };
+            if connection.read_tls(&mut &raw[..count]).is_err()
+                || connection.process_new_packets().is_err()
+            {
+                break;
+            }
+            let mut plain = Vec::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                match connection.reader().read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => plain.extend_from_slice(&buffer[..count]),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            if !plain.is_empty() && sender.send(plain).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(ChannelReader {
+        receiver,
+        buffer: Vec::new(),
+        position: 0,
+    })
+}
+
+#[derive(Default)]
+pub struct NotifyHub {
+    listeners: Mutex<HashMap<String, Vec<(u32, WireWriter)>>>,
+}
+
+impl NotifyHub {
+    fn listen(&self, channel: &str, connection: u32, writer: &WireWriter) {
+        let mut listeners = self.listeners.lock().expect("notification hub poisoned");
+        let entries = listeners.entry(channel.to_string()).or_default();
+        if !entries.iter().any(|(id, _)| *id == connection) {
+            entries.push((connection, writer.clone()));
+        }
+    }
+
+    fn unlisten(&self, channel: Option<&str>, connection: u32) {
+        let mut listeners = self.listeners.lock().expect("notification hub poisoned");
+        if let Some(channel) = channel {
+            if let Some(entries) = listeners.get_mut(channel) {
+                entries.retain(|(id, _)| *id != connection);
+                if entries.is_empty() {
+                    listeners.remove(channel);
+                }
+            }
+        } else {
+            for entries in listeners.values_mut() {
+                entries.retain(|(id, _)| *id != connection);
+            }
+            listeners.retain(|_, entries| !entries.is_empty());
+        }
+    }
+
+    fn remove_connection(&self, connection: u32) {
+        self.unlisten(None, connection);
+    }
+
+    fn notify(&self, channel: &str, payload: &str, pid: i32) {
+        let targets = self
+            .listeners
+            .lock()
+            .expect("notification hub poisoned")
+            .get(channel)
+            .cloned()
+            .unwrap_or_default();
+        let mut response = Vec::new();
+        response.extend_from_slice(&pid.to_be_bytes());
+        response.extend_from_slice(channel.as_bytes());
+        response.push(0);
+        response.extend_from_slice(payload.as_bytes());
+        response.push(0);
+        for (_, writer) in targets {
+            let _ = writer.message(b'A', &response);
+        }
+    }
+}
+
+static NEXT_CONNECTION: AtomicU32 = AtomicU32::new(1);
+
+struct ConnectionGuard {
+    hub: Arc<NotifyHub>,
+    connection: u32,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.hub.remove_connection(self.connection);
+    }
+}
+
+pub(crate) enum ConnectionReader {
+    Plain(TcpStream),
+    Tls(ChannelReader),
+}
+
+impl ConnectionReader {
+    fn read_typed(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+        match self {
+            ConnectionReader::Plain(stream) => read_typed(stream),
+            ConnectionReader::Tls(stream) => read_typed(stream),
+        }
+    }
+}
+
+pub fn serve_connection(stream: TcpStream, database: Arc<Database>) -> io::Result<()> {
+    serve_connection_with_hub(stream, database, Arc::new(NotifyHub::default()))
+}
+
+pub fn serve_connection_with_hub(
+    stream: TcpStream,
+    database: Arc<Database>,
+    hub: Arc<NotifyHub>,
+) -> io::Result<()> {
+    let reader = ConnectionReader::Plain(stream.try_clone()?);
+    let writer = WireWriter::new_plain(stream);
+    serve_connection_io(reader, writer, database, hub)
+}
+
+fn serve_connection_io(
+    mut reader: ConnectionReader,
+    writer: WireWriter,
+    database: Arc<Database>,
+    hub: Arc<NotifyHub>,
+) -> io::Result<()> {
+    let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+    let _guard = ConnectionGuard {
+        hub: Arc::clone(&hub),
+        connection,
+    };
     let mut session = database.connect();
     let mut statements: HashMap<String, PreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, Portal> = HashMap::new();
     let mut extended_error = false;
 
     loop {
-        let Some((kind, payload)) = read_typed(&mut stream)? else {
+        let Some((kind, payload)) = reader.read_typed()? else {
             return Ok(());
         };
 
@@ -75,7 +300,7 @@ pub fn serve_connection(mut stream: TcpStream, database: Arc<Database>) -> io::R
             match kind {
                 b'S' => {
                     extended_error = false;
-                    write_ready(&mut stream, session.transaction_status())?;
+                    write_ready(&writer, session.transaction_status())?;
                 }
                 b'X' => return Ok(()),
                 _ => {}
@@ -86,18 +311,46 @@ pub fn serve_connection(mut stream: TcpStream, database: Arc<Database>) -> io::R
         match kind {
             b'Q' => {
                 let sql = cstring(&payload, 0);
+                if std::env::var_os("DAYUDB_LOG_SQL").is_some() {
+                    eprintln!("SQL: {sql}");
+                }
                 let batch = split_sql(&sql);
                 if batch.is_empty() {
-                    write_message(&mut stream, b'I', &[])?;
+                    writer.message(b'I', &[])?;
                 } else {
                     for statement in batch {
-                        match session.execute(&statement, &[]) {
-                            Ok(result) => {
-                                write_result(&mut stream, &statement, &result, &[], true)?
+                        if let Some(command) = parse_notify_command(&statement) {
+                            match command {
+                                NotifyCommand::Listen(channel) => {
+                                    hub.listen(&channel, connection, &writer);
+                                    write_command_complete(&writer, "LISTEN")?;
+                                }
+                                NotifyCommand::Unlisten(channel) => {
+                                    hub.unlisten(channel.as_deref(), connection);
+                                    write_command_complete(&writer, "UNLISTEN")?;
+                                }
+                                NotifyCommand::Notify { channel, payload } => {
+                                    hub.notify(&channel, &payload, std::process::id() as i32);
+                                    write_command_complete(&writer, "NOTIFY")?;
+                                }
                             }
+                            continue;
+                        }
+                        if let Some(copy) = parse_copy_spec(&statement) {
+                            match handle_copy(&mut reader, &writer, &mut session, &copy) {
+                                Ok(()) => {}
+                                Err(CopyError::Protocol(error)) => {
+                                    write_error(&writer, &error.sqlstate, &error.message, None)?;
+                                }
+                                Err(CopyError::Io(error)) => return Err(error),
+                            }
+                            break;
+                        }
+                        match session.execute(&statement, &[]) {
+                            Ok(result) => write_result(&writer, &statement, &result, &[], true)?,
                             Err(error) => {
                                 write_error(
-                                    &mut stream,
+                                    &writer,
                                     error.sqlstate(),
                                     &error.to_string(),
                                     error.position(),
@@ -107,22 +360,25 @@ pub fn serve_connection(mut stream: TcpStream, database: Arc<Database>) -> io::R
                         }
                     }
                 }
-                write_ready(&mut stream, session.transaction_status())?;
+                write_ready(&writer, session.transaction_status())?;
             }
             b'P' => match parse_parse_message(&payload) {
                 Ok((name, sql, param_oids)) => {
+                    if std::env::var_os("DAYUDB_LOG_SQL").is_some() {
+                        eprintln!("PARSE: {sql}");
+                    }
                     if !name.is_empty() && statements.contains_key(&name) {
                         let error = ProtocolError::new(
                             "42P05",
                             format!("prepared statement \"{name}\" already exists"),
                         );
-                        fail(&mut stream, &mut extended_error, &error)?;
+                        fail(&writer, &mut extended_error, &error)?;
                     } else {
                         statements.insert(name, PreparedStatement { sql, param_oids });
-                        write_message(&mut stream, b'1', &[])?;
+                        writer.message(b'1', &[])?;
                     }
                 }
-                Err(error) => fail(&mut stream, &mut extended_error, &error)?,
+                Err(error) => fail(&writer, &mut extended_error, &error)?,
             },
             b'B' => match parse_bind_message(&payload, &statements) {
                 Ok((name, portal)) => {
@@ -131,13 +387,13 @@ pub fn serve_connection(mut stream: TcpStream, database: Arc<Database>) -> io::R
                             "42P03",
                             format!("portal \"{name}\" already exists"),
                         );
-                        fail(&mut stream, &mut extended_error, &error)?;
+                        fail(&writer, &mut extended_error, &error)?;
                     } else {
                         portals.insert(name, portal);
-                        write_message(&mut stream, b'2', &[])?;
+                        writer.message(b'2', &[])?;
                     }
                 }
-                Err(error) => fail(&mut stream, &mut extended_error, &error)?,
+                Err(error) => fail(&writer, &mut extended_error, &error)?,
             },
             b'D' => match describe_message(&payload) {
                 Ok((target, name)) => {
@@ -145,10 +401,10 @@ pub fn serve_connection(mut stream: TcpStream, database: Arc<Database>) -> io::R
                         let Some(statement) = statements.get(&name) else {
                             let error =
                                 ProtocolError::new("26000", "prepared statement does not exist");
-                            fail(&mut stream, &mut extended_error, &error)?;
+                            fail(&writer, &mut extended_error, &error)?;
                             continue;
                         };
-                        write_parameter_description(&mut stream, &statement.param_oids)?;
+                        write_parameter_description(&writer, &statement.param_oids)?;
                         let params: Vec<Value> = statement
                             .param_oids
                             .iter()
@@ -156,21 +412,21 @@ pub fn serve_connection(mut stream: TcpStream, database: Arc<Database>) -> io::R
                             .collect();
                         match session.describe(&statement.sql, &params) {
                             Ok(Some(columns)) => {
-                                write_row_description(&mut stream, &columns, &[])?;
+                                write_row_description(&writer, &columns, &[])?;
                             }
-                            Ok(None) => write_message(&mut stream, b'n', &[])?,
-                            Err(error) => fail_sql(&mut stream, &mut extended_error, error)?,
+                            Ok(None) => writer.message(b'n', &[])?,
+                            Err(error) => fail_sql(&writer, &mut extended_error, error)?,
                         }
                     } else if target == b'P' {
                         let Some(portal) = portals.get_mut(&name) else {
                             let error = ProtocolError::new("26000", "portal does not exist");
-                            fail(&mut stream, &mut extended_error, &error)?;
+                            fail(&writer, &mut extended_error, &error)?;
                             continue;
                         };
                         let Some(statement) = statements.get(&portal.statement) else {
                             let error =
                                 ProtocolError::new("26000", "prepared statement does not exist");
-                            fail(&mut stream, &mut extended_error, &error)?;
+                            fail(&writer, &mut extended_error, &error)?;
                             continue;
                         };
                         match session.describe(&statement.sql, &portal.params) {
@@ -178,10 +434,10 @@ pub fn serve_connection(mut stream: TcpStream, database: Arc<Database>) -> io::R
                                 if let Err(error) =
                                     validate_result_formats(&portal.result_formats, columns.len())
                                 {
-                                    fail(&mut stream, &mut extended_error, &error)?;
+                                    fail(&writer, &mut extended_error, &error)?;
                                 } else {
                                     write_row_description(
-                                        &mut stream,
+                                        &writer,
                                         &columns,
                                         &portal.result_formats,
                                     )?;
@@ -189,33 +445,33 @@ pub fn serve_connection(mut stream: TcpStream, database: Arc<Database>) -> io::R
                                 }
                             }
                             Ok(None) => {
-                                write_message(&mut stream, b'n', &[])?;
+                                writer.message(b'n', &[])?;
                                 portal.described = true;
                             }
-                            Err(error) => fail_sql(&mut stream, &mut extended_error, error)?,
+                            Err(error) => fail_sql(&writer, &mut extended_error, error)?,
                         }
                     } else {
                         let error = ProtocolError::new("08P01", "invalid Describe target");
-                        fail(&mut stream, &mut extended_error, &error)?;
+                        fail(&writer, &mut extended_error, &error)?;
                     }
                 }
-                Err(error) => fail(&mut stream, &mut extended_error, &error)?,
+                Err(error) => fail(&writer, &mut extended_error, &error)?,
             },
             b'E' => match execute_message(&payload) {
                 Ok((name, max_rows)) if max_rows >= 0 => {
                     let Some(portal) = portals.get_mut(&name) else {
                         let error = ProtocolError::new("26000", "portal does not exist");
-                        fail(&mut stream, &mut extended_error, &error)?;
+                        fail(&writer, &mut extended_error, &error)?;
                         continue;
                     };
                     let Some(statement) = statements.get(&portal.statement) else {
                         let error =
                             ProtocolError::new("26000", "prepared statement does not exist");
-                        fail(&mut stream, &mut extended_error, &error)?;
+                        fail(&writer, &mut extended_error, &error)?;
                         continue;
                     };
                     execute_portal(
-                        &mut stream,
+                        &writer,
                         &mut session,
                         statement,
                         portal,
@@ -225,13 +481,13 @@ pub fn serve_connection(mut stream: TcpStream, database: Arc<Database>) -> io::R
                 }
                 Ok((_, _)) => {
                     let error = ProtocolError::new("08P01", "negative max_rows");
-                    fail(&mut stream, &mut extended_error, &error)?;
+                    fail(&writer, &mut extended_error, &error)?;
                 }
-                Err(error) => fail(&mut stream, &mut extended_error, &error)?,
+                Err(error) => fail(&writer, &mut extended_error, &error)?,
             },
             b'S' => {
                 extended_error = false;
-                write_ready(&mut stream, session.transaction_status())?;
+                write_ready(&writer, session.transaction_status())?;
             }
             b'C' => match close_message(&payload) {
                 Ok((target, name)) => {
@@ -244,41 +500,37 @@ pub fn serve_connection(mut stream: TcpStream, database: Arc<Database>) -> io::R
                         }
                         _ => {
                             let error = ProtocolError::new("08P01", "invalid Close target");
-                            fail(&mut stream, &mut extended_error, &error)?;
+                            fail(&writer, &mut extended_error, &error)?;
                             continue;
                         }
                     }
-                    write_message(&mut stream, b'3', &[])?;
+                    writer.message(b'3', &[])?;
                 }
-                Err(error) => fail(&mut stream, &mut extended_error, &error)?,
+                Err(error) => fail(&writer, &mut extended_error, &error)?,
             },
             b'H' => {}
             b'X' => return Ok(()),
             _ => {
                 let error = ProtocolError::new("08P01", "unsupported protocol message");
-                fail(&mut stream, &mut extended_error, &error)?;
+                fail(&writer, &mut extended_error, &error)?;
             }
         }
     }
 }
 
-fn fail(
-    stream: &mut TcpStream,
-    extended_error: &mut bool,
-    error: &ProtocolError,
-) -> io::Result<()> {
-    write_error(stream, &error.sqlstate, &error.message, None)?;
+fn fail(writer: &WireWriter, extended_error: &mut bool, error: &ProtocolError) -> io::Result<()> {
+    write_error(writer, &error.sqlstate, &error.message, None)?;
     *extended_error = true;
     Ok(())
 }
 
 fn fail_sql(
-    stream: &mut TcpStream,
+    writer: &WireWriter,
     extended_error: &mut bool,
     error: dayudb::Error,
 ) -> io::Result<()> {
     write_error(
-        stream,
+        writer,
         error.sqlstate(),
         &error.to_string(),
         error.position(),
@@ -288,7 +540,7 @@ fn fail_sql(
 }
 
 fn execute_portal(
-    stream: &mut TcpStream,
+    writer: &WireWriter,
     session: &mut Session,
     statement: &PreparedStatement,
     portal: &mut Portal,
@@ -305,18 +557,18 @@ fn execute_portal(
                     position: 0,
                 });
             }
-            Err(error) => return fail_sql(stream, extended_error, error),
+            Err(error) => return fail_sql(writer, extended_error, error),
         }
     }
 
     let execution = portal.execution.as_mut().expect("execution was set");
     let columns = &execution.result.columns;
     if let Err(error) = validate_result_formats(&portal.result_formats, columns.len()) {
-        return fail(stream, extended_error, &error);
+        return fail(writer, extended_error, &error);
     }
 
     if !portal.described && !columns.is_empty() {
-        write_row_description(stream, columns, &portal.result_formats)?;
+        write_row_description(writer, columns, &portal.result_formats)?;
         portal.described = true;
     }
 
@@ -327,14 +579,14 @@ fn execute_portal(
         execution.position.saturating_add(max_rows).min(total)
     };
     for row in &execution.result.rows[execution.position..end] {
-        write_data_row(stream, row, columns, &portal.result_formats)?;
+        write_data_row(writer, row, columns, &portal.result_formats)?;
     }
     execution.position = end;
 
     if end < total {
-        write_message(stream, b's', &[])?;
+        writer.message(b's', &[])?;
     } else {
-        write_command_complete(stream, &execution.tag)?;
+        write_command_complete(writer, &execution.tag)?;
     }
     Ok(())
 }
@@ -939,6 +1191,336 @@ impl<'a> MessageReader<'a> {
     }
 }
 
+#[derive(Debug, Clone)]
+enum NotifyCommand {
+    Listen(String),
+    Unlisten(Option<String>),
+    Notify { channel: String, payload: String },
+}
+
+fn parse_notify_command(sql: &str) -> Option<NotifyCommand> {
+    let normalized = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut words = normalized.splitn(2, ' ');
+    let keyword = words.next()?.to_ascii_uppercase();
+    let rest = words.next().unwrap_or_default().trim();
+    match keyword.as_str() {
+        "LISTEN" => Some(NotifyCommand::Listen(unquote_identifier(rest))),
+        "UNLISTEN" => {
+            if rest == "*" {
+                Some(NotifyCommand::Unlisten(None))
+            } else {
+                Some(NotifyCommand::Unlisten(Some(unquote_identifier(rest))))
+            }
+        }
+        "NOTIFY" => {
+            let (channel, payload) = rest
+                .split_once(',')
+                .map_or((rest, ""), |(channel, payload)| (channel, payload));
+            Some(NotifyCommand::Notify {
+                channel: unquote_identifier(channel.trim()),
+                payload: payload.trim().trim_matches('\'').to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn unquote_identifier(value: &str) -> String {
+    value
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase()
+}
+
+#[derive(Debug)]
+enum CopyError {
+    Protocol(ProtocolError),
+    Io(io::Error),
+}
+
+impl From<ProtocolError> for CopyError {
+    fn from(error: ProtocolError) -> Self {
+        CopyError::Protocol(error)
+    }
+}
+
+impl From<io::Error> for CopyError {
+    fn from(error: io::Error) -> Self {
+        CopyError::Io(error)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyDirection {
+    FromStdin,
+    ToStdout,
+}
+
+#[derive(Debug, Clone)]
+struct CopySpec {
+    table: String,
+    columns: Vec<String>,
+    direction: CopyDirection,
+}
+
+fn parse_copy_spec(sql: &str) -> Option<CopySpec> {
+    let normalized = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let upper = normalized.to_ascii_uppercase();
+    if !upper.starts_with("COPY ") {
+        return None;
+    }
+    let (direction, position) = if let Some(position) = upper.find(" FROM STDIN") {
+        (CopyDirection::FromStdin, position)
+    } else {
+        let position = upper.find(" TO STDOUT")?;
+        (CopyDirection::ToStdout, position)
+    };
+    let mut head = normalized[5..position].trim();
+    if head.starts_with('(') {
+        return None;
+    }
+    let mut columns = Vec::new();
+    if let Some(open) = head.find('(') {
+        let close = head.rfind(')')?;
+        columns = head[open + 1..close]
+            .split(',')
+            .map(|column| column.trim().to_string())
+            .filter(|column| !column.is_empty())
+            .collect();
+        head = head[..open].trim();
+    }
+    if head.is_empty() {
+        return None;
+    }
+    Some(CopySpec {
+        table: head.to_string(),
+        columns,
+        direction,
+    })
+}
+
+fn handle_copy(
+    reader: &mut ConnectionReader,
+    writer: &WireWriter,
+    session: &mut Session,
+    copy: &CopySpec,
+) -> Result<(), CopyError> {
+    match copy.direction {
+        CopyDirection::FromStdin => copy_from_stdin(reader, writer, session, copy),
+        CopyDirection::ToStdout => copy_to_stdout(writer, session, copy),
+    }
+}
+
+fn copy_columns(session: &mut Session, copy: &CopySpec) -> Result<Vec<ColumnInfo>, ProtocolError> {
+    let projection = if copy.columns.is_empty() {
+        "*".to_string()
+    } else {
+        copy.columns.join(", ")
+    };
+    let sql = format!("SELECT {projection} FROM {} LIMIT 0", copy.table);
+    let result = session
+        .execute(&sql, &[])
+        .map_err(ProtocolError::from_sql)?;
+    Ok(result.columns)
+}
+
+fn copy_from_stdin(
+    reader: &mut ConnectionReader,
+    writer: &WireWriter,
+    session: &mut Session,
+    copy: &CopySpec,
+) -> Result<(), CopyError> {
+    let columns = copy_columns(session, copy)?;
+    let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+    let placeholders = (1..=names.len())
+        .map(|index| format!("${index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let insert = format!(
+        "INSERT INTO {} ({}) VALUES ({})",
+        copy.table,
+        names.join(", "),
+        placeholders
+    );
+
+    let mut response = vec![0u8];
+    response.extend_from_slice(&(columns.len() as u16).to_be_bytes());
+    for _ in &columns {
+        response.extend_from_slice(&0i16.to_be_bytes());
+    }
+    writer.message(b'G', &response)?;
+
+    let mut buffer = Vec::new();
+    let mut inserted = 0u64;
+    let mut failure: Option<ProtocolError> = None;
+    loop {
+        let Some((kind, payload)) = reader.read_typed()? else {
+            return Err(CopyError::Protocol(ProtocolError::new(
+                "08006",
+                "connection closed during COPY",
+            )));
+        };
+        match kind {
+            b'd' => {
+                if failure.is_none() {
+                    buffer.extend_from_slice(&payload);
+                    while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+                        let line = buffer[..position].to_vec();
+                        buffer.drain(..=position);
+                        if let Err(error) =
+                            insert_copy_line(session, &insert, &columns, &line, &mut inserted)
+                        {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+            }
+            b'c' => {
+                if failure.is_none() && !buffer.is_empty() {
+                    let line = std::mem::take(&mut buffer);
+                    if let Err(error) =
+                        insert_copy_line(session, &insert, &columns, &line, &mut inserted)
+                    {
+                        failure = Some(error);
+                    }
+                }
+                break;
+            }
+            b'f' => {
+                let message = String::from_utf8_lossy(&payload).into_owned();
+                failure = Some(ProtocolError::new("57014", message));
+                break;
+            }
+            b'X' => return Ok(()),
+            _ => {
+                failure = Some(ProtocolError::new(
+                    "08P01",
+                    "unexpected message during COPY",
+                ));
+                break;
+            }
+        }
+    }
+
+    if let Some(error) = failure {
+        return Err(CopyError::Protocol(error));
+    }
+    write_command_complete(writer, &format!("COPY {inserted}"))?;
+    Ok(())
+}
+
+fn insert_copy_line(
+    session: &mut Session,
+    insert: &str,
+    columns: &[ColumnInfo],
+    line: &[u8],
+    inserted: &mut u64,
+) -> Result<(), ProtocolError> {
+    let fields: Vec<&[u8]> = line.split(|byte| *byte == b'\t').collect();
+    if fields.len() != columns.len() {
+        return Err(ProtocolError::new(
+            "22P04",
+            format!(
+                "extra or missing columns: expected {}, got {}",
+                columns.len(),
+                fields.len()
+            ),
+        ));
+    }
+    let mut values = Vec::with_capacity(fields.len());
+    for (field, column) in fields.into_iter().zip(columns) {
+        if field == b"\\N" {
+            values.push(Value::Null);
+            continue;
+        }
+        let field = unescape_copy(field);
+        values.push(parse_text_parameter(&field, type_oid(column.ty))?);
+    }
+    session
+        .execute(insert, &values)
+        .map_err(ProtocolError::from_sql)?;
+    *inserted += 1;
+    Ok(())
+}
+
+fn unescape_copy(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut index = 0;
+    while index < field.len() {
+        if field[index] == b'\\' && index + 1 < field.len() {
+            index += 1;
+            out.push(match field[index] {
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'r' => b'\r',
+                other => other,
+            });
+        } else {
+            out.push(field[index]);
+        }
+        index += 1;
+    }
+    out
+}
+
+fn copy_to_stdout(
+    writer: &WireWriter,
+    session: &mut Session,
+    copy: &CopySpec,
+) -> Result<(), CopyError> {
+    let projection = if copy.columns.is_empty() {
+        "*".to_string()
+    } else {
+        copy.columns.join(", ")
+    };
+    let sql = format!("SELECT {projection} FROM {}", copy.table);
+    let result = session
+        .execute(&sql, &[])
+        .map_err(ProtocolError::from_sql)?;
+
+    let mut response = vec![0u8];
+    response.extend_from_slice(&(result.columns.len() as u16).to_be_bytes());
+    for _ in &result.columns {
+        response.extend_from_slice(&0i16.to_be_bytes());
+    }
+    writer.message(b'H', &response)?;
+    for row in &result.rows {
+        let line = row
+            .iter()
+            .map(|value| {
+                if value.is_null() {
+                    "\\N".to_string()
+                } else {
+                    escape_copy(&value.format())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\t");
+        let mut payload = line.into_bytes();
+        payload.push(b'\n');
+        writer.message(b'd', &payload)?;
+    }
+    writer.message(b'c', &[])?;
+    write_command_complete(writer, &format!("COPY {}", result.rows.len()))?;
+    Ok(())
+}
+
+fn escape_copy(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn startup_parameters(payload: &[u8]) -> HashMap<String, String> {
     let mut params = HashMap::new();
     let mut offset = 0;
@@ -955,7 +1537,7 @@ fn startup_parameters(payload: &[u8]) -> HashMap<String, String> {
     params
 }
 
-fn read_typed(stream: &mut TcpStream) -> io::Result<Option<(u8, Vec<u8>)>> {
+fn read_typed<R: Read>(stream: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut kind = [0u8; 1];
     match stream.read_exact(&mut kind) {
         Ok(()) => {}
@@ -976,18 +1558,14 @@ fn read_typed(stream: &mut TcpStream) -> io::Result<Option<(u8, Vec<u8>)>> {
     Ok(Some((kind[0], payload)))
 }
 
-fn write_message(stream: &mut TcpStream, kind: u8, payload: &[u8]) -> io::Result<()> {
+fn write_message<W: Write>(stream: &mut W, kind: u8, payload: &[u8]) -> io::Result<()> {
     stream.write_all(&[kind])?;
     stream.write_all(&((payload.len() + 4) as u32).to_be_bytes())?;
     stream.write_all(payload)
 }
 
-fn write_ready(stream: &mut TcpStream, status: u8) -> io::Result<()> {
-    write_message(stream, b'Z', &[status])
-}
-
-fn write_error(
-    stream: &mut TcpStream,
+fn write_error_raw<W: Write>(
+    stream: &mut W,
     sqlstate: &str,
     message: &str,
     position: Option<usize>,
@@ -1010,30 +1588,62 @@ fn write_error(
     write_message(stream, b'E', &payload)
 }
 
+fn write_ready_raw<W: Write>(stream: &mut W, status: u8) -> io::Result<()> {
+    write_message(stream, b'Z', &[status])
+}
+
+fn write_ready(writer: &WireWriter, status: u8) -> io::Result<()> {
+    writer.message(b'Z', &[status])
+}
+
+fn write_error(
+    writer: &WireWriter,
+    sqlstate: &str,
+    message: &str,
+    position: Option<usize>,
+) -> io::Result<()> {
+    let mut payload = Vec::new();
+    payload.push(b'S');
+    payload.extend_from_slice(b"ERROR\0");
+    payload.push(b'C');
+    payload.extend_from_slice(sqlstate.as_bytes());
+    payload.push(0);
+    payload.push(b'M');
+    payload.extend_from_slice(message.as_bytes());
+    payload.push(0);
+    if let Some(position) = position {
+        payload.push(b'P');
+        payload.extend_from_slice(position.to_string().as_bytes());
+        payload.push(0);
+    }
+    payload.push(0);
+    writer.message(b'E', &payload)
+}
+
 fn write_result(
-    stream: &mut TcpStream,
+    writer: &WireWriter,
     sql: &str,
     result: &QueryResult,
     formats: &[i16],
     send_row_description: bool,
 ) -> io::Result<()> {
     if send_row_description && !result.columns.is_empty() {
-        write_row_description(stream, &result.columns, formats)?;
+        write_row_description(writer, &result.columns, formats)?;
     }
     for row in &result.rows {
-        write_data_row(stream, row, &result.columns, formats)?;
+        write_data_row(writer, row, &result.columns, formats)?;
     }
-    write_command_complete(stream, &command_tag(sql, result))
+    write_command_complete(writer, &command_tag(sql, result))
 }
 
-fn write_command_complete(stream: &mut TcpStream, tag: &str) -> io::Result<()> {
+fn write_command_complete(writer: &WireWriter, tag: &str) -> io::Result<()> {
     let mut payload = tag.as_bytes().to_vec();
     payload.push(0);
-    write_message(stream, b'C', &payload)
+    writer.message(b'C', &payload)
 }
 
 fn write_row_description(
-    stream: &mut TcpStream,
+    writer: &WireWriter,
     columns: &[ColumnInfo],
     formats: &[i16],
 ) -> io::Result<()> {
@@ -1049,11 +1659,11 @@ fn write_row_description(
         payload.extend_from_slice(&type_modifier(column.ty).to_be_bytes());
         payload.extend_from_slice(&format_code(formats, index).to_be_bytes());
     }
-    write_message(stream, b'T', &payload)
+    writer.message(b'T', &payload)
 }
 
 fn write_data_row(
-    stream: &mut TcpStream,
+    writer: &WireWriter,
     row: &[Value],
     columns: &[ColumnInfo],
     formats: &[i16],
@@ -1073,15 +1683,15 @@ fn write_data_row(
         payload.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
         payload.extend_from_slice(&bytes);
     }
-    write_message(stream, b'D', &payload)
+    writer.message(b'D', &payload)
 }
 
-fn write_parameter_description(stream: &mut TcpStream, oids: &[u32]) -> io::Result<()> {
+fn write_parameter_description(writer: &WireWriter, oids: &[u32]) -> io::Result<()> {
     let mut payload = (oids.len() as u16).to_be_bytes().to_vec();
     for oid in oids {
         payload.extend_from_slice(&oid.to_be_bytes());
     }
-    write_message(stream, b't', &payload)
+    writer.message(b't', &payload)
 }
 
 fn type_oid(ty: ColumnType) -> u32 {
@@ -1138,8 +1748,17 @@ fn command_tag(sql: &str, result: &QueryResult) -> String {
         "SAVEPOINT" => "SAVEPOINT".into(),
         "RELEASE" => "RELEASE".into(),
         "SET" => "SET".into(),
+        "SHOW" => "SHOW".into(),
+        "RESET" => "RESET".into(),
         "ANALYZE" => "ANALYZE".into(),
         "EXPLAIN" => "EXPLAIN".into(),
+        "PREPARE" => "PREPARE".into(),
+        "EXECUTE" => "EXECUTE".into(),
+        "DEALLOCATE" => "DEALLOCATE".into(),
+        "DECLARE" => "DECLARE CURSOR".into(),
+        "FETCH" => format!("FETCH {}", result.rows.len()),
+        "MOVE" => format!("MOVE {}", result.affected),
+        "CLOSE" => "CLOSE CURSOR".into(),
         _ => "OK".into(),
     }
 }
@@ -1328,6 +1947,160 @@ fn read_i32(payload: &[u8], offset: &mut usize) -> i32 {
     value
 }
 
+fn startup_handshake<S: Read + Write>(
+    stream: &mut S,
+    auth: &AuthConfig,
+    startup_payload: &[u8],
+) -> io::Result<(bool, Option<u32>)> {
+    let params = startup_parameters(startup_payload);
+    let user = params.get("user").cloned().unwrap_or_default();
+    if auth.password.is_some() && !sasl_authenticate(stream, auth, &user)? {
+        return Ok((false, None));
+    }
+    write_message(stream, b'R', &0u32.to_be_bytes())?;
+    let application_name = params.get("application_name").cloned().unwrap_or_default();
+    for (key, value) in [
+        ("server_version", "16.0".to_string()),
+        ("server_version_num", "160000".to_string()),
+        ("server_encoding", "UTF8".to_string()),
+        ("client_encoding", "UTF8".to_string()),
+        ("DateStyle", "ISO, MDY".to_string()),
+        ("TimeZone", "UTC".to_string()),
+        ("integer_datetimes", "on".to_string()),
+        ("standard_conforming_strings", "on".to_string()),
+        ("IntervalStyle", "postgres".to_string()),
+        ("is_superuser", "on".to_string()),
+        ("session_authorization", user.clone()),
+        ("application_name", application_name),
+    ] {
+        let mut status = Vec::new();
+        status.extend_from_slice(key.as_bytes());
+        status.push(0);
+        status.extend_from_slice(value.as_bytes());
+        status.push(0);
+        write_message(stream, b'S', &status)?;
+    }
+    let secret = BACKEND_SECRET.fetch_add(1, Ordering::Relaxed);
+    let mut backend = std::process::id().to_be_bytes().to_vec();
+    backend.extend_from_slice(&secret.to_be_bytes());
+    write_message(stream, b'K', &backend)?;
+    write_ready_raw(stream, b'I')?;
+    Ok((true, Some(secret)))
+}
+
+pub fn load_tls_config(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> io::Result<Arc<rustls::ServerConfig>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut cert_reader = std::io::BufReader::new(std::fs::File::open(cert_path)?);
+    let certs =
+        rustls_pemfile::certs(&mut cert_reader).collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut key_reader = std::io::BufReader::new(std::fs::File::open(key_path)?);
+    let key = rustls_pemfile::private_key(&mut key_reader)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TLS private key not found"))?;
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    Ok(Arc::new(config))
+}
+
+fn read_startup_message<S: Read>(stream: &mut S) -> io::Result<Option<Vec<u8>>> {
+    let mut length = [0u8; 4];
+    match stream.read_exact(&mut length) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let length = u32::from_be_bytes(length) as usize;
+    if !(8..=MAX_MESSAGE).contains(&length) {
+        return Ok(None);
+    }
+    let mut payload = vec![0u8; length - 4];
+    stream.read_exact(&mut payload)?;
+    Ok(Some(payload))
+}
+
+pub fn serve_client(
+    stream: TcpStream,
+    auth: &AuthConfig,
+    database: Arc<Database>,
+    hub: Arc<NotifyHub>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) -> io::Result<()> {
+    let Some(config) = tls else {
+        let mut stream = stream;
+        if !handshake(&mut stream, auth)? {
+            return Ok(());
+        }
+        return serve_connection_with_hub(stream, database, hub);
+    };
+
+    let mut stream = stream;
+    let Some(payload) = read_startup_message(&mut stream)? else {
+        return Ok(());
+    };
+    let code = u32::from_be_bytes(payload[0..4].try_into().expect("length checked"));
+    match code {
+        80877103 => {
+            stream.write_all(b"S")?;
+            let connection = rustls::ServerConnection::new(config)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            let mut tls_stream = rustls::StreamOwned::new(connection, stream);
+            let Some(startup) = read_startup_message(&mut tls_stream)? else {
+                return Ok(());
+            };
+            let (ok, _) = startup_handshake(&mut tls_stream, auth, &startup[4..])?;
+            if !ok {
+                return Ok(());
+            }
+            let rustls::StreamOwned { conn, sock } = tls_stream;
+            let connection = Arc::new(Mutex::new(conn));
+            let write_stream = sock.try_clone()?;
+            let reader = ConnectionReader::Tls(spawn_tls_reader(Arc::clone(&connection), sock)?);
+            let writer = WireWriter::Tls(Arc::new(Mutex::new(TlsWriter {
+                connection,
+                stream: write_stream,
+            })));
+            serve_connection_io(reader, writer, database, hub)
+        }
+        80877102 => {
+            if payload.len() >= 8 {
+                let pid = i32::from_be_bytes(payload[0..4].try_into().expect("length checked"));
+                let secret = u32::from_be_bytes(payload[4..8].try_into().expect("length checked"));
+                let target = cancel_targets()
+                    .lock()
+                    .expect("cancel registry poisoned")
+                    .remove(&(pid, secret));
+                if let Some(target) = target {
+                    let _ = target.shutdown(Shutdown::Both);
+                }
+            }
+            Ok(())
+        }
+        196608 => {
+            let (ok, secret) = startup_handshake(&mut stream, auth, &payload[4..])?;
+            if !ok {
+                return Ok(());
+            }
+            if let Some(secret) = secret {
+                if let Ok(target) = stream.try_clone() {
+                    cancel_targets()
+                        .lock()
+                        .expect("cancel registry poisoned")
+                        .insert((std::process::id() as i32, secret), target);
+                }
+            }
+            serve_connection_with_hub(stream, database, hub)
+        }
+        _ => {
+            write_error_raw(&mut stream, "08P01", "unsupported protocol version", None)?;
+            Ok(())
+        }
+    }
+}
+
 pub fn handshake(stream: &mut TcpStream, auth: &AuthConfig) -> io::Result<bool> {
     loop {
         let mut length = [0u8; 4];
@@ -1347,45 +2120,38 @@ pub fn handshake(stream: &mut TcpStream, auth: &AuthConfig) -> io::Result<bool> 
                 stream.write_all(b"N")?;
                 continue;
             }
-            80877102 => return Ok(false), // CancelRequest
+            80877102 => {
+                if payload.len() >= 8 {
+                    let pid = i32::from_be_bytes(payload[0..4].try_into().expect("length checked"));
+                    let secret =
+                        u32::from_be_bytes(payload[4..8].try_into().expect("length checked"));
+                    let target = cancel_targets()
+                        .lock()
+                        .expect("cancel registry poisoned")
+                        .remove(&(pid, secret));
+                    if let Some(target) = target {
+                        let _ = target.shutdown(Shutdown::Both);
+                    }
+                }
+                return Ok(false);
+            }
             196608 => {
-                let params = startup_parameters(&payload[4..]);
-                let user = params.get("user").cloned().unwrap_or_default();
-                if auth.password.is_some() && !sasl_authenticate(stream, auth, &user)? {
+                let (ok, secret) = startup_handshake(stream, auth, &payload[4..])?;
+                if !ok {
                     return Ok(false);
                 }
-                write_message(stream, b'R', &0u32.to_be_bytes())?;
-                let application_name = params.get("application_name").cloned().unwrap_or_default();
-                for (key, value) in [
-                    ("server_version", "16.0".to_string()),
-                    ("server_version_num", "160000".to_string()),
-                    ("server_encoding", "UTF8".to_string()),
-                    ("client_encoding", "UTF8".to_string()),
-                    ("DateStyle", "ISO, MDY".to_string()),
-                    ("TimeZone", "UTC".to_string()),
-                    ("integer_datetimes", "on".to_string()),
-                    ("standard_conforming_strings", "on".to_string()),
-                    ("IntervalStyle", "postgres".to_string()),
-                    ("is_superuser", "on".to_string()),
-                    ("session_authorization", user.clone()),
-                    ("application_name", application_name),
-                ] {
-                    let mut status = Vec::new();
-                    status.extend_from_slice(key.as_bytes());
-                    status.push(0);
-                    status.extend_from_slice(value.as_bytes());
-                    status.push(0);
-                    write_message(stream, b'S', &status)?;
+                if let Some(secret) = secret {
+                    if let Ok(target) = stream.try_clone() {
+                        cancel_targets()
+                            .lock()
+                            .expect("cancel registry poisoned")
+                            .insert((std::process::id() as i32, secret), target);
+                    }
                 }
-                let secret = BACKEND_SECRET.fetch_add(1, Ordering::Relaxed);
-                let mut backend = std::process::id().to_be_bytes().to_vec();
-                backend.extend_from_slice(&secret.to_be_bytes());
-                write_message(stream, b'K', &backend)?;
-                write_ready(stream, b'I')?;
                 return Ok(true);
             }
             _ => {
-                write_error(stream, "08P01", "unsupported protocol version", None)?;
+                write_error_raw(stream, "08P01", "unsupported protocol version", None)?;
                 return Ok(false);
             }
         }
@@ -1503,13 +2269,13 @@ impl Default for AuthConfig {
     }
 }
 
-fn sasl_authenticate(
-    stream: &mut TcpStream,
+fn sasl_authenticate<S: Read + Write>(
+    stream: &mut S,
     auth: &AuthConfig,
     startup_user: &str,
 ) -> io::Result<bool> {
     if startup_user != auth.user {
-        write_error(
+        write_error_raw(
             stream,
             "28P01",
             &format!("password authentication failed for user \"{startup_user}\""),
@@ -1533,7 +2299,7 @@ fn sasl_authenticate(
     let mechanism_end = initial.iter().position(|byte| *byte == 0).unwrap_or(0);
     let mechanism = String::from_utf8_lossy(&initial[..mechanism_end]);
     if mechanism != "SCRAM-SHA-256" {
-        write_error(stream, "08P01", "unsupported SASL mechanism", None)?;
+        write_error_raw(stream, "08P01", "unsupported SASL mechanism", None)?;
         return Ok(false);
     }
     let mut offset = mechanism_end + 1;
@@ -1543,8 +2309,11 @@ fn sasl_authenticate(
     }
     let client_first =
         String::from_utf8_lossy(&initial[offset..offset + len as usize]).into_owned();
-    let Some(client_first_bare) = client_first.strip_prefix("n,,") else {
-        write_error(
+    let Some(client_first_bare) = client_first
+        .strip_prefix("n,,")
+        .or_else(|| client_first.strip_prefix("y,,"))
+    else {
+        write_error_raw(
             stream,
             "08P01",
             "malformed SCRAM client-first-message",
@@ -1554,7 +2323,7 @@ fn sasl_authenticate(
     };
     let client_nonce = attribute(client_first_bare, "r").unwrap_or_default();
     if client_nonce.is_empty() {
-        write_error(stream, "08P01", "missing SCRAM nonce", None)?;
+        write_error_raw(stream, "08P01", "missing SCRAM nonce", None)?;
         return Ok(false);
     }
 
@@ -1578,7 +2347,7 @@ fn sasl_authenticate(
     }
     let client_final = String::from_utf8_lossy(&final_message).into_owned();
     let Some(without_proof) = client_final.split_once(",p=").map(|(head, _)| head) else {
-        write_error(
+        write_error_raw(
             stream,
             "08P01",
             "malformed SCRAM client-final-message",
@@ -1587,7 +2356,7 @@ fn sasl_authenticate(
         return Ok(false);
     };
     if attribute(&client_final, "r").as_deref() != Some(combined_nonce.as_str()) {
-        write_error(stream, "28P01", "SCRAM nonce mismatch", None)?;
+        write_error_raw(stream, "28P01", "SCRAM nonce mismatch", None)?;
         return Ok(false);
     }
     let proof = attribute(&client_final, "p").unwrap_or_default();
@@ -1604,11 +2373,11 @@ fn sasl_authenticate(
         .map(|(a, b)| a ^ b)
         .collect();
     let Ok(proof) = base64::engine::general_purpose::STANDARD.decode(proof.as_bytes()) else {
-        write_error(stream, "28P01", "invalid SCRAM proof", None)?;
+        write_error_raw(stream, "28P01", "invalid SCRAM proof", None)?;
         return Ok(false);
     };
     if !constant_time_eq(&proof, &expected) {
-        write_error(
+        write_error_raw(
             stream,
             "28P01",
             &format!("password authentication failed for user \"{startup_user}\""),

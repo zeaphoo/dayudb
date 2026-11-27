@@ -79,6 +79,12 @@ pub(crate) fn relation(
         "pg_inherits" => Some(pg_inherits(alias)),
         "pg_database" => Some(pg_database(alias)),
         "pg_proc" => Some(pg_proc(alias)),
+        "pg_settings" => Some(pg_settings(alias)),
+        "pg_tablespace" => Some(pg_tablespace(alias)),
+        "pg_sequence" => Some(pg_sequence(alias)),
+        "pg_description" => Some(pg_description(alias)),
+        "pg_enum" => Some(pg_enum(alias)),
+        "pg_shdescription" => Some(pg_shdescription(alias)),
         "pg_tables" => Some(pg_tables(rt, alias, name)?),
         "information_schema.tables" | "tables" => Some(information_schema_tables(rt, alias)?),
         "information_schema.columns" | "columns" => Some(information_schema_columns(rt, alias)?),
@@ -688,6 +694,86 @@ fn pg_statistic_ext(alias: Option<&str>) -> Relation {
     relation_with(alias, "pg_statistic_ext", columns, Vec::new())
 }
 
+fn pg_settings(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("name", ColumnType::Text),
+        ("setting", ColumnType::Text),
+        ("unit", ColumnType::Text),
+        ("category", ColumnType::Text),
+        ("short_desc", ColumnType::Text),
+        ("extra_desc", ColumnType::Text),
+        ("context", ColumnType::Text),
+        ("vartype", ColumnType::Text),
+        ("source", ColumnType::Text),
+        ("min_val", ColumnType::Text),
+        ("max_val", ColumnType::Text),
+        ("enumvals", ColumnType::Text),
+        ("boot_val", ColumnType::Text),
+        ("reset_val", ColumnType::Text),
+        ("sourcefile", ColumnType::Text),
+        ("sourceline", ColumnType::BigInt),
+        ("pending_restart", ColumnType::Boolean),
+    ];
+    let settings = [
+        ("application_name", ""),
+        ("client_encoding", "UTF8"),
+        ("DateStyle", "ISO, MDY"),
+        ("integer_datetimes", "on"),
+        ("IntervalStyle", "postgres"),
+        ("is_superuser", "on"),
+        ("max_identifier_length", "63"),
+        ("search_path", "main"),
+        ("server_version", "16.0"),
+        ("server_version_num", "160000"),
+        ("standard_conforming_strings", "on"),
+        ("TimeZone", "UTC"),
+        ("transaction isolation level", "read committed"),
+    ];
+    let rows = settings
+        .iter()
+        .map(|(name, value)| {
+            vec![
+                text(*name),
+                text(*value),
+                Value::Null,
+                text("dayudb"),
+                text("dayudb setting"),
+                Value::Null,
+                text("user"),
+                text("string"),
+                text("default"),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                text(*value),
+                text(*value),
+                Value::Null,
+                integer(0),
+                boolean(false),
+            ]
+        })
+        .collect();
+    relation_with(alias, "pg_settings", columns, rows)
+}
+
+fn pg_tablespace(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("spcname", ColumnType::Text),
+        ("spcowner", ColumnType::BigInt),
+        ("spcacl", ColumnType::Text),
+        ("spcoptions", ColumnType::Text),
+    ];
+    let rows = vec![vec![
+        integer(1663),
+        text("pg_default"),
+        integer(OWNER_OID),
+        Value::Null,
+        Value::Null,
+    ]];
+    relation_with(alias, "pg_tablespace", columns, rows)
+}
+
 fn pg_database(alias: Option<&str>) -> Relation {
     let columns = &[
         ("oid", ColumnType::BigInt),
@@ -741,6 +827,49 @@ fn pg_proc(alias: Option<&str>) -> Relation {
         ("proargtypes", ColumnType::Text),
     ];
     relation_with(alias, "pg_proc", columns, Vec::new())
+}
+
+fn pg_sequence(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("seqrelid", ColumnType::BigInt),
+        ("seqtypid", ColumnType::BigInt),
+        ("seqstart", ColumnType::BigInt),
+        ("seqincrement", ColumnType::BigInt),
+        ("seqmax", ColumnType::BigInt),
+        ("seqmin", ColumnType::BigInt),
+        ("seqcache", ColumnType::BigInt),
+        ("seqcycle", ColumnType::Boolean),
+    ];
+    relation_with(alias, "pg_sequence", columns, Vec::new())
+}
+
+fn pg_enum(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("enumtypid", ColumnType::BigInt),
+        ("enumsortorder", ColumnType::Double),
+        ("enumlabel", ColumnType::Text),
+    ];
+    relation_with(alias, "pg_enum", columns, Vec::new())
+}
+
+fn pg_description(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("objoid", ColumnType::BigInt),
+        ("classoid", ColumnType::BigInt),
+        ("objsubid", ColumnType::BigInt),
+        ("description", ColumnType::Text),
+    ];
+    relation_with(alias, "pg_description", columns, Vec::new())
+}
+
+fn pg_shdescription(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("objoid", ColumnType::BigInt),
+        ("classoid", ColumnType::BigInt),
+        ("description", ColumnType::Text),
+    ];
+    relation_with(alias, "pg_shdescription", columns, Vec::new())
 }
 
 fn pg_inherits(alias: Option<&str>) -> Relation {

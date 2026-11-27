@@ -159,3 +159,63 @@ fn regex_case_and_visitor_functions_work() {
     assert_eq!(result.rows.len(), 1);
     assert_eq!(result.rows[0][0].format(), "table");
 }
+
+#[test]
+fn sql_prepare_execute_and_deallocate_works() {
+    let (_dir, db) = open();
+    let mut session = db.connect();
+    session
+        .execute("PREPARE p AS SELECT $1::BIGINT AS value", &[])
+        .unwrap();
+    let result = session.execute("EXECUTE p (42)", &[]).unwrap();
+    assert_eq!(result.rows[0][0].format(), "42");
+    session.execute("DEALLOCATE p", &[]).unwrap();
+    assert_eq!(
+        session
+            .execute("EXECUTE p (1)", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "26000"
+    );
+}
+
+#[test]
+fn sql_cursors_fetch_move_and_close_work() {
+    let (_dir, db) = open();
+    setup(&db);
+    let mut session = db.connect();
+    session
+        .execute(
+            "INSERT INTO t (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+            &[],
+        )
+        .unwrap();
+    session.execute("BEGIN", &[]).unwrap();
+    session
+        .execute("DECLARE c CURSOR FOR SELECT id FROM t ORDER BY id", &[])
+        .unwrap();
+    let first = session.execute("FETCH 2 FROM c", &[]).unwrap();
+    assert_eq!(first.rows.len(), 2);
+    assert_eq!(first.rows[0][0].format(), "1");
+    let rest = session.execute("FETCH ALL FROM c", &[]).unwrap();
+    assert_eq!(rest.rows.len(), 1);
+    assert_eq!(rest.rows[0][0].format(), "3");
+    let moved = session.execute("MOVE BACKWARD ALL FROM c", &[]).unwrap();
+    assert_eq!(moved.affected, 3);
+    session.execute("CLOSE c", &[]).unwrap();
+    session.execute("COMMIT", &[]).unwrap();
+}
+
+#[test]
+fn set_show_and_reset_work() {
+    let (_dir, db) = open();
+    let mut session = db.connect();
+    session
+        .execute("SET application_name TO 'night-fish'", &[])
+        .unwrap();
+    let result = session.execute("SHOW application_name", &[]).unwrap();
+    assert_eq!(result.rows[0][0].format(), "night-fish");
+    session.execute("RESET application_name", &[]).unwrap();
+    let result = session.execute("SHOW application_name", &[]).unwrap();
+    assert_eq!(result.rows[0][0].format(), "");
+}
