@@ -9,6 +9,9 @@ use dayudb_storage::{Durability, Engine, EngineOptions};
 use dayudb_storage_fjall::FjallEngine;
 
 pub use dayudb_catalog::ColumnType;
+pub use dayudb_sql::value::{
+    parse_bytea, parse_date, parse_interval, parse_numeric, parse_time, parse_timestamp,
+};
 pub use dayudb_sql::{ColumnInfo, Error, LockManager, QueryResult, Session, Value};
 
 /// 打开数据库时的错误。

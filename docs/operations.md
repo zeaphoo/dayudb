@@ -17,11 +17,13 @@ dayudb-server --data ./data --listen 127.0.0.1:7890
 psql "host=127.0.0.1 port=7890 user=test dbname=test"
 ```
 
-当前支持：SELECT/INSERT/UPDATE/DELETE/DDL/事务/EXPLAIN；`\dt` 等依赖 `pg_catalog` 的元命令在 M4b 支持。
+当前支持：SELECT/INSERT/UPDATE/DELETE/DDL/事务/EXPLAIN；扩展查询支持 Describe 列元数据、
+文本/二进制格式码与 portal 分批。`\dt` 等依赖完整 `pg_catalog` 的元命令尚未实现。
 
 ## 限制
 
 - 线程-连接模型，无连接池与限流。
-- 无 TLS/SCRAM。
-- 简单查询按分号拆分，不处理字符串字面量中的分号。
-- 扩展查询的 Describe 返回 NoData；部分驱动可能要求列元数据。
+- 无 TLS；SCRAM-SHA-256 已支持，但口令握手在无 TLS 时可能被嗅探。
+- `COPY`、`LISTEN/NOTIFY`、SQL 游标与取消键尚未实现。
+- 简单查询按词法切分（引号、注释、美元引号），但仍不支持 `COPY` 等流式语句。
+- 扩展查询的二进制格式覆盖常用类型；NUMERIC 的 NaN/Infinity 暂不支持。

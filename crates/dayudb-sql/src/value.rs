@@ -44,6 +44,27 @@ impl Value {
         }
     }
 
+    /// 运行时值对应的 SQL 类型；NULL 没有类型信息，按 TEXT 处理。
+    #[must_use]
+    pub fn column_type(&self) -> ColumnType {
+        match self {
+            Value::Null | Value::Text(_) => ColumnType::Text,
+            Value::BigInt(_) => ColumnType::BigInt,
+            Value::Double(_) => ColumnType::Double,
+            Value::Numeric(_) => ColumnType::Numeric {
+                precision: 38,
+                scale: 9,
+            },
+            Value::Boolean(_) => ColumnType::Boolean,
+            Value::Date(_) => ColumnType::Date,
+            Value::Time(_) => ColumnType::Time,
+            Value::Timestamp(_) => ColumnType::Timestamp,
+            Value::TimestampTz(_) => ColumnType::TimestampTz,
+            Value::Interval { .. } => ColumnType::Interval,
+            Value::Bytea(_) => ColumnType::Bytea,
+        }
+    }
+
     #[must_use]
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
@@ -479,6 +500,15 @@ fn format_bytea(bytes: &[u8]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+pub fn parse_numeric(text: &str) -> Result<BigDecimal> {
+    BigDecimal::from_str(text.trim()).map_err(|_| {
+        Error::sql(
+            "22P02",
+            format!("invalid input syntax for type numeric: {text}"),
+        )
+    })
 }
 
 pub fn parse_bytea(text: &str) -> Result<Vec<u8>> {

@@ -281,7 +281,7 @@ fn execute_select(
         }
 
         for item in &select.items {
-            output_columns.push(output_meta(item, &from.columns)?);
+            output_columns.push(output_meta(item, &from.columns, params)?);
         }
 
         for (_key, group_rows) in &groups {
@@ -337,7 +337,7 @@ fn execute_select(
                     output_columns.push(ColumnMeta {
                         qualifier: None,
                         name,
-                        ty: static_type(expr, &from.columns)?,
+                        ty: static_type(expr, &from.columns, params)?,
                     });
                 }
             }
@@ -427,7 +427,7 @@ fn item_expr(item: &SelectItem) -> &Expr {
     }
 }
 
-fn output_meta(item: &SelectItem, columns: &[ColumnMeta]) -> Result<ColumnMeta> {
+fn output_meta(item: &SelectItem, columns: &[ColumnMeta], params: &[Value]) -> Result<ColumnMeta> {
     match item {
         SelectItem::Star => Err(Error::internal("star cannot appear here")),
         SelectItem::Expr(expr, alias) => {
@@ -438,7 +438,7 @@ fn output_meta(item: &SelectItem, columns: &[ColumnMeta]) -> Result<ColumnMeta> 
             Ok(ColumnMeta {
                 qualifier: None,
                 name,
-                ty: static_type(expr, columns)?,
+                ty: static_type(expr, columns, params)?,
             })
         }
     }
@@ -1080,7 +1080,7 @@ fn unsupported_cast(value: &Value, ty: ColumnType) -> Error {
     )
 }
 
-fn static_type(expr: &Expr, columns: &[ColumnMeta]) -> Result<ColumnType> {
+fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<ColumnType> {
     match expr {
         Expr::Literal(value) => Ok(match value {
             Value::BigInt(_) => ColumnType::BigInt,
@@ -1098,7 +1098,9 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta]) -> Result<ColumnType> {
             Value::Bytea(_) => ColumnType::Bytea,
             Value::Null | Value::Text(_) => ColumnType::Text,
         }),
-        Expr::Param(_) => Ok(ColumnType::Text),
+        Expr::Param(index) => Ok(params
+            .get(index.saturating_sub(1))
+            .map_or(ColumnType::Text, Value::column_type)),
         Expr::Cast(_, ty) => Ok(*ty),
         Expr::Column(name) => {
             let env = Env {
@@ -1112,16 +1114,16 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta]) -> Result<ColumnType> {
             Ok(ColumnType::Boolean)
         }
         Expr::Unary(UnOp::Not, _) => Ok(ColumnType::Boolean),
-        Expr::Unary(UnOp::Neg, inner) => static_type(inner, columns),
+        Expr::Unary(UnOp::Neg, inner) => static_type(inner, columns, params),
         Expr::Func { name, args, .. } => match name.as_str() {
             "count" => Ok(ColumnType::BigInt),
             "sum" | "avg" => Ok(ColumnType::Numeric {
                 precision: 38,
                 scale: 9,
             }),
-            "min" | "max" => args
-                .first()
-                .map_or(Ok(ColumnType::Text), |arg| static_type(arg, columns)),
+            "min" | "max" => args.first().map_or(Ok(ColumnType::Text), |arg| {
+                static_type(arg, columns, params)
+            }),
             "nextval" | "currval" | "setval" => Ok(ColumnType::BigInt),
             _ => Err(Error::sql(
                 "0A000",
@@ -1140,8 +1142,8 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta]) -> Result<ColumnType> {
             | BinOp::Gt
             | BinOp::Ge => Ok(ColumnType::Boolean),
             _ => {
-                let left = static_type(left, columns)?;
-                let right = static_type(right, columns)?;
+                let left = static_type(left, columns, params)?;
+                let right = static_type(right, columns, params)?;
                 if matches!(left, ColumnType::Double) || matches!(right, ColumnType::Double) {
                     Ok(ColumnType::Double)
                 } else if matches!(left, ColumnType::Numeric { .. })
