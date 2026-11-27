@@ -97,6 +97,7 @@ pub struct Query {
 #[derive(Debug, Clone)]
 pub enum QueryBody {
     Select(Box<Select>),
+    Values(Vec<Vec<Expr>>),
     SetOp {
         op: SetOp,
         all: bool,
@@ -131,6 +132,10 @@ pub enum FromItem {
     },
     Derived {
         query: Box<Query>,
+        alias: String,
+    },
+    Function {
+        name: String,
         alias: String,
     },
     Join {
@@ -230,6 +235,11 @@ pub enum Expr {
         list: Vec<Expr>,
         negated: bool,
     },
+    Case {
+        operand: Option<Box<Expr>>,
+        branches: Vec<(Expr, Expr)>,
+        else_expr: Option<Box<Expr>>,
+    },
     Default,
 }
 
@@ -254,4 +264,6 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    Match,
+    NotMatch,
 }

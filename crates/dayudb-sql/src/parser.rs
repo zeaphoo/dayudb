@@ -543,12 +543,20 @@ impl Parser<'_> {
 
     fn parse_type(&mut self) -> Result<ColumnType> {
         let pos = self.pos();
-        let word = match self.next() {
+        let mut word = match self.next() {
             TokenKind::Word(word) => word.to_ascii_lowercase(),
             _ => return Err(Error::at("42601", "expected a type name", pos)),
         };
-        match word.as_str() {
-            "bigint" | "int" | "integer" | "int4" | "int8" => Ok(ColumnType::BigInt),
+        if self.eat_symbol(".") {
+            word = match self.next() {
+                TokenKind::Word(word) => word.to_ascii_lowercase(),
+                _ => return Err(Error::at("42601", "expected a type name", pos)),
+            };
+        }
+        let base = match word.as_str() {
+            "bigint" | "int" | "integer" | "int2" | "int4" | "int8" | "smallint" => {
+                Ok(ColumnType::BigInt)
+            }
             "double" => {
                 self.eat_word("precision");
                 Ok(ColumnType::Double)
@@ -576,7 +584,8 @@ impl Parser<'_> {
                 }
                 Ok(ColumnType::Numeric { precision, scale })
             }
-            "text" | "varchar" | "char" | "string" => Ok(ColumnType::Text),
+            "text" | "varchar" | "char" | "string" | "name" | "regclass" | "regtype"
+            | "regproc" | "regnamespace" | "regrole" => Ok(ColumnType::Text),
             "boolean" | "bool" => Ok(ColumnType::Boolean),
             "date" => Ok(ColumnType::Date),
             "time" => {
@@ -605,7 +614,11 @@ impl Parser<'_> {
                 format!("type `{other}` is not supported"),
                 pos,
             )),
+        }?;
+        while self.eat_symbol("[") {
+            self.expect_symbol("]")?;
         }
+        Ok(base)
     }
 
     fn parse_u8_literal(&mut self) -> Result<u8> {
@@ -794,6 +807,27 @@ impl Parser<'_> {
             self.expect_symbol(")")?;
             return Ok(QueryBody::Nested(Box::new(query)));
         }
+        if self.eat_word("values") {
+            let mut rows = Vec::new();
+            loop {
+                self.expect_symbol("(")?;
+                let mut row = Vec::new();
+                if !self.eat_symbol(")") {
+                    loop {
+                        row.push(self.parse_expr()?);
+                        if !self.eat_symbol(",") {
+                            break;
+                        }
+                    }
+                    self.expect_symbol(")")?;
+                }
+                rows.push(row);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            return Ok(QueryBody::Values(rows));
+        }
         self.expect_word("select")?;
         Ok(QueryBody::Select(Box::new(self.parse_select_core()?)))
     }
@@ -938,6 +972,19 @@ impl Parser<'_> {
         if self.eat_symbol(".") {
             name = self.ident()?;
         }
+        if self.eat_symbol("(") {
+            if !self.eat_symbol(")") {
+                loop {
+                    let _ = self.parse_expr()?;
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+            }
+            let alias = self.parse_optional_alias()?.unwrap_or_else(|| name.clone());
+            return Ok(FromItem::Function { name, alias });
+        }
         let alias = self.parse_optional_alias()?;
         Ok(FromItem::Table { name, alias })
     }
@@ -1057,7 +1104,10 @@ impl Parser<'_> {
 
     fn parse_comparison(&mut self) -> Result<Expr> {
         let left = self.parse_additive()?;
-        let op = if self.eat_symbol("=") {
+        let left = self.parse_collate(left)?;
+        let op = if self.eat_word("operator") {
+            Some(self.parse_operator_name()?)
+        } else if self.eat_symbol("=") {
             Some(BinOp::Eq)
         } else if self.eat_symbol("<>") || self.eat_symbol("!=") {
             Some(BinOp::Ne)
@@ -1069,11 +1119,16 @@ impl Parser<'_> {
             Some(BinOp::Lt)
         } else if self.eat_symbol(">") {
             Some(BinOp::Gt)
+        } else if self.eat_symbol("~") || self.eat_symbol("~*") {
+            Some(BinOp::Match)
+        } else if self.eat_symbol("!~") {
+            Some(BinOp::NotMatch)
         } else {
             None
         };
         if let Some(op) = op {
             let right = self.parse_additive()?;
+            let right = self.parse_collate(right)?;
             return Ok(Expr::Binary(op, Box::new(left), Box::new(right)));
         }
         if self.eat_word("is") {
@@ -1112,6 +1167,45 @@ impl Parser<'_> {
             list,
             negated,
         })
+    }
+
+    fn parse_collate(&mut self, expr: Expr) -> Result<Expr> {
+        if self.eat_word("collate") {
+            let _ = self.ident()?;
+            while self.eat_symbol(".") {
+                let _ = self.ident()?;
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_operator_name(&mut self) -> Result<BinOp> {
+        self.expect_symbol("(")?;
+        let mut name = String::new();
+        while !self.eat_symbol(")") {
+            match self.next() {
+                TokenKind::Word(word) => name.push_str(&word),
+                TokenKind::QuotedIdent(word) => name.push_str(&word),
+                TokenKind::Symbol(symbol) => name.push_str(symbol),
+                _ => return Err(Error::at("42601", "invalid OPERATOR() name", self.pos())),
+            }
+        }
+        let symbol = name.rsplit('.').next().unwrap_or(&name);
+        match symbol {
+            "=" => Ok(BinOp::Eq),
+            "<>" | "!=" => Ok(BinOp::Ne),
+            "<" => Ok(BinOp::Lt),
+            "<=" => Ok(BinOp::Le),
+            ">" => Ok(BinOp::Gt),
+            ">=" => Ok(BinOp::Ge),
+            "~" | "~*" => Ok(BinOp::Match),
+            "!~" | "!~*" => Ok(BinOp::NotMatch),
+            other => Err(Error::at(
+                "0A000",
+                format!("operator `{other}` is not supported"),
+                self.pos(),
+            )),
+        }
     }
 
     fn parse_additive(&mut self) -> Result<Expr> {
@@ -1154,7 +1248,16 @@ impl Parser<'_> {
         if self.eat_symbol("-") {
             return Ok(Expr::Unary(UnOp::Neg, Box::new(self.parse_unary()?)));
         }
-        self.parse_primary()
+        let mut expr = self.parse_primary()?;
+        while self.eat_symbol("::") {
+            let ty = self.parse_type()?;
+            expr = Expr::Cast(Box::new(expr), ty);
+        }
+        while self.eat_symbol("[") {
+            let _ = self.parse_expr()?;
+            self.expect_symbol("]")?;
+        }
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
@@ -1184,6 +1287,12 @@ impl Parser<'_> {
             }
             TokenKind::Word(word) => {
                 let lower = word.to_ascii_lowercase();
+                if lower == "e" {
+                    if let TokenKind::String(text) = self.peek().clone() {
+                        self.next();
+                        return Ok(Expr::Literal(Value::Text(unescape_string(&text))));
+                    }
+                }
                 if let Some(literal) = self.try_typed_literal(&lower)? {
                     return Ok(Expr::Literal(literal));
                 }
@@ -1200,15 +1309,68 @@ impl Parser<'_> {
                     self.expect_symbol(")")?;
                     return Ok(Expr::Exists(Box::new(query)));
                 }
+                if lower == "case" {
+                    let operand = if self.tokens[self.pos].is_word("when") {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_expr()?))
+                    };
+                    let mut branches = Vec::new();
+                    while self.eat_word("when") {
+                        let condition = self.parse_expr()?;
+                        self.expect_word("then")?;
+                        let value = self.parse_expr()?;
+                        branches.push((condition, value));
+                    }
+                    let else_expr = if self.eat_word("else") {
+                        Some(Box::new(self.parse_expr()?))
+                    } else {
+                        None
+                    };
+                    self.expect_word("end")?;
+                    return Ok(Expr::Case {
+                        operand,
+                        branches,
+                        else_expr,
+                    });
+                }
                 if lower == "default" {
                     return Ok(Expr::Default);
                 }
                 if self.eat_symbol(".") {
                     let column = self.ident()?;
+                    if self.eat_symbol("(") {
+                        let mut args = Vec::new();
+                        let mut star = false;
+                        if self.eat_symbol("*") {
+                            star = true;
+                            self.expect_symbol(")")?;
+                        } else if self.eat_symbol(")") {
+                            // 无参数函数
+                        } else {
+                            loop {
+                                args.push(self.parse_expr()?);
+                                if !self.eat_symbol(",") {
+                                    break;
+                                }
+                            }
+                            self.expect_symbol(")")?;
+                        }
+                        return Ok(Expr::Func {
+                            name: column,
+                            args,
+                            star,
+                        });
+                    }
                     return Ok(Expr::Column(format!("{lower}.{column}")));
                 }
                 if self.eat_symbol("(") {
                     let name = lower;
+                    if name == "array" && self.tokens[self.pos].is_word("select") {
+                        let query = self.parse_query()?;
+                        self.expect_symbol(")")?;
+                        return Ok(Expr::Subquery(Box::new(query)));
+                    }
                     let mut args = Vec::new();
                     let mut star = false;
                     if self.eat_symbol("*") {
@@ -1244,6 +1406,11 @@ impl Parser<'_> {
                     "set",
                     "into",
                     "as",
+                    "then",
+                    "else",
+                    "end",
+                    "when",
+                    "collate",
                 ];
                 if RESERVED.iter().any(|kw| lower == *kw) {
                     return Err(Error::at(
@@ -1302,4 +1469,29 @@ impl Parser<'_> {
         };
         Ok(Some(value))
     }
+}
+
+fn unescape_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some('\\') => out.push('\\'),
+            Some('\'') => out.push('\''),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }

@@ -9,6 +9,7 @@ use dayudb_catalog::{
 };
 use dayudb_encoding::{decode_revisioned, encode_key, encode_revisioned, encode_row, KeyPart};
 use dayudb_storage::{Engine, ReadTransaction, WriteTransaction};
+use regex::Regex;
 
 use crate::ast::{
     BinOp, CheckDef, ColumnDef, Expr, FromItem, IndexColumnDef, JoinKind, OrderBy, Query,
@@ -181,6 +182,7 @@ fn execute_query_inner(
 ) -> Result<Relation> {
     let mut relation = match &query.body {
         QueryBody::Select(select) => execute_select(rt, ctx, select, query, params, outer)?,
+        QueryBody::Values(rows) => execute_values(rows, ctx, params, outer)?,
         QueryBody::Nested(inner) => execute_query_inner(rt, ctx, inner, params, outer)?,
         QueryBody::SetOp {
             op,
@@ -201,6 +203,51 @@ fn execute_query_inner(
     Ok(relation)
 }
 
+fn execute_values(
+    rows: &[Vec<Expr>],
+    ctx: &mut ExecContext,
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<Relation> {
+    let width = rows.first().map_or(0, Vec::len);
+    let mut output_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.len() != width {
+            return Err(Error::sql(
+                "42601",
+                "VALUES lists must all be the same length",
+            ));
+        }
+        let env = Env {
+            columns: &[],
+            row: &[],
+            outer,
+        };
+        output_rows.push(
+            row.iter()
+                .map(|expr| eval(expr, &env, ctx, params))
+                .collect::<Result<Vec<_>>>()?,
+        );
+    }
+    let mut columns = Vec::with_capacity(width);
+    for index in 0..width {
+        let ty = rows
+            .first()
+            .and_then(|row| row.get(index))
+            .map_or(Ok(ColumnType::Text), |expr| static_type(expr, &[], params))?;
+        columns.push(ColumnMeta {
+            qualifier: None,
+            name: format!("column{}", index + 1),
+            ty,
+        });
+    }
+    Ok(Relation {
+        columns,
+        rows: output_rows,
+        keys: Vec::new(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_select(
     rt: &dyn ReadTransaction,
@@ -212,10 +259,13 @@ fn execute_select(
 ) -> Result<Relation> {
     let from = match &select.from {
         Some(FromItem::Table { name, alias }) if select.filter.is_some() => {
-            let table = load_table(rt, name)?;
-            let plan = estimate_access(rt, &table, select.filter.as_ref(), params)?;
-            if let AccessPath::Index(index) = plan.path {
-                scan_table_index(rt, &table, &index, alias.as_deref().unwrap_or(name))?
+            if let Some(table) = catalog::get_table(rt, name)? {
+                let plan = estimate_access(rt, &table, select.filter.as_ref(), params)?;
+                if let AccessPath::Index(index) = plan.path {
+                    scan_table_index(rt, &table, &index, alias.as_deref().unwrap_or(name))?
+                } else {
+                    build_from(rt, ctx, select.from.as_ref().expect("from"), params, outer)?
+                }
             } else {
                 build_from(rt, ctx, select.from.as_ref().expect("from"), params, outer)?
             }
@@ -453,6 +503,17 @@ fn has_aggregate(expr: &Expr) -> bool {
         Expr::Binary(_, left, right) => has_aggregate(left) || has_aggregate(right),
         Expr::InList { expr, list, .. } => has_aggregate(expr) || list.iter().any(has_aggregate),
         Expr::InSubquery { expr, .. } => has_aggregate(expr),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_ref().is_some_and(|expr| has_aggregate(expr))
+                || branches
+                    .iter()
+                    .any(|(condition, value)| has_aggregate(condition) || has_aggregate(value))
+                || else_expr.as_ref().is_some_and(|expr| has_aggregate(expr))
+        }
         _ => false,
     }
 }
@@ -480,6 +541,22 @@ fn collect_aggregate_keys<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
             }
         }
         Expr::InSubquery { expr, .. } => collect_aggregate_keys(expr, out),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(operand) = operand {
+                collect_aggregate_keys(operand, out);
+            }
+            for (condition, value) in branches {
+                collect_aggregate_keys(condition, out);
+                collect_aggregate_keys(value, out);
+            }
+            if let Some(expr) = else_expr {
+                collect_aggregate_keys(expr, out);
+            }
+        }
         _ => {}
     }
 }
@@ -604,6 +681,31 @@ fn eval_with_aggs(
         }
         Expr::Cast(inner, ty) => cast(eval_with_aggs(inner, env, aggs, ctx, params)?, *ty),
         Expr::Column(name) => Ok(env.value(name)?.clone()),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let operand = operand
+                .as_ref()
+                .map(|expr| eval_with_aggs(expr, env, aggs, ctx, params))
+                .transpose()?;
+            for (condition, value) in branches {
+                let matched = if let Some(operand) = &operand {
+                    let condition = eval_with_aggs(condition, env, aggs, ctx, params)?;
+                    operand.compare(&condition) == Some(Ordering::Equal)
+                } else {
+                    eval_with_aggs(condition, env, aggs, ctx, params)?.truth() == Some(true)
+                };
+                if matched {
+                    return eval_with_aggs(value, env, aggs, ctx, params);
+                }
+            }
+            match else_expr {
+                Some(expr) => eval_with_aggs(expr, env, aggs, ctx, params),
+                None => Ok(Value::Null),
+            }
+        }
         other => eval(other, env, ctx, params),
     }
 }
@@ -668,6 +770,31 @@ fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> 
                 relation.rows.iter().map(|row| row[0].clone()),
                 *negated,
             )
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let operand = operand
+                .as_ref()
+                .map(|expr| eval(expr, env, ctx, params))
+                .transpose()?;
+            for (condition, value) in branches {
+                let matched = if let Some(operand) = &operand {
+                    let condition = eval(condition, env, ctx, params)?;
+                    operand.compare(&condition) == Some(Ordering::Equal)
+                } else {
+                    eval(condition, env, ctx, params)?.truth() == Some(true)
+                };
+                if matched {
+                    return eval(value, env, ctx, params);
+                }
+            }
+            match else_expr {
+                Some(expr) => eval(expr, env, ctx, params),
+                None => Ok(Value::Null),
+            }
         }
         Expr::InList {
             expr,
@@ -742,6 +869,99 @@ fn eval_function(
         "version" => Ok(Value::Text(
             "PostgreSQL 16.0 (dayudb 0.1.0) on x86_64-pc-linux-gnu".into(),
         )),
+        "pg_get_userbyid" => Ok(Value::Text("dayudb".into())),
+        "pg_encoding_to_char" => Ok(Value::Text("UTF8".into())),
+        "array_length" => Ok(Value::Null),
+        "array_to_string" => match args.first() {
+            Some(expr) => Ok(eval(expr, env, ctx, params)?),
+            None => Ok(Value::Null),
+        },
+        "any" => match args.first() {
+            Some(expr) => Ok(eval(expr, env, ctx, params)?),
+            None => Ok(Value::Boolean(false)),
+        },
+        "pg_get_statisticsobjdef_columns" => Ok(Value::Text(String::new())),
+        "pg_partition_ancestors" => match args.first() {
+            Some(expr) => Ok(eval(expr, env, ctx, params)?),
+            None => Err(Error::sql(
+                "42883",
+                "pg_partition_ancestors requires an argument",
+            )),
+        },
+        "pg_get_indexdef" => {
+            let Some(index_oid) =
+                eval_bigint_arg(args.first(), env, ctx, params, "pg_get_indexdef")?
+            else {
+                return Ok(Value::Null);
+            };
+            let read = ctx.engine.begin_read()?;
+            let indexes = crate::catalog_views::virtual_indexes(&*read)?;
+            let definition = indexes
+                .iter()
+                .find(|index| index.oid == index_oid)
+                .map(|index| {
+                    format!(
+                        "CREATE {}INDEX {} ON {} USING btree ({})",
+                        if index.unique { "UNIQUE " } else { "" },
+                        index.name,
+                        index.table,
+                        index.columns.join(", ")
+                    )
+                })
+                .unwrap_or_default();
+            Ok(Value::Text(definition))
+        }
+        "pg_get_constraintdef" => {
+            let Some(constraint_oid) =
+                eval_bigint_arg(args.first(), env, ctx, params, "pg_get_constraintdef")?
+            else {
+                return Ok(Value::Null);
+            };
+            let read = ctx.engine.begin_read()?;
+            let constraints = crate::catalog_views::virtual_constraints(&*read)?;
+            let definition = constraints
+                .iter()
+                .find(|constraint| constraint.oid == constraint_oid)
+                .map(|constraint| match constraint.kind {
+                    'p' => format!("PRIMARY KEY ({})", constraint.columns.join(", ")),
+                    'u' => format!("UNIQUE ({})", constraint.columns.join(", ")),
+                    'c' => format!(
+                        "CHECK ({})",
+                        constraint.expression.as_deref().unwrap_or_default()
+                    ),
+                    _ => String::new(),
+                })
+                .unwrap_or_default();
+            Ok(Value::Text(definition))
+        }
+        "pg_get_expr" => match args.first() {
+            Some(expr) => Ok(Value::Text(match eval(expr, env, ctx, params)? {
+                Value::Text(value) => value,
+                Value::Null => String::new(),
+                other => other.format(),
+            })),
+            None => Err(Error::sql("42883", "pg_get_expr requires an argument")),
+        },
+
+        "pg_table_is_visible" | "pg_type_is_visible" | "pg_function_is_visible" => {
+            Ok(Value::Boolean(true))
+        }
+        "format_type" => {
+            let oid = match args.first() {
+                Some(expr) => match eval(expr, env, ctx, params)? {
+                    Value::BigInt(oid) => oid,
+                    other => {
+                        return Err(Error::sql(
+                            "42804",
+                            format!("format_type oid must be BIGINT, not {}", other.type_name()),
+                        ))
+                    }
+                },
+                None => return Err(Error::sql("42883", "format_type requires an argument")),
+            };
+            Ok(Value::Text(format_type_oid(oid).into()))
+        }
+
         "current_database" | "current_catalog" => Ok(Value::Text("main".into())),
         "current_schema" => Ok(Value::Text("main".into())),
         "current_user" | "session_user" => Ok(Value::Text("dayudb".into())),
@@ -754,6 +974,51 @@ fn eval_function(
             "0A000",
             format!("function {other} is not supported"),
         )),
+    }
+}
+
+fn eval_bigint_arg(
+    expr: Option<&Expr>,
+    env: &Env<'_>,
+    ctx: &mut ExecContext,
+    params: &[Value],
+    function: &str,
+) -> Result<Option<i64>> {
+    let Some(expr) = expr else {
+        return Err(Error::sql(
+            "42883",
+            format!("{function} requires an argument"),
+        ));
+    };
+    match eval(expr, env, ctx, params)? {
+        Value::Null => Ok(None),
+        Value::BigInt(value) => Ok(Some(value)),
+        other => Err(Error::sql(
+            "42804",
+            format!("{function} oid must be BIGINT, not {}", other.type_name()),
+        )),
+    }
+}
+
+fn format_type_oid(oid: i64) -> &'static str {
+    match oid {
+        16 => "boolean",
+        17 => "bytea",
+        20 => "bigint",
+        21 => "smallint",
+        23 => "integer",
+        25 => "text",
+        700 => "real",
+        701 => "double precision",
+        1043 => "character varying",
+        1082 => "date",
+        1083 => "time without time zone",
+        1114 => "timestamp without time zone",
+        1184 => "timestamp with time zone",
+        1186 => "interval",
+        1700 => "numeric",
+        2205 => "regclass",
+        _ => "unknown",
     }
 }
 
@@ -811,6 +1076,32 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value> {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
             eval_arithmetic(op, &left, &right)
         }
+        BinOp::Match | BinOp::NotMatch => eval_regex(op, &left, &right),
+    }
+}
+
+fn eval_regex(op: BinOp, left: &Value, right: &Value) -> Result<Value> {
+    match (left, right) {
+        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (Value::Text(text), Value::Text(pattern)) => {
+            let regex = Regex::new(pattern).map_err(|error| {
+                Error::sql("2201B", format!("invalid regular expression: {error}"))
+            })?;
+            let matched = regex.is_match(text);
+            Ok(Value::Boolean(if op == BinOp::NotMatch {
+                !matched
+            } else {
+                matched
+            }))
+        }
+        (left, right) => Err(Error::sql(
+            "42804",
+            format!(
+                "regex match requires TEXT, not {} and {}",
+                left.type_name(),
+                right.type_name()
+            ),
+        )),
     }
 }
 
@@ -1101,6 +1392,22 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
         Expr::Param(index) => Ok(params
             .get(index.saturating_sub(1))
             .map_or(ColumnType::Text, Value::column_type)),
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            for (_, value) in branches {
+                let ty = static_type(value, columns, params)?;
+                if ty != ColumnType::Text {
+                    return Ok(ty);
+                }
+            }
+            match else_expr {
+                Some(expr) => static_type(expr, columns, params),
+                None => Ok(ColumnType::Text),
+            }
+        }
         Expr::Cast(_, ty) => Ok(*ty),
         Expr::Column(name) => {
             let env = Env {
@@ -1125,6 +1432,22 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
                 static_type(arg, columns, params)
             }),
             "nextval" | "currval" | "setval" => Ok(ColumnType::BigInt),
+            "pg_get_userbyid"
+            | "format_type"
+            | "pg_get_expr"
+            | "pg_get_indexdef"
+            | "pg_get_constraintdef"
+            | "pg_partition_ancestors"
+            | "pg_get_statisticsobjdef_columns" => Ok(ColumnType::Text),
+            "pg_table_is_visible" | "pg_type_is_visible" | "pg_function_is_visible" => {
+                Ok(ColumnType::Boolean)
+            }
+            "array_to_string" => Ok(ColumnType::Text),
+            "array_length" => Ok(ColumnType::BigInt),
+            "pg_encoding_to_char" | "pg_get_function_result" | "pg_get_function_arguments" => {
+                Ok(ColumnType::Text)
+            }
+            "any" => Ok(ColumnType::Boolean),
             _ => Err(Error::sql(
                 "0A000",
                 format!("function {name} is not supported"),
@@ -1140,7 +1463,9 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
             | BinOp::Lt
             | BinOp::Le
             | BinOp::Gt
-            | BinOp::Ge => Ok(ColumnType::Boolean),
+            | BinOp::Ge
+            | BinOp::Match
+            | BinOp::NotMatch => Ok(ColumnType::Boolean),
             _ => {
                 let left = static_type(left, columns, params)?;
                 let right = static_type(right, columns, params)?;
@@ -1183,6 +1508,15 @@ fn build_from(
             }
             Ok(relation)
         }
+        FromItem::Function { alias, .. } => Ok(Relation {
+            columns: vec![ColumnMeta {
+                qualifier: Some(alias.clone()),
+                name: "value".into(),
+                ty: ColumnType::Text,
+            }],
+            rows: Vec::new(),
+            keys: Vec::new(),
+        }),
         FromItem::Join {
             left,
             right,
@@ -1215,6 +1549,9 @@ fn load_relation(
     params: &[Value],
     outer: Option<&Env<'_>>,
 ) -> Result<Relation> {
+    if let Some(relation) = crate::catalog_views::relation(rt, name, alias)? {
+        return Ok(relation);
+    }
     if matches!(
         name,
         "pg_catalog.pg_tables" | "pg_tables" | "information_schema.tables"
@@ -2688,6 +3025,9 @@ fn explain_query(
                 lines.push(format!("{pad}Limit"));
             }
         }
+        QueryBody::Values(rows) => {
+            lines.push(format!("{indent}Values ({} rows)", rows.len()));
+        }
         QueryBody::Nested(inner) => explain_query(tx, inner, lines, indent, params)?,
         QueryBody::SetOp {
             op,
@@ -2818,6 +3158,9 @@ fn explain_from(
         }
         FromItem::Derived { alias, .. } => {
             lines.push(format!("{pad}Subquery {alias}"));
+        }
+        FromItem::Function { name, alias } => {
+            lines.push(format!("{pad}Function {name} AS {alias}"));
         }
         FromItem::Join {
             left,

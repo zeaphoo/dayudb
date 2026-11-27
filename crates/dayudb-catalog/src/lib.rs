@@ -595,6 +595,15 @@ pub fn get_view(tx: &dyn ReadTransaction, name: &str) -> Result<Option<View>> {
     Ok(Some(decode_view(&bytes)?))
 }
 
+pub fn list_views(tx: &dyn ReadTransaction) -> Result<Vec<View>> {
+    let mut views = Vec::new();
+    for pair in tx.scan_prefix(&meta_prefix("vw"))? {
+        let (_, value) = pair?;
+        views.push(decode_view(&value)?);
+    }
+    Ok(views)
+}
+
 pub fn drop_view(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
     if get_view(tx, name)?.is_none() {
         return Ok(false);
@@ -615,6 +624,16 @@ pub fn get_sequence(tx: &dyn ReadTransaction, name: &str) -> Result<Option<Seque
         return Ok(None);
     };
     Ok(Some(decode_sequence(&bytes)?))
+}
+
+pub fn list_sequences(tx: &dyn ReadTransaction) -> Result<Vec<Sequence>> {
+    let mut sequences = Vec::new();
+    let prefix = format!("/ns/{NAMESPACE}/db/{DATABASE}/!seq/").into_bytes();
+    for pair in tx.scan_prefix(&prefix)? {
+        let (_, value) = pair?;
+        sequences.push(decode_sequence(&value)?);
+    }
+    Ok(sequences)
 }
 
 pub fn put_sequence(tx: &mut dyn WriteTransaction, sequence: &Sequence) -> Result<()> {

@@ -272,6 +272,7 @@ fn numeric_value(value: &Value) -> Option<BigDecimal> {
         Value::BigInt(value) => Some(BigDecimal::from(*value)),
         Value::Double(value) => BigDecimal::from_str(&value.to_string()).ok(),
         Value::Numeric(value) => Some(value.clone()),
+        Value::Text(value) => BigDecimal::from_str(value.trim()).ok(),
         _ => None,
     }
 }

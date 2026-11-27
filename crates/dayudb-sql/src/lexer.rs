@@ -195,13 +195,19 @@ pub fn lex(sql: &str) -> Result<Vec<Token>> {
 
         let next = chars.get(index + 1).map(|(_, c)| *c);
         let symbol: &'static str = match (ch, next) {
+            (':', Some(':')) => "::",
             ('<', Some('=')) => "<=",
             ('>', Some('=')) => ">=",
             ('<', Some('>')) => "<>",
             ('!', Some('=')) => "!=",
+            ('!', Some('~')) => "!~",
+            ('~', Some('*')) => "~*",
+            ('~', _) => "~",
             ('(', _) => "(",
             (')', _) => ")",
             (',', _) => ",",
+            ('[', _) => "[",
+            (']', _) => "]",
             (';', _) => ";",
             ('*', _) => "*",
             ('.', _) => ".",
@@ -220,7 +226,7 @@ pub fn lex(sql: &str) -> Result<Vec<Token>> {
                 ))
             }
         };
-        index += if matches!(symbol, "<=" | ">=" | "<>" | "!=") {
+        index += if matches!(symbol, "<=" | ">=" | "<>" | "!=" | "!~" | "~*" | "::") {
             2
         } else {
             1

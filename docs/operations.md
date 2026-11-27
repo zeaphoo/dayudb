@@ -18,7 +18,9 @@ psql "host=127.0.0.1 port=7890 user=test dbname=test"
 ```
 
 当前支持：SELECT/INSERT/UPDATE/DELETE/DDL/事务/EXPLAIN；扩展查询支持 Describe 列元数据、
-文本/二进制格式码与 portal 分批。`\dt` 等依赖完整 `pg_catalog` 的元命令尚未实现。
+文本/二进制格式码与 portal 分批。psql 的 `\d`、`\dt`、`\di`、`\dv`、`\dn`、`\l`、`\df`
+以及 `information_schema` 元数据查询可用；RLS、发布订阅、继承/分区等高级 Catalog
+条目返回空集。
 
 ## 限制
 

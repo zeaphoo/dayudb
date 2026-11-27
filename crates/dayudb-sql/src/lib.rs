@@ -1,6 +1,7 @@
 //! dayudb 的 SQL 前端与执行器。
 
 pub mod ast;
+mod catalog_views;
 mod exec;
 pub mod lexer;
 pub mod parser;

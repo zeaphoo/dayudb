@@ -103,7 +103,10 @@ M1 在存储抽象之上增加事务管理器与锁管理器：
 - `dayudb-server` 使用标准库 `TcpListener` + 线程-连接模型；每连接一个 `Session`，
   共享 `Database` 与 `LockManager`。
 - pgwire v3：SSLRequest 回复 `N`；Startup 后 trust 认证、ParameterStatus、BackendKeyData、ReadyForQuery。
-- 简单查询按 `;` 拆分，逐条执行并返回 RowDescription/DataRow/CommandComplete；错误返回 SQLSTATE。
+- 简单查询按词法切分（引号/注释/美元引号），逐条执行并返回 RowDescription/DataRow/CommandComplete；错误返回 SQLSTATE。
 - 扩展查询维护 statement/portal 映射，支持 Parse/Bind/Describe/Execute/Sync/Close；
   参数支持文本与常用二进制格式，Describe 返回真实列元数据，portal 支持 `max_rows` 分批。
 - `ReadyForQuery` 状态来自 `Session::transaction_status()`（I/T/E）。
+- Catalog 兼容视图由 `catalog_views` 模块按需从存储 Catalog 投影：`pg_class`、
+  `pg_attribute`、`pg_index`、`pg_constraint`、`pg_database`、`pg_proc` 与
+  `information_schema` 等；psql 元命令查询直接复用这些视图。

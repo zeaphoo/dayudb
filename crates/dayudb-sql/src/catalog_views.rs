@@ -1,0 +1,1492 @@
+//! 兼容 PostgreSQL 的 Catalog 虚拟视图。
+//!
+//! 这些视图不是磁盘上的表，而是在查询计划阶段按需从 Catalog 投影出来；
+//! 目的是让 psql、JDBC 与 ORM 的元数据查询可以直接复用。
+
+use dayudb_catalog::{self as catalog, ColumnType};
+use dayudb_storage::ReadTransaction;
+
+use crate::exec::{ColumnMeta, Relation};
+use crate::{Result, Value};
+
+pub(crate) const MAIN_NAMESPACE: i64 = 2200;
+pub(crate) const PG_CATALOG_NAMESPACE: i64 = 11;
+pub(crate) const INFORMATION_SCHEMA_NAMESPACE: i64 = 12;
+pub(crate) const OWNER_OID: i64 = 10;
+
+#[derive(Debug, Clone)]
+pub(crate) struct VirtualIndex {
+    pub oid: i64,
+    pub name: String,
+    pub table: String,
+    pub table_oid: i64,
+    pub columns: Vec<String>,
+    pub column_numbers: Vec<i64>,
+    pub unique: bool,
+    pub primary: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VirtualConstraint {
+    pub oid: i64,
+    pub name: String,
+    pub table: String,
+    pub table_oid: i64,
+    pub kind: char,
+    pub columns: Vec<String>,
+    pub column_numbers: Vec<i64>,
+    pub expression: Option<String>,
+    pub index_oid: Option<i64>,
+}
+
+pub(crate) fn relation(
+    rt: &dyn ReadTransaction,
+    name: &str,
+    alias: Option<&str>,
+) -> Result<Option<Relation>> {
+    let information_schema_name = matches!(
+        name,
+        "tables"
+            | "columns"
+            | "schemata"
+            | "views"
+            | "sequences"
+            | "table_constraints"
+            | "key_column_usage"
+            | "referential_constraints"
+    );
+    if information_schema_name
+        && (catalog::get_table(rt, name)?.is_some() || catalog::get_view(rt, name)?.is_some())
+    {
+        return Ok(None);
+    }
+    let relation = match name {
+        "pg_class" => Some(pg_class(rt, alias)?),
+        "pg_namespace" => Some(pg_namespace(alias)),
+        "pg_am" => Some(pg_am(alias)),
+        "pg_attribute" => Some(pg_attribute(rt, alias)?),
+        "pg_attrdef" => Some(pg_attrdef(rt, alias)?),
+        "pg_type" => Some(pg_type(alias)),
+        "pg_collation" => Some(pg_collation(alias)),
+        "pg_index" => Some(pg_index(rt, alias)?),
+        "pg_constraint" => Some(pg_constraint(rt, alias)?),
+        "pg_policy" => Some(pg_policy(alias)),
+        "pg_roles" => Some(pg_roles(alias)),
+        "pg_statistic_ext" => Some(pg_statistic_ext(alias)),
+        "pg_publication" => Some(empty_relation(alias, "pg_publication")),
+        "pg_publication_namespace" => Some(empty_relation(alias, "pg_publication_namespace")),
+        "pg_publication_rel" => Some(empty_relation(alias, "pg_publication_rel")),
+        "pg_inherits" => Some(pg_inherits(alias)),
+        "pg_database" => Some(pg_database(alias)),
+        "pg_proc" => Some(pg_proc(alias)),
+        "pg_tables" => Some(pg_tables(rt, alias, name)?),
+        "information_schema.tables" | "tables" => Some(information_schema_tables(rt, alias)?),
+        "information_schema.columns" | "columns" => Some(information_schema_columns(rt, alias)?),
+        "information_schema.schemata" | "schemata" => Some(information_schema_schemata(alias)),
+        "information_schema.views" | "views" => Some(information_schema_views(rt, alias)?),
+        "information_schema.sequences" | "sequences" => {
+            Some(information_schema_sequences(rt, alias)?)
+        }
+        "information_schema.table_constraints" | "table_constraints" => {
+            Some(information_schema_table_constraints(rt, alias)?)
+        }
+        "information_schema.key_column_usage" | "key_column_usage" => {
+            Some(information_schema_key_column_usage(rt, alias)?)
+        }
+        "information_schema.referential_constraints" | "referential_constraints" => {
+            Some(empty_named(
+                alias,
+                "information_schema.referential_constraints",
+                &[
+                    ("constraint_catalog", ColumnType::Text),
+                    ("constraint_schema", ColumnType::Text),
+                    ("constraint_name", ColumnType::Text),
+                    ("unique_constraint_catalog", ColumnType::Text),
+                    ("unique_constraint_schema", ColumnType::Text),
+                    ("unique_constraint_name", ColumnType::Text),
+                    ("match_option", ColumnType::Text),
+                    ("update_rule", ColumnType::Text),
+                    ("delete_rule", ColumnType::Text),
+                ],
+            ))
+        }
+        _ => None,
+    };
+    Ok(relation)
+}
+
+pub(crate) fn object_oid(kind: &str, name: &str) -> i64 {
+    let mut hash = 2_166_136_261u32;
+    for byte in kind.bytes().chain(b":".iter().copied()).chain(name.bytes()) {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    i64::from(hash.max(1))
+}
+
+pub(crate) fn table_oid(name: &str) -> i64 {
+    object_oid("table", name)
+}
+
+pub(crate) fn index_oid(name: &str) -> i64 {
+    object_oid("index", name)
+}
+
+pub(crate) fn view_oid(name: &str) -> i64 {
+    object_oid("view", name)
+}
+
+pub(crate) fn sequence_oid(name: &str) -> i64 {
+    object_oid("sequence", name)
+}
+
+fn text(value: impl Into<String>) -> Value {
+    Value::Text(value.into())
+}
+
+fn boolean(value: bool) -> Value {
+    Value::Boolean(value)
+}
+
+fn integer(value: impl Into<i64>) -> Value {
+    Value::BigInt(value.into())
+}
+
+fn float(value: f64) -> Value {
+    Value::Double(value)
+}
+
+fn relation_with(
+    alias: Option<&str>,
+    name: &str,
+    columns: &[(&str, ColumnType)],
+    rows: Vec<Vec<Value>>,
+) -> Relation {
+    let qualifier = Some(alias.unwrap_or(name).to_string());
+    Relation {
+        columns: columns
+            .iter()
+            .map(|(column, ty)| ColumnMeta {
+                qualifier: qualifier.clone(),
+                name: (*column).to_string(),
+                ty: *ty,
+            })
+            .collect(),
+        rows,
+        keys: Vec::new(),
+    }
+}
+
+pub(crate) fn type_oid(ty: ColumnType) -> i64 {
+    i64::from(match ty {
+        ColumnType::BigInt => 20,
+        ColumnType::Double => 701,
+        ColumnType::Numeric { .. } => 1700,
+        ColumnType::Text => 25,
+        ColumnType::Boolean => 16,
+        ColumnType::Date => 1082,
+        ColumnType::Time => 1083,
+        ColumnType::Timestamp => 1114,
+        ColumnType::TimestampTz => 1184,
+        ColumnType::Interval => 1186,
+        ColumnType::Bytea => 17,
+    })
+}
+
+pub(crate) fn type_name(ty: ColumnType) -> &'static str {
+    match ty {
+        ColumnType::BigInt => "bigint",
+        ColumnType::Double => "double precision",
+        ColumnType::Numeric { .. } => "numeric",
+        ColumnType::Text => "text",
+        ColumnType::Boolean => "boolean",
+        ColumnType::Date => "date",
+        ColumnType::Time => "time without time zone",
+        ColumnType::Timestamp => "timestamp without time zone",
+        ColumnType::TimestampTz => "timestamp with time zone",
+        ColumnType::Interval => "interval",
+        ColumnType::Bytea => "bytea",
+    }
+}
+
+pub(crate) fn type_size(ty: ColumnType) -> i64 {
+    match ty {
+        ColumnType::BigInt | ColumnType::Double => 8,
+        ColumnType::Numeric { .. } | ColumnType::Text | ColumnType::Bytea => -1,
+        ColumnType::Boolean => 1,
+        ColumnType::Date => 4,
+        ColumnType::Time | ColumnType::Timestamp | ColumnType::TimestampTz => 8,
+        ColumnType::Interval => 16,
+    }
+}
+
+pub(crate) fn type_modifier(ty: ColumnType) -> i64 {
+    match ty {
+        ColumnType::Numeric { precision, scale } => {
+            ((i64::from(precision) << 16) | i64::from(scale)) + 4
+        }
+        _ => -1,
+    }
+}
+
+fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("relname", ColumnType::Text),
+        ("relnamespace", ColumnType::BigInt),
+        ("reltype", ColumnType::BigInt),
+        ("reloftype", ColumnType::BigInt),
+        ("relowner", ColumnType::BigInt),
+        ("relam", ColumnType::BigInt),
+        ("relfilenode", ColumnType::BigInt),
+        ("reltablespace", ColumnType::BigInt),
+        ("relpages", ColumnType::BigInt),
+        ("reltuples", ColumnType::Double),
+        ("relallvisible", ColumnType::BigInt),
+        ("reltoastrelid", ColumnType::BigInt),
+        ("relhasindex", ColumnType::Boolean),
+        ("relisshared", ColumnType::Boolean),
+        ("relpersistence", ColumnType::Text),
+        ("relkind", ColumnType::Text),
+        ("relnatts", ColumnType::BigInt),
+        ("relchecks", ColumnType::BigInt),
+        ("relhasrules", ColumnType::Boolean),
+        ("relhastriggers", ColumnType::Boolean),
+        ("relhassubclass", ColumnType::Boolean),
+        ("relrowsecurity", ColumnType::Boolean),
+        ("relforcerowsecurity", ColumnType::Boolean),
+        ("relispopulated", ColumnType::Boolean),
+        ("relreplident", ColumnType::Text),
+        ("relispartition", ColumnType::Boolean),
+        ("relrewrite", ColumnType::BigInt),
+        ("relfrozenxid", ColumnType::BigInt),
+        ("relminmxid", ColumnType::BigInt),
+        ("relacl", ColumnType::Text),
+        ("reloptions", ColumnType::Text),
+        ("relpartbound", ColumnType::Text),
+    ];
+    let mut rows = Vec::new();
+    for table in catalog::list_tables(rt)? {
+        let oid = table_oid(&table.name);
+        let has_indexes = !catalog::list_indexes(rt, Some(&table.name))?.is_empty()
+            || !table.primary_key.is_empty()
+            || !table.unique_constraints.is_empty();
+        rows.push(class_row(
+            oid,
+            table.name,
+            "r",
+            table.columns.len(),
+            table.checks.len(),
+            has_indexes,
+            0,
+        ));
+    }
+    for view in catalog::list_views(rt)? {
+        rows.push(class_row(
+            view_oid(&view.name),
+            view.name,
+            "v",
+            view.columns.len(),
+            0,
+            false,
+            0,
+        ));
+    }
+    for sequence in catalog::list_sequences(rt)? {
+        rows.push(class_row(
+            sequence_oid(&sequence.name),
+            sequence.name,
+            "S",
+            0,
+            0,
+            false,
+            0,
+        ));
+    }
+    for index in virtual_indexes(rt)? {
+        rows.push(class_row(
+            index.oid,
+            index.name,
+            "i",
+            index.columns.len(),
+            0,
+            false,
+            403,
+        ));
+    }
+    Ok(relation_with(alias, "pg_class", columns, rows))
+}
+
+fn class_row(
+    oid: i64,
+    name: String,
+    kind: &str,
+    natts: usize,
+    checks: usize,
+    has_indexes: bool,
+    relam: i64,
+) -> Vec<Value> {
+    vec![
+        integer(oid),
+        text(name),
+        integer(MAIN_NAMESPACE),
+        integer(0),
+        integer(0),
+        integer(OWNER_OID),
+        integer(relam),
+        integer(oid),
+        integer(0),
+        integer(0),
+        float(0.0),
+        integer(0),
+        integer(0),
+        boolean(has_indexes),
+        boolean(false),
+        text("p"),
+        text(kind),
+        integer(natts as i64),
+        integer(checks as i64),
+        boolean(false),
+        boolean(false),
+        boolean(false),
+        boolean(false),
+        boolean(false),
+        boolean(true),
+        text("d"),
+        boolean(false),
+        integer(0),
+        integer(0),
+        integer(0),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    ]
+}
+
+fn pg_namespace(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("nspname", ColumnType::Text),
+        ("nspowner", ColumnType::BigInt),
+        ("nspacl", ColumnType::Text),
+    ];
+    let rows = vec![
+        vec![
+            integer(MAIN_NAMESPACE),
+            text("main"),
+            integer(OWNER_OID),
+            Value::Null,
+        ],
+        vec![
+            integer(PG_CATALOG_NAMESPACE),
+            text("pg_catalog"),
+            integer(OWNER_OID),
+            Value::Null,
+        ],
+        vec![
+            integer(INFORMATION_SCHEMA_NAMESPACE),
+            text("information_schema"),
+            integer(OWNER_OID),
+            Value::Null,
+        ],
+    ];
+    relation_with(alias, "pg_namespace", columns, rows)
+}
+
+fn pg_am(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("amname", ColumnType::Text),
+        ("amhandler", ColumnType::BigInt),
+        ("amtype", ColumnType::Text),
+    ];
+    let rows = vec![
+        vec![integer(2), text("heap"), integer(0), text("t")],
+        vec![integer(403), text("btree"), integer(0), text("i")],
+    ];
+    relation_with(alias, "pg_am", columns, rows)
+}
+
+pub(crate) fn virtual_indexes(rt: &dyn ReadTransaction) -> Result<Vec<VirtualIndex>> {
+    let mut indexes = Vec::new();
+    for index in catalog::list_indexes(rt, None)? {
+        let name = index.name;
+        let table = index.table;
+        let columns: Vec<String> = index
+            .columns
+            .into_iter()
+            .map(|column| column.name)
+            .collect();
+        let column_numbers = index_columns(rt, &table, columns.iter().map(String::as_str))?;
+        indexes.push(VirtualIndex {
+            oid: index_oid(&name),
+            name,
+            table_oid: table_oid(&table),
+            table,
+            columns,
+            column_numbers,
+            unique: index.unique,
+            primary: false,
+        });
+    }
+    for table in catalog::list_tables(rt)? {
+        if !table.primary_key.is_empty() {
+            let name = format!("{}_pkey", table.name);
+            let columns = table.primary_key.clone();
+            let column_numbers =
+                index_columns(rt, &table.name, columns.iter().map(String::as_str))?;
+            indexes.push(VirtualIndex {
+                oid: index_oid(&name),
+                name,
+                table: table.name.clone(),
+                table_oid: table_oid(&table.name),
+                columns,
+                column_numbers,
+                unique: true,
+                primary: true,
+            });
+        }
+        for constraint in &table.unique_constraints {
+            let columns = constraint.columns.clone();
+            let column_numbers =
+                index_columns(rt, &table.name, columns.iter().map(String::as_str))?;
+            indexes.push(VirtualIndex {
+                oid: index_oid(&constraint.name),
+                name: constraint.name.clone(),
+                table: table.name.clone(),
+                table_oid: table_oid(&table.name),
+                columns,
+                column_numbers,
+                unique: true,
+                primary: false,
+            });
+        }
+    }
+    Ok(indexes)
+}
+
+pub(crate) fn virtual_constraints(rt: &dyn ReadTransaction) -> Result<Vec<VirtualConstraint>> {
+    let mut constraints = Vec::new();
+    for table in catalog::list_tables(rt)? {
+        if !table.primary_key.is_empty() {
+            let name = format!("{}_pkey", table.name);
+            let columns = table.primary_key.clone();
+            let column_numbers =
+                index_columns(rt, &table.name, columns.iter().map(String::as_str))?;
+            constraints.push(VirtualConstraint {
+                oid: object_oid("constraint", &format!("{}:{name}", table.name)),
+                name: name.clone(),
+                table: table.name.clone(),
+                table_oid: table_oid(&table.name),
+                kind: 'p',
+                columns,
+                column_numbers,
+                expression: None,
+                index_oid: Some(index_oid(&name)),
+            });
+        }
+        for constraint in &table.unique_constraints {
+            let columns = constraint.columns.clone();
+            let column_numbers =
+                index_columns(rt, &table.name, columns.iter().map(String::as_str))?;
+            constraints.push(VirtualConstraint {
+                oid: object_oid("constraint", &format!("{}:{}", table.name, constraint.name)),
+                name: constraint.name.clone(),
+                table: table.name.clone(),
+                table_oid: table_oid(&table.name),
+                kind: 'u',
+                columns,
+                column_numbers,
+                expression: None,
+                index_oid: Some(index_oid(&constraint.name)),
+            });
+        }
+        for check in &table.checks {
+            constraints.push(VirtualConstraint {
+                oid: object_oid("constraint", &format!("{}:{}", table.name, check.name)),
+                name: check.name.clone(),
+                table: table.name.clone(),
+                table_oid: table_oid(&table.name),
+                kind: 'c',
+                columns: Vec::new(),
+                column_numbers: Vec::new(),
+                expression: Some(check.expression.clone()),
+                index_oid: None,
+            });
+        }
+    }
+    Ok(constraints)
+}
+
+fn index_columns<'a>(
+    rt: &dyn ReadTransaction,
+    table: &str,
+    names: impl Iterator<Item = &'a str>,
+) -> Result<Vec<i64>> {
+    let names: Vec<String> = names.map(ToString::to_string).collect();
+    let Some(table) = catalog::get_table(rt, table)? else {
+        return Ok(Vec::new());
+    };
+    Ok(names
+        .iter()
+        .map(|name| table.column(name).map_or(0, |(index, _)| index as i64 + 1))
+        .collect())
+}
+
+fn pg_index(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("indexrelid", ColumnType::BigInt),
+        ("indrelid", ColumnType::BigInt),
+        ("indnatts", ColumnType::BigInt),
+        ("indnkeyatts", ColumnType::BigInt),
+        ("indisunique", ColumnType::Boolean),
+        ("indnullsnotdistinct", ColumnType::Boolean),
+        ("indisprimary", ColumnType::Boolean),
+        ("indisexclusion", ColumnType::Boolean),
+        ("indimmediate", ColumnType::Boolean),
+        ("indisclustered", ColumnType::Boolean),
+        ("indisvalid", ColumnType::Boolean),
+        ("indcheckxmin", ColumnType::Boolean),
+        ("indisready", ColumnType::Boolean),
+        ("indislive", ColumnType::Boolean),
+        ("indisreplident", ColumnType::Boolean),
+        ("indkey", ColumnType::Text),
+        ("indcollation", ColumnType::Text),
+        ("indclass", ColumnType::Text),
+        ("indoption", ColumnType::Text),
+        ("indexprs", ColumnType::Text),
+        ("indpred", ColumnType::Text),
+    ];
+    let rows = virtual_indexes(rt)?
+        .into_iter()
+        .map(|index| {
+            let attnums = index
+                .column_numbers
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            vec![
+                integer(index.oid),
+                integer(index.table_oid),
+                integer(index.columns.len() as i64),
+                integer(index.columns.len() as i64),
+                boolean(index.unique),
+                boolean(false),
+                boolean(index.primary),
+                boolean(false),
+                boolean(true),
+                boolean(false),
+                boolean(true),
+                boolean(false),
+                boolean(true),
+                boolean(true),
+                boolean(false),
+                text(attnums),
+                text("0"),
+                text("0"),
+                text("0"),
+                Value::Null,
+                Value::Null,
+            ]
+        })
+        .collect();
+    Ok(relation_with(alias, "pg_index", columns, rows))
+}
+
+fn pg_constraint(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("conname", ColumnType::Text),
+        ("connamespace", ColumnType::BigInt),
+        ("contype", ColumnType::Text),
+        ("condeferrable", ColumnType::Boolean),
+        ("condeferred", ColumnType::Boolean),
+        ("convalidated", ColumnType::Boolean),
+        ("conrelid", ColumnType::BigInt),
+        ("contypid", ColumnType::BigInt),
+        ("conindid", ColumnType::BigInt),
+        ("conparentid", ColumnType::BigInt),
+        ("confrelid", ColumnType::BigInt),
+        ("confupdtype", ColumnType::Text),
+        ("confdeltype", ColumnType::Text),
+        ("confmatchtype", ColumnType::Text),
+        ("conislocal", ColumnType::Boolean),
+        ("coninhcount", ColumnType::BigInt),
+        ("connoinherit", ColumnType::Boolean),
+        ("conkey", ColumnType::Text),
+        ("confkey", ColumnType::Text),
+        ("conpfeqop", ColumnType::Text),
+        ("conppeqop", ColumnType::Text),
+        ("conffeqop", ColumnType::Text),
+        ("conexclop", ColumnType::Text),
+        ("conbin", ColumnType::Text),
+        ("consrc", ColumnType::Text),
+    ];
+    let rows = virtual_constraints(rt)?
+        .into_iter()
+        .map(|constraint| {
+            let keys = constraint
+                .column_numbers
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            vec![
+                integer(constraint.oid),
+                text(constraint.name),
+                integer(MAIN_NAMESPACE),
+                text(constraint.kind.to_string()),
+                boolean(false),
+                boolean(false),
+                boolean(true),
+                integer(constraint.table_oid),
+                integer(0),
+                integer(constraint.index_oid.unwrap_or(0)),
+                integer(0),
+                integer(0),
+                text("a"),
+                text("a"),
+                text("s"),
+                boolean(true),
+                integer(0),
+                boolean(false),
+                text(keys),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                constraint
+                    .expression
+                    .as_ref()
+                    .map(|value| text(value.clone()))
+                    .unwrap_or(Value::Null),
+                constraint
+                    .expression
+                    .as_ref()
+                    .map(|value| text(value.clone()))
+                    .unwrap_or(Value::Null),
+            ]
+        })
+        .collect();
+    Ok(relation_with(alias, "pg_constraint", columns, rows))
+}
+
+fn pg_statistic_ext(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("stxrelid", ColumnType::BigInt),
+        ("stxname", ColumnType::Text),
+        ("stxnamespace", ColumnType::BigInt),
+        ("stxowner", ColumnType::BigInt),
+        ("stxkeys", ColumnType::Text),
+        ("stxkind", ColumnType::Text),
+        ("stxstattarget", ColumnType::BigInt),
+        ("stxexprs", ColumnType::Text),
+    ];
+    relation_with(alias, "pg_statistic_ext", columns, Vec::new())
+}
+
+fn pg_database(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("datname", ColumnType::Text),
+        ("datdba", ColumnType::BigInt),
+        ("encoding", ColumnType::BigInt),
+        ("datlocprovider", ColumnType::Text),
+        ("datistemplate", ColumnType::Boolean),
+        ("datallowconn", ColumnType::Boolean),
+        ("datconnlimit", ColumnType::BigInt),
+        ("datfrozenxid", ColumnType::BigInt),
+        ("datminmxid", ColumnType::BigInt),
+        ("dattablespace", ColumnType::BigInt),
+        ("datcollate", ColumnType::Text),
+        ("datctype", ColumnType::Text),
+        ("daticulocale", ColumnType::Text),
+        ("daticurules", ColumnType::Text),
+        ("datcollversion", ColumnType::Text),
+        ("datacl", ColumnType::Text),
+    ];
+    let rows = vec![vec![
+        integer(1),
+        text("main"),
+        integer(OWNER_OID),
+        integer(6),
+        text("b"),
+        boolean(false),
+        boolean(true),
+        integer(-1),
+        integer(0),
+        integer(0),
+        integer(1663),
+        text("C.UTF-8"),
+        text("C.UTF-8"),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    ]];
+    relation_with(alias, "pg_database", columns, rows)
+}
+
+fn pg_proc(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("proname", ColumnType::Text),
+        ("pronamespace", ColumnType::BigInt),
+        ("proowner", ColumnType::BigInt),
+        ("prokind", ColumnType::Text),
+        ("prorettype", ColumnType::BigInt),
+        ("proargtypes", ColumnType::Text),
+    ];
+    relation_with(alias, "pg_proc", columns, Vec::new())
+}
+
+fn pg_inherits(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("inhrelid", ColumnType::BigInt),
+        ("inhparent", ColumnType::BigInt),
+        ("inhseqno", ColumnType::BigInt),
+        ("inhdetachpending", ColumnType::Boolean),
+    ];
+    relation_with(alias, "pg_inherits", columns, Vec::new())
+}
+
+fn empty_relation(alias: Option<&str>, name: &str) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("pubname", ColumnType::Text),
+        ("puballtables", ColumnType::Boolean),
+        ("pnpubid", ColumnType::BigInt),
+        ("pnnspid", ColumnType::BigInt),
+        ("prpubid", ColumnType::BigInt),
+        ("prrelid", ColumnType::BigInt),
+        ("prqual", ColumnType::Text),
+        ("prattrs", ColumnType::Text),
+    ];
+    relation_with(alias, name, columns, Vec::new())
+}
+
+fn pg_policy(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("polname", ColumnType::Text),
+        ("polrelid", ColumnType::BigInt),
+        ("polcmd", ColumnType::Text),
+        ("polpermissive", ColumnType::Boolean),
+        ("polroles", ColumnType::Text),
+        ("polqual", ColumnType::Text),
+        ("polwithcheck", ColumnType::Text),
+    ];
+    relation_with(alias, "pg_policy", columns, Vec::new())
+}
+
+fn pg_roles(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("rolname", ColumnType::Text),
+        ("rolsuper", ColumnType::Boolean),
+        ("rolinherit", ColumnType::Boolean),
+        ("rolcreaterole", ColumnType::Boolean),
+        ("rolcreatedb", ColumnType::Boolean),
+        ("rolcanlogin", ColumnType::Boolean),
+        ("rolreplication", ColumnType::Boolean),
+        ("rolconnlimit", ColumnType::BigInt),
+        ("rolpassword", ColumnType::Text),
+        ("rolvaliduntil", ColumnType::Text),
+        ("rolbypassrls", ColumnType::Boolean),
+        ("rolconfig", ColumnType::Text),
+    ];
+    let rows = vec![vec![
+        integer(OWNER_OID),
+        text("dayudb"),
+        boolean(true),
+        boolean(true),
+        boolean(true),
+        boolean(true),
+        boolean(true),
+        boolean(false),
+        integer(-1),
+        text("********"),
+        Value::Null,
+        boolean(true),
+        Value::Null,
+    ]];
+    relation_with(alias, "pg_roles", columns, rows)
+}
+
+fn pg_attribute(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("attrelid", ColumnType::BigInt),
+        ("attname", ColumnType::Text),
+        ("atttypid", ColumnType::BigInt),
+        ("attstattarget", ColumnType::BigInt),
+        ("attlen", ColumnType::BigInt),
+        ("attnum", ColumnType::BigInt),
+        ("attndims", ColumnType::BigInt),
+        ("attcacheoff", ColumnType::BigInt),
+        ("atttypmod", ColumnType::BigInt),
+        ("attbyval", ColumnType::Boolean),
+        ("attalign", ColumnType::Text),
+        ("attstorage", ColumnType::Text),
+        ("attcompression", ColumnType::Text),
+        ("attnotnull", ColumnType::Boolean),
+        ("atthasdef", ColumnType::Boolean),
+        ("attidentity", ColumnType::Text),
+        ("attgenerated", ColumnType::Text),
+        ("attisdropped", ColumnType::Boolean),
+        ("attislocal", ColumnType::Boolean),
+        ("attinhcount", ColumnType::BigInt),
+        ("attcollation", ColumnType::BigInt),
+        ("attacl", ColumnType::Text),
+        ("attoptions", ColumnType::Text),
+        ("attfdwoptions", ColumnType::Text),
+        ("attmissingval", ColumnType::Text),
+    ];
+    let mut rows = Vec::new();
+    for table in catalog::list_tables(rt)? {
+        let relid = table_oid(&table.name);
+        for (index, column) in table.columns.iter().enumerate() {
+            rows.push(vec![
+                integer(relid),
+                text(&column.name),
+                integer(type_oid(column.ty)),
+                integer(-1),
+                integer(type_size(column.ty)),
+                integer(index as i64 + 1),
+                integer(0),
+                integer(-1),
+                integer(type_modifier(column.ty)),
+                boolean(matches!(
+                    column.ty,
+                    ColumnType::BigInt
+                        | ColumnType::Double
+                        | ColumnType::Boolean
+                        | ColumnType::Date
+                        | ColumnType::Time
+                        | ColumnType::Timestamp
+                        | ColumnType::TimestampTz
+                )),
+                text("i"),
+                text("p"),
+                Value::Null,
+                boolean(column.not_null),
+                boolean(column.default.is_some()),
+                text(""),
+                text(""),
+                boolean(false),
+                boolean(true),
+                integer(0),
+                integer(0),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]);
+        }
+    }
+    for view in catalog::list_views(rt)? {
+        let relid = view_oid(&view.name);
+        for (index, column) in view.columns.iter().enumerate() {
+            rows.push(vec![
+                integer(relid),
+                text(column),
+                integer(25),
+                integer(-1),
+                integer(-1),
+                integer(index as i64 + 1),
+                integer(0),
+                integer(-1),
+                integer(-1),
+                boolean(false),
+                text("i"),
+                text("x"),
+                Value::Null,
+                boolean(false),
+                boolean(false),
+                text(""),
+                text(""),
+                boolean(false),
+                boolean(true),
+                integer(0),
+                integer(0),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]);
+        }
+    }
+    Ok(relation_with(alias, "pg_attribute", columns, rows))
+}
+
+fn pg_attrdef(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("adrelid", ColumnType::BigInt),
+        ("adnum", ColumnType::BigInt),
+        ("adbin", ColumnType::Text),
+    ];
+    let mut rows = Vec::new();
+    for table in catalog::list_tables(rt)? {
+        let relid = table_oid(&table.name);
+        for (index, column) in table.columns.iter().enumerate() {
+            if let Some(default) = &column.default {
+                rows.push(vec![
+                    integer(relid),
+                    integer(index as i64 + 1),
+                    text(default),
+                ]);
+            }
+        }
+    }
+    Ok(relation_with(alias, "pg_attrdef", columns, rows))
+}
+
+fn pg_type(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("typname", ColumnType::Text),
+        ("typnamespace", ColumnType::BigInt),
+        ("typowner", ColumnType::BigInt),
+        ("typlen", ColumnType::BigInt),
+        ("typbyval", ColumnType::Boolean),
+        ("typtype", ColumnType::Text),
+        ("typcategory", ColumnType::Text),
+        ("typispreferred", ColumnType::Boolean),
+        ("typisdefined", ColumnType::Boolean),
+        ("typdelim", ColumnType::Text),
+        ("typrelid", ColumnType::BigInt),
+        ("typelem", ColumnType::BigInt),
+        ("typarray", ColumnType::BigInt),
+        ("typinput", ColumnType::BigInt),
+        ("typoutput", ColumnType::BigInt),
+        ("typreceive", ColumnType::BigInt),
+        ("typsend", ColumnType::BigInt),
+        ("typmodin", ColumnType::BigInt),
+        ("typmodout", ColumnType::BigInt),
+        ("typanalyze", ColumnType::BigInt),
+        ("typalign", ColumnType::Text),
+        ("typstorage", ColumnType::Text),
+        ("typnotnull", ColumnType::Boolean),
+        ("typbasetype", ColumnType::BigInt),
+        ("typtypmod", ColumnType::BigInt),
+        ("typndims", ColumnType::BigInt),
+        ("typcollation", ColumnType::BigInt),
+        ("typdefaultbin", ColumnType::Text),
+        ("typdefault", ColumnType::Text),
+        ("typacl", ColumnType::Text),
+    ];
+    let types = [
+        (16, "bool", 1, true, "B"),
+        (17, "bytea", -1, false, "U"),
+        (20, "int8", 8, true, "N"),
+        (21, "int2", 2, true, "N"),
+        (23, "int4", 4, true, "N"),
+        (25, "text", -1, false, "S"),
+        (26, "oid", 4, true, "N"),
+        (700, "float4", 4, true, "N"),
+        (701, "float8", 8, true, "N"),
+        (1043, "varchar", -1, false, "S"),
+        (1082, "date", 4, true, "D"),
+        (1083, "time", 8, true, "D"),
+        (1114, "timestamp", 8, true, "D"),
+        (1184, "timestamptz", 8, true, "D"),
+        (1186, "interval", 16, false, "T"),
+        (1700, "numeric", -1, false, "N"),
+        (2205, "regclass", 4, true, "N"),
+        (2206, "regtype", 4, true, "N"),
+    ];
+    let rows = types
+        .iter()
+        .map(|(oid, name, len, byval, category)| {
+            vec![
+                integer(*oid),
+                text(*name),
+                integer(PG_CATALOG_NAMESPACE),
+                integer(OWNER_OID),
+                integer(*len),
+                boolean(*byval),
+                text("b"),
+                text(*category),
+                boolean(false),
+                boolean(true),
+                text(","),
+                integer(0),
+                integer(0),
+                integer(0),
+                integer(0),
+                integer(0),
+                integer(0),
+                integer(0),
+                integer(0),
+                integer(0),
+                integer(0),
+                text("i"),
+                text("p"),
+                boolean(false),
+                integer(0),
+                integer(-1),
+                integer(0),
+                integer(0),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]
+        })
+        .collect();
+    relation_with(alias, "pg_type", columns, rows)
+}
+
+fn pg_collation(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("collname", ColumnType::Text),
+        ("collnamespace", ColumnType::BigInt),
+        ("collowner", ColumnType::BigInt),
+        ("collprovider", ColumnType::Text),
+        ("collisdeterministic", ColumnType::Boolean),
+        ("collencoding", ColumnType::BigInt),
+        ("collcollate", ColumnType::Text),
+        ("collctype", ColumnType::Text),
+        ("collversion", ColumnType::Text),
+    ];
+    relation_with(alias, "pg_collation", columns, Vec::new())
+}
+
+fn empty_named(alias: Option<&str>, name: &str, columns: &[(&str, ColumnType)]) -> Relation {
+    relation_with(alias, name, columns, Vec::new())
+}
+
+fn udt_name(ty: ColumnType) -> &'static str {
+    match ty {
+        ColumnType::BigInt => "int8",
+        ColumnType::Double => "float8",
+        ColumnType::Numeric { .. } => "numeric",
+        ColumnType::Text => "text",
+        ColumnType::Boolean => "bool",
+        ColumnType::Date => "date",
+        ColumnType::Time => "time",
+        ColumnType::Timestamp => "timestamp",
+        ColumnType::TimestampTz => "timestamptz",
+        ColumnType::Interval => "interval",
+        ColumnType::Bytea => "bytea",
+    }
+}
+
+fn information_schema_tables(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("table_catalog", ColumnType::Text),
+        ("table_schema", ColumnType::Text),
+        ("table_name", ColumnType::Text),
+        ("table_type", ColumnType::Text),
+        ("self_referencing_column_name", ColumnType::Text),
+        ("reference_generation", ColumnType::Text),
+        ("user_defined_type_catalog", ColumnType::Text),
+        ("user_defined_type_schema", ColumnType::Text),
+        ("user_defined_type_name", ColumnType::Text),
+        ("is_insertable_into", ColumnType::Text),
+        ("is_typed", ColumnType::Text),
+        ("commit_action", ColumnType::Text),
+    ];
+    let mut rows = Vec::new();
+    for table in catalog::list_tables(rt)? {
+        rows.push(vec![
+            text("main"),
+            text("main"),
+            text(table.name),
+            text("BASE TABLE"),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            text("YES"),
+            text("NO"),
+            Value::Null,
+        ]);
+    }
+    for view in catalog::list_views(rt)? {
+        rows.push(vec![
+            text("main"),
+            text("main"),
+            text(view.name),
+            text("VIEW"),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            text("YES"),
+            text("NO"),
+            Value::Null,
+        ]);
+    }
+    Ok(relation_with(
+        alias,
+        "information_schema.tables",
+        columns,
+        rows,
+    ))
+}
+
+fn information_schema_columns(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("table_catalog", ColumnType::Text),
+        ("table_schema", ColumnType::Text),
+        ("table_name", ColumnType::Text),
+        ("column_name", ColumnType::Text),
+        ("ordinal_position", ColumnType::BigInt),
+        ("column_default", ColumnType::Text),
+        ("is_nullable", ColumnType::Text),
+        ("data_type", ColumnType::Text),
+        ("character_maximum_length", ColumnType::BigInt),
+        ("character_octet_length", ColumnType::BigInt),
+        ("numeric_precision", ColumnType::BigInt),
+        ("numeric_precision_radix", ColumnType::BigInt),
+        ("numeric_scale", ColumnType::BigInt),
+        ("datetime_precision", ColumnType::BigInt),
+        ("interval_type", ColumnType::Text),
+        ("interval_precision", ColumnType::BigInt),
+        ("character_set_catalog", ColumnType::Text),
+        ("character_set_schema", ColumnType::Text),
+        ("character_set_name", ColumnType::Text),
+        ("collation_catalog", ColumnType::Text),
+        ("collation_schema", ColumnType::Text),
+        ("collation_name", ColumnType::Text),
+        ("domain_catalog", ColumnType::Text),
+        ("domain_schema", ColumnType::Text),
+        ("domain_name", ColumnType::Text),
+        ("udt_catalog", ColumnType::Text),
+        ("udt_schema", ColumnType::Text),
+        ("udt_name", ColumnType::Text),
+        ("scope_catalog", ColumnType::Text),
+        ("scope_schema", ColumnType::Text),
+        ("scope_name", ColumnType::Text),
+        ("maximum_cardinality", ColumnType::BigInt),
+        ("dtd_identifier", ColumnType::Text),
+        ("is_self_referencing", ColumnType::Text),
+        ("is_identity", ColumnType::Text),
+        ("identity_generation", ColumnType::Text),
+        ("identity_start", ColumnType::Text),
+        ("identity_increment", ColumnType::Text),
+        ("identity_maximum", ColumnType::Text),
+        ("identity_minimum", ColumnType::Text),
+        ("identity_cycle", ColumnType::Text),
+        ("is_generated", ColumnType::Text),
+        ("generation_expression", ColumnType::Text),
+        ("is_updatable", ColumnType::Text),
+    ];
+    let mut rows = Vec::new();
+    for table in catalog::list_tables(rt)? {
+        for (index, column) in table.columns.iter().enumerate() {
+            rows.push(information_schema_column_row(
+                &table.name,
+                &column.name,
+                index + 1,
+                column.ty,
+                column.not_null,
+                column.default.as_deref(),
+                "YES",
+            ));
+        }
+    }
+    for view in catalog::list_views(rt)? {
+        for (index, column) in view.columns.iter().enumerate() {
+            rows.push(information_schema_column_row(
+                &view.name,
+                column,
+                index + 1,
+                ColumnType::Text,
+                false,
+                None,
+                "YES",
+            ));
+        }
+    }
+    Ok(relation_with(
+        alias,
+        "information_schema.columns",
+        columns,
+        rows,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn information_schema_column_row(
+    table: &str,
+    column: &str,
+    position: usize,
+    ty: ColumnType,
+    not_null: bool,
+    default: Option<&str>,
+    updatable: &str,
+) -> Vec<Value> {
+    let (precision, scale) = match ty {
+        ColumnType::BigInt => (Some(64), Some(0)),
+        ColumnType::Double => (Some(53), Some(0)),
+        ColumnType::Numeric { precision, scale } => {
+            (Some(i64::from(precision)), Some(i64::from(scale)))
+        }
+        _ => (None, None),
+    };
+    vec![
+        text("main"),
+        text("main"),
+        text(table),
+        text(column),
+        integer(position as i64),
+        default.map_or(Value::Null, text),
+        text(if not_null { "NO" } else { "YES" }),
+        text(type_name(ty)),
+        Value::Null,
+        Value::Null,
+        precision.map_or(Value::Null, integer),
+        precision.map_or(Value::Null, |_| integer(2)),
+        scale.map_or(Value::Null, integer),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        text("main"),
+        text(udt_name(ty)),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        integer(position as i64),
+        text("NO"),
+        text("NO"),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        text("NEVER"),
+        Value::Null,
+        text(updatable),
+    ]
+}
+
+fn information_schema_schemata(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("catalog_name", ColumnType::Text),
+        ("schema_name", ColumnType::Text),
+        ("schema_owner", ColumnType::Text),
+        ("default_character_set_catalog", ColumnType::Text),
+        ("default_character_set_schema", ColumnType::Text),
+        ("default_character_set_name", ColumnType::Text),
+        ("sql_path", ColumnType::Text),
+    ];
+    let rows = vec![vec![
+        text("main"),
+        text("main"),
+        text("dayudb"),
+        Value::Null,
+        Value::Null,
+        text("UTF8"),
+        Value::Null,
+    ]];
+    relation_with(alias, "information_schema.schemata", columns, rows)
+}
+
+fn information_schema_views(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("table_catalog", ColumnType::Text),
+        ("table_schema", ColumnType::Text),
+        ("table_name", ColumnType::Text),
+        ("view_definition", ColumnType::Text),
+        ("check_option", ColumnType::Text),
+        ("is_updatable", ColumnType::Text),
+        ("is_insertable_into", ColumnType::Text),
+        ("is_trigger_updatable", ColumnType::Text),
+        ("is_trigger_deletable", ColumnType::Text),
+        ("is_trigger_insertable_into", ColumnType::Text),
+    ];
+    let rows = catalog::list_views(rt)?
+        .into_iter()
+        .map(|view| {
+            vec![
+                text("main"),
+                text("main"),
+                text(view.name),
+                text(view.sql),
+                text("NONE"),
+                text("NO"),
+                text("NO"),
+                text("NO"),
+                text("NO"),
+                text("NO"),
+            ]
+        })
+        .collect();
+    Ok(relation_with(
+        alias,
+        "information_schema.views",
+        columns,
+        rows,
+    ))
+}
+
+fn information_schema_sequences(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("sequence_catalog", ColumnType::Text),
+        ("sequence_schema", ColumnType::Text),
+        ("sequence_name", ColumnType::Text),
+        ("data_type", ColumnType::Text),
+        ("numeric_precision", ColumnType::BigInt),
+        ("numeric_precision_radix", ColumnType::BigInt),
+        ("numeric_scale", ColumnType::BigInt),
+        ("start_value", ColumnType::Text),
+        ("minimum_value", ColumnType::Text),
+        ("maximum_value", ColumnType::Text),
+        ("increment", ColumnType::Text),
+        ("cycle_option", ColumnType::Text),
+    ];
+    let rows = catalog::list_sequences(rt)?
+        .into_iter()
+        .map(|sequence| {
+            vec![
+                text("main"),
+                text("main"),
+                text(sequence.name),
+                text("bigint"),
+                integer(64),
+                integer(2),
+                integer(0),
+                text(sequence.start.to_string()),
+                text(sequence.min.to_string()),
+                text(sequence.max.to_string()),
+                text(sequence.increment.to_string()),
+                text(if sequence.cycle { "YES" } else { "NO" }),
+            ]
+        })
+        .collect();
+    Ok(relation_with(
+        alias,
+        "information_schema.sequences",
+        columns,
+        rows,
+    ))
+}
+
+fn information_schema_table_constraints(
+    rt: &dyn ReadTransaction,
+    alias: Option<&str>,
+) -> Result<Relation> {
+    let columns = &[
+        ("constraint_catalog", ColumnType::Text),
+        ("constraint_schema", ColumnType::Text),
+        ("constraint_name", ColumnType::Text),
+        ("table_catalog", ColumnType::Text),
+        ("table_schema", ColumnType::Text),
+        ("table_name", ColumnType::Text),
+        ("constraint_type", ColumnType::Text),
+        ("is_deferrable", ColumnType::Text),
+        ("initially_deferred", ColumnType::Text),
+        ("enforced", ColumnType::Text),
+    ];
+    let rows = virtual_constraints(rt)?
+        .into_iter()
+        .map(|constraint| {
+            let kind = match constraint.kind {
+                'p' => "PRIMARY KEY",
+                'u' => "UNIQUE",
+                'c' => "CHECK",
+                'f' => "FOREIGN KEY",
+                _ => "CHECK",
+            };
+            vec![
+                text("main"),
+                text("main"),
+                text(constraint.name),
+                text("main"),
+                text("main"),
+                text(constraint.table),
+                text(kind),
+                text("NO"),
+                text("NO"),
+                text("YES"),
+            ]
+        })
+        .collect();
+    Ok(relation_with(
+        alias,
+        "information_schema.table_constraints",
+        columns,
+        rows,
+    ))
+}
+
+fn information_schema_key_column_usage(
+    rt: &dyn ReadTransaction,
+    alias: Option<&str>,
+) -> Result<Relation> {
+    let columns = &[
+        ("constraint_catalog", ColumnType::Text),
+        ("constraint_schema", ColumnType::Text),
+        ("constraint_name", ColumnType::Text),
+        ("table_catalog", ColumnType::Text),
+        ("table_schema", ColumnType::Text),
+        ("table_name", ColumnType::Text),
+        ("column_name", ColumnType::Text),
+        ("ordinal_position", ColumnType::BigInt),
+        ("position_in_unique_constraint", ColumnType::BigInt),
+    ];
+    let mut rows = Vec::new();
+    for constraint in virtual_constraints(rt)? {
+        if constraint.kind != 'p' && constraint.kind != 'u' {
+            continue;
+        }
+        for (index, column) in constraint.columns.iter().enumerate() {
+            rows.push(vec![
+                text("main"),
+                text("main"),
+                text(&constraint.name),
+                text("main"),
+                text("main"),
+                text(&constraint.table),
+                text(column),
+                integer(index as i64 + 1),
+                Value::Null,
+            ]);
+        }
+    }
+    Ok(relation_with(
+        alias,
+        "information_schema.key_column_usage",
+        columns,
+        rows,
+    ))
+}
+
+fn pg_tables(rt: &dyn ReadTransaction, alias: Option<&str>, name: &str) -> Result<Relation> {
+    let columns = &[
+        ("schemaname", ColumnType::Text),
+        ("tablename", ColumnType::Text),
+        ("tableowner", ColumnType::Text),
+        ("hasindexes", ColumnType::Boolean),
+    ];
+    let mut rows = Vec::new();
+    for table in catalog::list_tables(rt)? {
+        let has_indexes = !catalog::list_indexes(rt, Some(&table.name))?.is_empty();
+        rows.push(vec![
+            text("main"),
+            text(table.name),
+            text("dayudb"),
+            boolean(has_indexes),
+        ]);
+    }
+    Ok(relation_with(alias, name, columns, rows))
+}

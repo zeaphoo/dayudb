@@ -3,10 +3,11 @@
 纯 Rust 编写的单机关系型数据库。目标能力对标 PostgreSQL，部分企业特性参考 Oracle；
 提供**嵌入式库**与**独立服务端**两种形态，共用同一套内核。
 
-> 当前状态：M4 服务端（协议兼容收尾中）。已完成 pgwire v3 启动、简单/扩展查询、
-> SCRAM-SHA-256、Describe 元数据、文本/二进制格式码、portal 分批与错误恢复；
-> TLS、`COPY`、完整 `pg_catalog`/`information_schema`、`LISTEN/NOTIFY`、SQL 游标与
-> `pg_regress` 仍待完成（见 `PLAN.md` 与 `openspec/`）。
+> 当前状态：M4 服务端（协议与元数据兼容收尾中）。已完成 pgwire v3 启动、简单/扩展查询、
+> SCRAM-SHA-256、Describe 元数据、文本/二进制格式码、portal 分批、错误恢复，以及
+> `pg_catalog`/`information_schema` 只读兼容视图与 psql `\d`/`\dt`/`\di`/`\dv`/`\dn`/`\l`/`\df`；
+> TLS、`COPY`、`LISTEN/NOTIFY`、SQL 游标、取消键与 `pg_regress` 仍待完成
+> （见 `PLAN.md` 与 `openspec/`）。
 
 ## 能力（M4）
 
@@ -27,13 +28,14 @@
 - 服务端：`dayudb-server`，pgwire v3 启动、trust 或 SCRAM-SHA-256 认证、简单查询、扩展查询
   （Parse/Bind/Describe/Execute/Sync/Close）、Describe 列元数据、文本/二进制格式码、
   portal `max_rows` 分批与 `PortalSuspended`、扩展查询错误后 Sync 恢复、SQLSTATE 错误、I/T/E 事务状态；
-  提供 `version()`、`current_database()`、`current_schema()`、`pg_backend_pid()` 与 `pg_catalog.pg_tables` 基础视图。
+  提供 `pg_catalog`（`pg_class`/`pg_attribute`/`pg_index`/`pg_constraint`/`pg_database`/`pg_proc` 等）
+  与 `information_schema`（`tables`/`columns`/`schemata`/`views`/`sequences` 等）只读兼容视图，
+  psql `\d`/`\dt`/`\di`/`\dv`/`\dn`/`\l`/`\df` 可用。
 - 索引：复合索引、`ASC`/`DESC`、唯一索引、规则化索引选择。
 - 事务：`READ COMMITTED`（默认）、`REPEATABLE READ`、行级锁、死锁检测（`40P01`）、锁超时（`55P03`）。
 - 接口：Rust 嵌入式 API；`dayudb` CLI（REPL + `-c` 非交互）。
 
-M4 尚未完成：TLS、`COPY`、完整 `pg_catalog`/`information_schema` 兼容视图、
-psql `\d`/`\dt`、`LISTEN/NOTIFY`、SQL 游标、取消键、`pg_regress` 与外部驱动矩阵、
+M4 尚未完成：TLS、`COPY`、`LISTEN/NOTIFY`、SQL 游标、取消键、`pg_regress` 与外部驱动矩阵、
 连接池；窗口函数/CTE/外键/物化视图仍待后续；复制与分布式仍不做。
 
 ## 构建与测试
