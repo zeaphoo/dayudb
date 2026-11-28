@@ -96,16 +96,20 @@ pub enum Statement {
         table: String,
         columns: Option<Vec<String>>,
         rows: Vec<Vec<Expr>>,
+        on_conflict: Option<OnConflict>,
+        returning: Vec<SelectItem>,
     },
     Select(Query),
     Update {
         table: String,
         assignments: Vec<(String, Expr)>,
         filter: Option<Expr>,
+        returning: Vec<SelectItem>,
     },
     Delete {
         table: String,
         filter: Option<Expr>,
+        returning: Vec<SelectItem>,
     },
     Begin {
         isolation: Option<Isolation>,
@@ -182,6 +186,19 @@ pub enum Statement {
 pub enum FetchDirection {
     Forward,
     Backward,
+}
+
+/// `INSERT ... ON CONFLICT ...`
+#[derive(Debug, Clone)]
+pub enum OnConflict {
+    Nothing {
+        columns: Vec<String>,
+    },
+    Update {
+        columns: Vec<String>,
+        assignments: Vec<(String, Expr)>,
+        filter: Option<Expr>,
+    },
 }
 
 #[derive(Debug, Clone)]

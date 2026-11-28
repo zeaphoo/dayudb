@@ -56,6 +56,8 @@ PostgreSQL 17 客户端工具与 dayudb `dayudb-server`。
   不支持 `ALTER POLICY`、`leakproof`、安全屏障视图。外键级联等完整性维护路径不施加策略
   （与 PostgreSQL 的 RI 触发器行为一致）。
 - 未实现 M5 的触发器、存储过程、物化视图、分区等。
+- `RETURNING` 与 `ON CONFLICT DO NOTHING/DO UPDATE` 已支持；不支持 `MERGE`、
+  `ON CONFLICT ON CONSTRAINT`、`RETURNING OLD/NEW`。
 - 权限只支持表级 `GRANT/REVOKE`：不支持列级权限、`WITH GRANT OPTION`、`GRANT role TO role`、
   `ON ALL TABLES IN SCHEMA`（均返回 `0A000`）；视图按调用者对基表的权限检查，
   比 PostgreSQL 的「视图属主」语义更严格。

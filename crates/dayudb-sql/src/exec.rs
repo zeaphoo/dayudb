@@ -14,7 +14,8 @@ use regex::Regex;
 
 use crate::ast::{
     AlterTableAction, BinOp, CheckDef, ColumnDef, Expr, ForeignDef, FromItem, IndexColumnDef,
-    JoinKind, OrderBy, Query, QueryBody, Select, SelectItem, SetOp, Statement, UnOp, UniqueDef,
+    JoinKind, OnConflict, OrderBy, Query, QueryBody, Select, SelectItem, SetOp, Statement, UnOp,
+    UniqueDef,
 };
 use crate::value::{add_interval, coerce_numeric, parse_interval};
 use crate::{ColumnInfo, Error, QueryResult, Result, Value};
@@ -2205,13 +2206,37 @@ pub(crate) fn execute_mutation(
             table,
             columns,
             rows,
-        } => insert(tx, ctx, &table, columns.as_deref(), &rows, params),
+            on_conflict,
+            returning,
+        } => insert(
+            tx,
+            ctx,
+            &table,
+            columns.as_deref(),
+            &rows,
+            on_conflict.as_ref(),
+            &returning,
+            params,
+        ),
         Statement::Update {
             table,
             assignments,
             filter,
-        } => update(tx, ctx, &table, &assignments, filter.as_ref(), params),
-        Statement::Delete { table, filter } => delete(tx, ctx, &table, filter.as_ref(), params),
+            returning,
+        } => update(
+            tx,
+            ctx,
+            &table,
+            &assignments,
+            filter.as_ref(),
+            &returning,
+            params,
+        ),
+        Statement::Delete {
+            table,
+            filter,
+            returning,
+        } => delete(tx, ctx, &table, filter.as_ref(), &returning, params),
         Statement::Analyze { table } => analyze(tx, table.as_deref()),
         _ => Err(Error::internal("statement is not a mutation")),
     }
@@ -2692,12 +2717,15 @@ fn decode_default(table: &Table, index: usize) -> Result<Option<Expr>> {
         .transpose()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert(
     tx: &mut dyn WriteTransaction,
     ctx: &mut ExecContext,
     table_name: &str,
     columns: Option<&[String]>,
     rows: &[Vec<Expr>],
+    on_conflict: Option<&OnConflict>,
+    returning: &[SelectItem],
     params: &[Value],
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
@@ -2707,6 +2735,8 @@ fn insert(
     tx.lock(&table_lock_key(table_name), false)?;
 
     let insert_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Insert, true)?;
+    let mut result_columns: Vec<ColumnInfo> = Vec::new();
+    let mut result_rows: Vec<Vec<Value>> = Vec::new();
     let targets: Vec<usize> = match columns {
         Some(names) => {
             let mut seen = std::collections::HashSet::new();
@@ -2785,14 +2815,108 @@ fn insert(
         evaluate_checks(&table, &checks, &values, ctx, params)?;
 
         let key = row_key(&table, &values)?;
-        if tx.get(&key)?.is_some() {
-            return Err(Error::sql(
-                "23505",
-                format!(
-                    "duplicate key value violates unique constraint \"{}_pkey\"",
-                    table.name
-                ),
-            ));
+        let conflict = if tx.get(&key)?.is_some() {
+            let bytes = tx.get(&key)?.expect("checked above");
+            Some((key.clone(), decode_stored_row(&table, &bytes)?))
+        } else {
+            find_unique_conflict(tx.as_read(), &table, &indexes, &values)?
+        };
+        if let Some((existing_key, existing_row)) = conflict {
+            match on_conflict {
+                None => {
+                    return Err(Error::sql(
+                        "23505",
+                        format!(
+                            "duplicate key value violates unique constraint \"{}_pkey\"",
+                            table.name
+                        ),
+                    ))
+                }
+                Some(OnConflict::Nothing { .. }) => continue,
+                Some(OnConflict::Update {
+                    assignments,
+                    filter,
+                    ..
+                }) => {
+                    let mut columns: Vec<ColumnMeta> = table
+                        .columns
+                        .iter()
+                        .map(|column| ColumnMeta {
+                            qualifier: Some(table.name.clone()),
+                            name: column.name.clone(),
+                            ty: column.ty,
+                        })
+                        .collect();
+                    let mut env_row = existing_row.clone();
+                    for column in &table.columns {
+                        columns.push(ColumnMeta {
+                            qualifier: Some("excluded".into()),
+                            name: column.name.clone(),
+                            ty: column.ty,
+                        });
+                        let index = table.column(&column.name).expect("column exists").0;
+                        env_row.push(values[index].clone());
+                    }
+                    let env = Env {
+                        columns: &columns,
+                        row: &env_row,
+                        outer: None,
+                    };
+                    if let Some(filter) = filter {
+                        if eval(filter, &env, ctx, params)?.truth() != Some(true) {
+                            continue;
+                        }
+                    }
+                    let mut updated = existing_row.clone();
+                    for (name, expression) in assignments {
+                        let (index, column) = table.column(name).ok_or_else(|| {
+                            Error::sql(
+                                "42703",
+                                format!(
+                                    "column \"{name}\" of relation \"{}\" does not exist",
+                                    table.name
+                                ),
+                            )
+                        })?;
+                        updated[index] =
+                            coerce(eval(expression, &env, ctx, params)?, column.ty, name)?;
+                    }
+                    if let Some(policy) = insert_policy.as_ref() {
+                        if !policy_allows(
+                            policy,
+                            &columns[..table.columns.len()],
+                            &updated,
+                            ctx,
+                            params,
+                        )? {
+                            return Err(policy_violation(&table.name, "INSERT"));
+                        }
+                    }
+                    update_child_row(
+                        tx,
+                        ctx,
+                        &table,
+                        &existing_key,
+                        &existing_row,
+                        updated.clone(),
+                        0,
+                        params,
+                    )?;
+                    if !returning.is_empty() {
+                        push_returning(
+                            &mut result_rows,
+                            &mut result_columns,
+                            &table,
+                            returning,
+                            &updated,
+                            ctx,
+                            params,
+                        )?;
+                    }
+                    affected += 1;
+                    continue;
+                }
+            }
         }
         if let Some(policy) = insert_policy.as_ref() {
             let columns = table_columns(&table);
@@ -2805,20 +2929,34 @@ fn insert(
         check_outgoing_foreign_keys(tx.as_read(), &table, &values)?;
         tx.set(&key, &encode_stored_row(&values))?;
         write_index_entries(tx, &indexes, &table, &values, &extract_pk(&table, &key)?)?;
+        if !returning.is_empty() {
+            push_returning(
+                &mut result_rows,
+                &mut result_columns,
+                &table,
+                returning,
+                &values,
+                ctx,
+                params,
+            )?;
+        }
         affected += 1;
     }
     Ok(QueryResult {
+        columns: result_columns,
+        rows: result_rows,
         affected,
-        ..QueryResult::default()
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update(
     tx: &mut dyn WriteTransaction,
     ctx: &mut ExecContext,
     table_name: &str,
     assignments: &[(String, Expr)],
     filter: Option<&Expr>,
+    returning: &[SelectItem],
     params: &[Value],
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
@@ -2849,6 +2987,8 @@ fn update(
     let using_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Update, false)?;
     let check_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Update, true)?;
     let policy_columns = table_columns(&table);
+    let mut result_columns: Vec<ColumnInfo> = Vec::new();
+    let mut result_rows: Vec<Vec<Value>> = Vec::new();
     let mut affected = 0;
     for (key, row) in scan_rows(tx.as_read(), &table)? {
         let columns = table
@@ -2930,11 +3070,23 @@ fn update(
             0,
             params,
         )?;
+        if !returning.is_empty() {
+            push_returning(
+                &mut result_rows,
+                &mut result_columns,
+                &table,
+                returning,
+                &values,
+                ctx,
+                params,
+            )?;
+        }
         affected += 1;
     }
     Ok(QueryResult {
+        columns: result_columns,
+        rows: result_rows,
         affected,
-        ..QueryResult::default()
     })
 }
 
@@ -2943,6 +3095,7 @@ fn delete(
     ctx: &mut ExecContext,
     table_name: &str,
     filter: Option<&Expr>,
+    returning: &[SelectItem],
     params: &[Value],
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
@@ -2950,6 +3103,8 @@ fn delete(
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
     let delete_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Delete, false)?;
     let policy_columns = table_columns(&table);
+    let mut result_columns: Vec<ColumnInfo> = Vec::new();
+    let mut result_rows: Vec<Vec<Value>> = Vec::new();
     tx.lock(&table_lock_key(table_name), false)?;
     let mut affected = 0;
     for (key, row) in scan_rows(tx.as_read(), &table)? {
@@ -2982,12 +3137,120 @@ fn delete(
         let pk = extract_pk(&table, &key)?;
         delete_index_entries(tx, &indexes, &table, &row, &pk)?;
         tx.delete(&key)?;
+        if !returning.is_empty() {
+            push_returning(
+                &mut result_rows,
+                &mut result_columns,
+                &table,
+                returning,
+                &row,
+                ctx,
+                params,
+            )?;
+        }
         affected += 1;
     }
     Ok(QueryResult {
+        columns: result_columns,
+        rows: result_rows,
         affected,
-        ..QueryResult::default()
     })
+}
+
+fn returning_columns(
+    table: &Table,
+    items: &[SelectItem],
+    params: &[Value],
+) -> Result<Vec<ColumnInfo>> {
+    let columns = table_columns(table);
+    let mut result = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Star => {
+                for column in &columns {
+                    result.push(ColumnInfo {
+                        name: column.name.clone(),
+                        ty: column.ty,
+                    });
+                }
+            }
+            SelectItem::Expr(expression, alias) => {
+                let name = alias.clone().unwrap_or_else(|| match expression {
+                    Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
+                    _ => "?column?".into(),
+                });
+                result.push(ColumnInfo {
+                    name,
+                    ty: static_type(expression, &columns, params)?,
+                });
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn push_returning(
+    rows: &mut Vec<Vec<Value>>,
+    columns: &mut Vec<ColumnInfo>,
+    table: &Table,
+    items: &[SelectItem],
+    row: &[Value],
+    ctx: &mut ExecContext,
+    params: &[Value],
+) -> Result<()> {
+    if columns.is_empty() {
+        *columns = returning_columns(table, items, params)?;
+    }
+    let meta = table_columns(table);
+    let env = Env {
+        columns: &meta,
+        row,
+        outer: None,
+    };
+    let mut values = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Star => values.extend_from_slice(row),
+            SelectItem::Expr(expression, _) => values.push(eval(expression, &env, ctx, params)?),
+        }
+    }
+    rows.push(values);
+    Ok(())
+}
+
+/// 查找与 `values` 冲突的唯一约束/唯一索引行（不含主键，主键由调用方先行判断）。
+fn find_unique_conflict(
+    tx: &dyn ReadTransaction,
+    table: &Table,
+    indexes: &[Index],
+    values: &[Value],
+) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
+    for (_, indices) in table.unique_column_groups() {
+        if indices.iter().any(|index| values[*index].is_null()) {
+            continue;
+        }
+        for (key, row) in scan_rows(tx, table)? {
+            if indices
+                .iter()
+                .all(|index| row[*index].compare(&values[*index]) == Some(Ordering::Equal))
+            {
+                return Ok(Some((key, row)));
+            }
+        }
+    }
+    for index in indexes.iter().filter(|index| index.unique) {
+        if values_contain_null(index, values, table)? {
+            continue;
+        }
+        let encoded = encode_index_values(index, table, values)?;
+        if let Some((_, pk)) = first_index_entry(tx, index, &encoded)? {
+            let key = catalog::row_key(&table.name, &pk);
+            if let Some(bytes) = tx.get(&key)? {
+                return Ok(Some((key, decode_stored_row(table, &bytes)?)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------

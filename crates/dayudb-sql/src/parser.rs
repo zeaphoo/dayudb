@@ -1493,10 +1493,14 @@ impl Parser<'_> {
         };
         if self.eat_word("default") {
             self.expect_word("values")?;
+            let on_conflict = self.parse_on_conflict()?;
+            let returning = self.parse_returning()?;
             return Ok(Statement::Insert {
                 table,
                 columns,
                 rows: vec![Vec::new()],
+                on_conflict,
+                returning,
             });
         }
         self.expect_word("values")?;
@@ -1518,10 +1522,14 @@ impl Parser<'_> {
                 break;
             }
         }
+        let on_conflict = self.parse_on_conflict()?;
+        let returning = self.parse_returning()?;
         Ok(Statement::Insert {
             table,
             columns,
             rows,
+            on_conflict,
+            returning,
         })
     }
 
@@ -1853,10 +1861,12 @@ impl Parser<'_> {
         } else {
             None
         };
+        let returning = self.parse_returning()?;
         Ok(Statement::Update {
             table,
             assignments,
             filter,
+            returning,
         })
     }
 
@@ -1868,7 +1878,73 @@ impl Parser<'_> {
         } else {
             None
         };
-        Ok(Statement::Delete { table, filter })
+        let returning = self.parse_returning()?;
+        Ok(Statement::Delete {
+            table,
+            filter,
+            returning,
+        })
+    }
+
+    fn parse_returning(&mut self) -> Result<Vec<SelectItem>> {
+        if !self.eat_word("returning") {
+            return Ok(Vec::new());
+        }
+        let mut items = Vec::new();
+        loop {
+            if self.eat_symbol("*") {
+                items.push(SelectItem::Star);
+            } else {
+                let expression = self.parse_expr()?;
+                let alias = if self.eat_word("as") {
+                    Some(self.ident()?)
+                } else {
+                    None
+                };
+                items.push(SelectItem::Expr(expression, alias));
+            }
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    fn parse_on_conflict(&mut self) -> Result<Option<OnConflict>> {
+        if !self.eat_word("on") {
+            return Ok(None);
+        }
+        self.expect_word("conflict")?;
+        let columns = if matches!(self.peek(), TokenKind::Symbol("(")) {
+            self.parse_column_list()?
+        } else {
+            Vec::new()
+        };
+        self.expect_word("do")?;
+        if self.eat_word("nothing") {
+            return Ok(Some(OnConflict::Nothing { columns }));
+        }
+        self.expect_word("update")?;
+        self.expect_word("set")?;
+        let mut assignments = Vec::new();
+        loop {
+            let column = self.ident()?;
+            self.expect_symbol("=")?;
+            assignments.push((column, self.parse_expr()?));
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        let filter = if self.eat_word("where") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Some(OnConflict::Update {
+            columns,
+            assignments,
+            filter,
+        }))
     }
 
     fn parse_integer_literal(&mut self) -> Result<u64> {
