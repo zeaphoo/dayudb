@@ -1736,6 +1736,21 @@ fn cast(value: Value, ty: ColumnType) -> Result<Value> {
             other if other.is_null() => Value::Null,
             other => Value::Jsonb(crate::value::to_jsonb(other)?),
         },
+        ColumnType::Uuid => match &value {
+            Value::Uuid(text) => Value::Uuid(text.clone()),
+            Value::Text(text) => Value::Uuid(crate::value::parse_uuid(text)?),
+            Value::Bytea(bytes) if bytes.len() == 16 => {
+                let mut text = String::with_capacity(36);
+                for (index, byte) in bytes.iter().enumerate() {
+                    if matches!(index, 4 | 6 | 8 | 10) {
+                        text.push('-');
+                    }
+                    text.push_str(&format!("{byte:02x}"));
+                }
+                Value::Uuid(text)
+            }
+            other => return Err(unsupported_cast(other, ty)),
+        },
     };
     Ok(result)
 }
@@ -1769,6 +1784,7 @@ fn static_type(
             Value::Interval { .. } => ColumnType::Interval,
             Value::Bytea(_) => ColumnType::Bytea,
             Value::Jsonb(_) => ColumnType::Jsonb,
+            Value::Uuid(_) => ColumnType::Uuid,
             Value::Null | Value::Text(_) => ColumnType::Text,
         }),
         Expr::Param(index) => Ok(params
@@ -2542,6 +2558,16 @@ pub(crate) fn execute_mutation(
         Statement::DropMaterializedView { name, if_exists } => {
             drop_materialized_view(tx, ctx, &name, if_exists)
         }
+        Statement::CreateEnum { name, labels } => create_enum_type(tx, ctx, name, labels),
+        Statement::DropType { name, if_exists } => drop_named_type(tx, ctx, &name, if_exists),
+        Statement::CreateDomain {
+            name,
+            base,
+            not_null,
+            default,
+            checks,
+        } => create_domain_type(tx, ctx, name, base, not_null, default, checks),
+        Statement::DropDomain { name, if_exists } => drop_domain_type(tx, ctx, &name, if_exists),
         Statement::CreateFunction {
             name,
             args,
@@ -2597,6 +2623,56 @@ pub(crate) fn execute_mutation(
 }
 
 // 以下函数从 M1 延续，签名增加 ctx 以支持 DEFAULT 中的 nextval。
+
+/// 解析列声明的类型：内建类型原样返回，ENUM/DOMAIN 解析成基类型 + 约束。
+struct ResolvedColumn {
+    ty: ColumnType,
+    type_ref: Option<String>,
+    default: Option<String>,
+    not_null: bool,
+    checks: Vec<String>,
+}
+
+fn resolve_column_type(tx: &dyn ReadTransaction, column: &ColumnDef) -> Result<ResolvedColumn> {
+    let Some(type_name) = &column.type_name else {
+        return Ok(ResolvedColumn {
+            ty: column.ty,
+            type_ref: None,
+            default: column.default.clone(),
+            not_null: column.not_null,
+            checks: Vec::new(),
+        });
+    };
+    if let Some(value) = catalog::get_enum(tx, type_name)? {
+        let _ = value;
+        return Ok(ResolvedColumn {
+            ty: ColumnType::Text,
+            type_ref: Some(format!("e:{type_name}")),
+            default: column.default.clone(),
+            not_null: column.not_null,
+            checks: Vec::new(),
+        });
+    }
+    if let Some(domain) = catalog::get_domain(tx, type_name)? {
+        // 域的 CHECK 用 `VALUE` 指代被约束的值，这里重写成列名。
+        let checks = domain
+            .checks
+            .iter()
+            .map(|check| rewrite_identifiers(check, "value", &column.name))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(ResolvedColumn {
+            ty: domain.base,
+            type_ref: Some(format!("d:{type_name}")),
+            default: column.default.clone().or(domain.default.clone()),
+            not_null: column.not_null || domain.not_null,
+            checks,
+        });
+    }
+    Err(Error::sql(
+        "42704",
+        format!("type \"{type_name}\" does not exist"),
+    ))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn create_table(
@@ -2714,17 +2790,38 @@ fn create_table(
         }
     }
 
+    let mut resolved = Vec::with_capacity(columns.len());
+    for column in &columns {
+        let resolved_column = resolve_column_type(tx.as_read(), column)?;
+        for (index, expression) in resolved_column.checks.iter().enumerate() {
+            checks.push(CheckConstraint {
+                name: format!("{}_{}_domain_check{}", name, column.name, index),
+                expression: expression.clone(),
+            });
+        }
+        resolved.push((
+            column.clone(),
+            resolved_column.ty,
+            resolved_column.type_ref,
+            resolved_column.default,
+            resolved_column.not_null,
+        ));
+    }
+
     let mut table = Table {
         name,
-        columns: columns
+        columns: resolved
             .into_iter()
-            .map(|column| catalog::Column {
-                name: column.name,
-                ty: column.ty,
-                not_null: column.not_null || column.primary,
-                default: column.default,
-                generated: column.generated,
-            })
+            .map(
+                |(column, ty, type_ref, default, not_null)| catalog::Column {
+                    name: column.name,
+                    ty,
+                    not_null: not_null || column.primary,
+                    default,
+                    generated: column.generated,
+                    type_ref,
+                },
+            )
             .collect(),
         primary_key,
         unique_constraints,
@@ -2984,6 +3081,7 @@ fn key_part(value: &Value) -> Result<KeyPart<'_>> {
         } => KeyPart::Interval(*months, *days, *micros),
         Value::Bytea(value) => KeyPart::Bytes(value),
         Value::Jsonb(value) => KeyPart::OwnedText(value.to_canonical()),
+        Value::Uuid(value) => KeyPart::Text(value),
         Value::Null => KeyPart::Null,
     })
 }
@@ -3071,6 +3169,10 @@ fn coerce(value: Value, ty: ColumnType, column: &str) -> Result<Value> {
         },
         (Value::Bytea(value), ColumnType::Bytea) => Value::Bytea(value),
         (Value::Jsonb(value), ColumnType::Jsonb) => Value::Jsonb(value),
+        (Value::Uuid(value), ColumnType::Uuid) => Value::Uuid(value),
+        (value @ Value::Text(_), ColumnType::Uuid) => {
+            Value::Uuid(crate::value::parse_uuid(&value.format())?)
+        }
         (value @ Value::Text(_), ColumnType::Jsonb) => {
             Value::Jsonb(crate::json::Json::parse(&value.format())?)
         }
@@ -3230,6 +3332,7 @@ fn insert(
                 &column.name,
             )?;
         }
+        validate_enum_values(tx.as_read(), &table, &values)?;
         validate_row(&table, &values)?;
         evaluate_checks(&table, &checks, &values, ctx, params)?;
 
@@ -3507,6 +3610,7 @@ fn update(
         )? {
             continue;
         }
+        validate_enum_values(tx.as_read(), &table, &values)?;
         validate_row(&table, &values)?;
         evaluate_checks(&table, &checks, &values, ctx, params)?;
         if let Some(policy) = check_policy.as_ref() {
@@ -4377,6 +4481,173 @@ fn drop_policy(
     table.policies.remove(position);
     catalog::put_table(tx, &table)?;
     Ok(QueryResult::empty())
+}
+
+// ---------------------------------------------------------------------------
+// ENUM / DOMAIN
+// ---------------------------------------------------------------------------
+
+fn create_enum_type(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: String,
+    labels: Vec<String>,
+) -> Result<QueryResult> {
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to create type"));
+    }
+    if labels.is_empty() {
+        return Err(Error::sql(
+            "42601",
+            "enum type must have at least one label",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for label in &labels {
+        if !seen.insert(label.clone()) {
+            return Err(Error::sql(
+                "42710",
+                format!("enum label \"{label}\" is duplicated"),
+            ));
+        }
+    }
+    if catalog::get_enum(tx.as_read(), &name)?.is_some()
+        || catalog::get_domain(tx.as_read(), &name)?.is_some()
+    {
+        return Err(Error::sql(
+            "42710",
+            format!("type \"{name}\" already exists"),
+        ));
+    }
+    catalog::create_enum(tx, &catalog::EnumType { name, labels })?;
+    Ok(QueryResult::empty())
+}
+
+fn create_domain_type(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: String,
+    base: ColumnType,
+    not_null: bool,
+    default: Option<String>,
+    checks: Vec<String>,
+) -> Result<QueryResult> {
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to create domain"));
+    }
+    for check in &checks {
+        crate::parser::parse_expression(check)?;
+    }
+    if let Some(expression) = &default {
+        crate::parser::parse_expression(expression)?;
+    }
+    if catalog::get_enum(tx.as_read(), &name)?.is_some()
+        || catalog::get_domain(tx.as_read(), &name)?.is_some()
+    {
+        return Err(Error::sql(
+            "42710",
+            format!("type \"{name}\" already exists"),
+        ));
+    }
+    catalog::create_domain(
+        tx,
+        &catalog::DomainType {
+            name,
+            base,
+            not_null,
+            default,
+            checks,
+        },
+    )?;
+    Ok(QueryResult::empty())
+}
+
+/// 命名类型是否仍被列引用（DROP 前检查）。
+fn named_type_in_use(tx: &dyn ReadTransaction, reference: &str) -> Result<Option<String>> {
+    for table in catalog::list_tables(tx)? {
+        for column in &table.columns {
+            if column.type_ref.as_deref() == Some(reference) {
+                return Ok(Some(format!("{}.{}", table.name, column.name)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn drop_named_type(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    if_exists: bool,
+) -> Result<QueryResult> {
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to drop type"));
+    }
+    let reference = format!("e:{name}");
+    if let Some(usage) = named_type_in_use(tx.as_read(), &reference)? {
+        return Err(Error::sql(
+            "2BP01",
+            format!("cannot drop type \"{name}\" because column {usage} depends on it"),
+        ));
+    }
+    if !catalog::drop_enum(tx, name)? && !if_exists {
+        return Err(Error::sql(
+            "42704",
+            format!("type \"{name}\" does not exist"),
+        ));
+    }
+    Ok(QueryResult::empty())
+}
+
+fn drop_domain_type(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    if_exists: bool,
+) -> Result<QueryResult> {
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to drop domain"));
+    }
+    let reference = format!("d:{name}");
+    if let Some(usage) = named_type_in_use(tx.as_read(), &reference)? {
+        return Err(Error::sql(
+            "2BP01",
+            format!("cannot drop domain \"{name}\" because column {usage} depends on it"),
+        ));
+    }
+    if !catalog::drop_domain(tx, name)? && !if_exists {
+        return Err(Error::sql(
+            "42704",
+            format!("domain \"{name}\" does not exist"),
+        ));
+    }
+    Ok(QueryResult::empty())
+}
+
+/// 校验 ENUM 列取值是否属于标签集合。
+fn validate_enum_values(tx: &dyn ReadTransaction, table: &Table, values: &[Value]) -> Result<()> {
+    for (index, column) in table.columns.iter().enumerate() {
+        let Some(reference) = column.type_ref.as_deref() else {
+            continue;
+        };
+        let Some(name) = reference.strip_prefix("e:") else {
+            continue;
+        };
+        if values[index].is_null() {
+            continue;
+        }
+        let Some(value) = catalog::get_enum(tx, name)? else {
+            continue;
+        };
+        let text = values[index].format();
+        if !value.labels.iter().any(|label| label == &text) {
+            return Err(Error::sql(
+                "22P02",
+                format!("invalid input value for enum {}: \"{}\"", value.name, text),
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -5931,6 +6202,7 @@ fn update_child_row(
     depth: usize,
     params: &[Value],
 ) -> Result<()> {
+    validate_enum_values(tx.as_read(), table, &new_row)?;
     validate_row(table, &new_row)?;
     let checks = load_checks(table)?;
     evaluate_checks(table, &checks, &new_row, ctx, params)?;
@@ -6289,6 +6561,23 @@ fn add_column(
         ));
     }
 
+    let resolved = resolve_column_type(tx.as_read(), &def)?;
+    for (index, expression) in resolved.checks.iter().enumerate() {
+        table.checks.push(CheckConstraint {
+            name: format!("{}_{}_domain_check{}", table.name, def.name, index),
+            expression: expression.clone(),
+        });
+    }
+    let def = ColumnDef {
+        ty: resolved.ty,
+        default: resolved.default.clone(),
+        not_null: resolved.not_null,
+        ..def
+    };
+    let def = ColumnDef {
+        type_name: None,
+        ..def
+    };
     let rows = scan_rows(tx.as_read(), &table)?;
     if def.not_null && def.default.is_none() && !rows.is_empty() {
         return Err(Error::sql(
@@ -6329,6 +6618,7 @@ fn add_column(
         not_null: def.not_null,
         default: def.default,
         generated: def.generated,
+        type_ref: resolved.type_ref,
     });
     catalog::put_table(tx, &table)?;
     catalog::delete_stats(tx, &table.name)?;

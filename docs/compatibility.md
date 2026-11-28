@@ -62,7 +62,9 @@ PostgreSQL 17 客户端工具与 dayudb `dayudb-server`。
 - `ANALYZE` 使用固定步长采样并保存 MCV/等深直方图；不支持扩展统计对象、`EXPLAIN (BUFFERS)`。
 - `JSONB` 已支持规范化文本、`->`/`->>`/`@>`/`?` 与常用函数；不支持 `#>`/`#>>`（依赖 `text[]`）、
   `jsonb_set`/`jsonb_insert`、`jsonpath`、GIN 路径索引。
-- 未实现 M5 的分区表、`UUID`/`ARRAY`/`ENUM`/`DOMAIN`。
+- `UUID`、`ENUM`、`DOMAIN` 已支持（域约束在 DDL 时折叠，不支持 `ALTER DOMAIN`/`ALTER TYPE`；
+  枚举按文本排序而非标签声明顺序；不支持 `CAST(x AS <enum|domain>)`）。
+- 未实现 M5 的分区表与 `ARRAY`。
 - `RETURNING`、`ON CONFLICT DO NOTHING/DO UPDATE`、`MERGE` 已支持；不支持
   `ON CONFLICT ON CONSTRAINT`、`RETURNING OLD/NEW`、`WHEN MATCHED AND ...`、
   `WHEN NOT MATCHED BY SOURCE`。

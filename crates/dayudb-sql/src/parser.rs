@@ -485,6 +485,53 @@ impl Parser<'_> {
         if self.eat_word("user") {
             return self.parse_create_role(true);
         }
+        if self.eat_word("type") {
+            let name = self.ident()?;
+            self.expect_word("as")?;
+            self.expect_word("enum")?;
+            self.expect_symbol("(")?;
+            let mut labels = Vec::new();
+            loop {
+                match self.next() {
+                    TokenKind::String(label) => labels.push(label),
+                    _ => return Err(Error::at("42601", "expected a string label", self.pos())),
+                }
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+            return Ok(Statement::CreateEnum { name, labels });
+        }
+        if self.eat_word("domain") {
+            let name = self.ident()?;
+            self.eat_word("as");
+            let base = self.parse_type()?;
+            let mut not_null = false;
+            let mut default = None;
+            let mut checks = Vec::new();
+            loop {
+                if self.eat_word("not") {
+                    self.expect_word("null")?;
+                    not_null = true;
+                } else if self.eat_word("default") {
+                    default = Some(self.parse_expression_text()?);
+                } else if self.eat_word("check") {
+                    checks.push(self.parse_parenthesized_expression_text()?);
+                } else if self.eat_word("collate") || self.eat_word("constraint") {
+                    let _ = self.ident()?;
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::CreateDomain {
+                name,
+                base,
+                not_null,
+                default,
+                checks,
+            });
+        }
         if self.eat_word("materialized") {
             self.expect_word("view")?;
             return self.parse_create_materialized_view();
@@ -612,7 +659,7 @@ impl Parser<'_> {
 
     fn parse_column_def(&mut self) -> Result<ColumnDef> {
         let name = self.ident()?;
-        let ty = self.parse_type()?;
+        let (ty, type_name) = self.parse_declared_type()?;
         let mut column = ColumnDef {
             name,
             ty,
@@ -622,6 +669,7 @@ impl Parser<'_> {
             default: None,
             references: None,
             generated: None,
+            type_name,
         };
         loop {
             if self.eat_word("primary") {
@@ -1143,6 +1191,19 @@ impl Parser<'_> {
         })
     }
 
+    /// 已知类型按内建类型解析；未知标识符当成命名类型（ENUM / DOMAIN），由执行阶段解析。
+    fn parse_declared_type(&mut self) -> Result<(ColumnType, Option<String>)> {
+        let word = match self.peek() {
+            TokenKind::Word(word) => word.to_ascii_lowercase(),
+            _ => String::new(),
+        };
+        if word.is_empty() || is_builtin_type(&word) {
+            return Ok((self.parse_type()?, None));
+        }
+        let name = self.ident()?;
+        Ok((ColumnType::Text, Some(name)))
+    }
+
     fn parse_reference_clause(&mut self) -> Result<ReferenceClause> {
         self.expect_word("references")?;
         self.parse_reference_tail()
@@ -1648,6 +1709,7 @@ impl Parser<'_> {
             "interval" => Ok(ColumnType::Interval),
             "bytea" | "blob" => Ok(ColumnType::Bytea),
             "jsonb" | "json" => Ok(ColumnType::Jsonb),
+            "uuid" => Ok(ColumnType::Uuid),
             other => Err(Error::at(
                 "0A000",
                 format!("type `{other}` is not supported"),
@@ -1671,6 +1733,20 @@ impl Parser<'_> {
     }
 
     fn parse_drop(&mut self) -> Result<Statement> {
+        if self.eat_word("type") {
+            let if_exists = self.parse_if_exists()?;
+            return Ok(Statement::DropType {
+                name: self.ident()?,
+                if_exists,
+            });
+        }
+        if self.eat_word("domain") {
+            let if_exists = self.parse_if_exists()?;
+            return Ok(Statement::DropDomain {
+                name: self.ident()?,
+                if_exists,
+            });
+        }
         if self.eat_word("function") {
             let if_exists = self.parse_if_exists()?;
             let name = self.ident()?;
@@ -1685,6 +1761,53 @@ impl Parser<'_> {
                 self.expect_symbol(")")?;
             }
             return Ok(Statement::DropFunction { name, if_exists });
+        }
+        if self.eat_word("type") {
+            let name = self.ident()?;
+            self.expect_word("as")?;
+            self.expect_word("enum")?;
+            self.expect_symbol("(")?;
+            let mut labels = Vec::new();
+            loop {
+                match self.next() {
+                    TokenKind::String(label) => labels.push(label),
+                    _ => return Err(Error::at("42601", "expected a string label", self.pos())),
+                }
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+            return Ok(Statement::CreateEnum { name, labels });
+        }
+        if self.eat_word("domain") {
+            let name = self.ident()?;
+            self.eat_word("as");
+            let base = self.parse_type()?;
+            let mut not_null = false;
+            let mut default = None;
+            let mut checks = Vec::new();
+            loop {
+                if self.eat_word("not") {
+                    self.expect_word("null")?;
+                    not_null = true;
+                } else if self.eat_word("default") {
+                    default = Some(self.parse_expression_text()?);
+                } else if self.eat_word("check") {
+                    checks.push(self.parse_parenthesized_expression_text()?);
+                } else if self.eat_word("collate") || self.eat_word("constraint") {
+                    let _ = self.ident()?;
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::CreateDomain {
+                name,
+                base,
+                not_null,
+                default,
+                checks,
+            });
         }
         if self.eat_word("materialized") {
             self.expect_word("view")?;
@@ -2882,4 +3005,51 @@ fn unescape_string(text: &str) -> String {
         }
     }
     out
+}
+
+/// `parse_type` 认识的关键字集合：其余标识符按命名类型处理。
+fn is_builtin_type(word: &str) -> bool {
+    matches!(
+        word,
+        "bigint"
+            | "int"
+            | "integer"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "smallint"
+            | "double"
+            | "float"
+            | "float8"
+            | "real"
+            | "float4"
+            | "numeric"
+            | "decimal"
+            | "text"
+            | "varchar"
+            | "char"
+            | "string"
+            | "name"
+            | "regclass"
+            | "regtype"
+            | "regproc"
+            | "regnamespace"
+            | "regrole"
+            | "oid"
+            | "xid"
+            | "cid"
+            | "boolean"
+            | "bool"
+            | "date"
+            | "time"
+            | "timestamp"
+            | "datetime"
+            | "timestamptz"
+            | "interval"
+            | "bytea"
+            | "blob"
+            | "json"
+            | "jsonb"
+            | "uuid"
+    )
 }

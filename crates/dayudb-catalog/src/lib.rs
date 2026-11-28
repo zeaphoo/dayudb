@@ -16,6 +16,8 @@ const STATS_TYPE: u8 = 6;
 const ROLE_TYPE: u8 = 7;
 const GRANT_TYPE: u8 = 8;
 const FUNCTION_TYPE: u8 = 9;
+const ENUM_TYPE: u8 = 14;
+const DOMAIN_TYPE: u8 = 15;
 const TRIGGER_TYPE: u8 = 10;
 const MATERIALIZED_TYPE: u8 = 11;
 const CHANGE_TYPE: u8 = 12;
@@ -44,6 +46,8 @@ pub enum Error {
     RoleNotFound(String),
     #[error("function already exists: {0}")]
     FunctionExists(String),
+    #[error("type already exists: {0}")]
+    TypeExists(String),
     #[error("trigger already exists: {0}")]
     TriggerExists(String),
     #[error("materialized view already exists: {0}")]
@@ -72,6 +76,7 @@ pub enum ColumnType {
     Interval,
     Bytea,
     Jsonb,
+    Uuid,
 }
 
 impl ColumnType {
@@ -90,6 +95,7 @@ impl ColumnType {
             ColumnType::Interval => "INTERVAL".into(),
             ColumnType::Bytea => "BYTEA".into(),
             ColumnType::Jsonb => "JSONB".into(),
+            ColumnType::Uuid => "UUID".into(),
         }
     }
 
@@ -107,6 +113,7 @@ impl ColumnType {
             ColumnType::Interval => 10,
             ColumnType::Bytea => 11,
             ColumnType::Jsonb => 12,
+            ColumnType::Uuid => 13,
         }
     }
 
@@ -127,6 +134,7 @@ impl ColumnType {
             10 => Ok(ColumnType::Interval),
             11 => Ok(ColumnType::Bytea),
             12 => Ok(ColumnType::Jsonb),
+            13 => Ok(ColumnType::Uuid),
             other => Err(Error::Corrupted(format!("unknown column type {other}"))),
         }
     }
@@ -140,6 +148,8 @@ pub struct Column {
     pub default: Option<String>,
     /// `GENERATED ALWAYS AS (expr) STORED`；有值时不允许显式写入。
     pub generated: Option<String>,
+    /// 命名类型引用：`e:<enum>` 或 `d:<domain>`，用于校验与元数据展示。
+    pub type_ref: Option<String>,
 }
 
 impl Column {
@@ -152,6 +162,7 @@ impl Column {
             not_null,
             default,
             generated: None,
+            type_ref: None,
         }
     }
 }
@@ -477,6 +488,21 @@ impl Grant {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumType {
+    pub name: String,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainType {
+    pub name: String,
+    pub base: ColumnType,
+    pub not_null: bool,
+    pub default: Option<String>,
+    pub checks: Vec<String>,
+}
+
 /// 用户定义函数（SQL 或 PL/pgSQL 子集）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
@@ -648,6 +674,20 @@ pub fn trigger_prefix(table: &str) -> Vec<u8> {
 #[must_use]
 pub fn trigger_key(table: &str, name: &str) -> Vec<u8> {
     let mut key = trigger_prefix(table);
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+#[must_use]
+pub fn enum_key(name: &str) -> Vec<u8> {
+    let mut key = meta_prefix("en");
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+#[must_use]
+pub fn domain_key(name: &str) -> Vec<u8> {
+    let mut key = meta_prefix("dm");
     key.extend_from_slice(name.as_bytes());
     key
 }
@@ -1103,6 +1143,17 @@ fn encode_table(table: &Table) -> Vec<u8> {
         payload.extend_from_slice(&(index as u16).to_be_bytes());
         push_str(&mut payload, expression);
     }
+    let named: Vec<(usize, &str)> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| column.type_ref.as_deref().map(|name| (index, name)))
+        .collect();
+    payload.extend_from_slice(&(named.len() as u16).to_be_bytes());
+    for (index, name) in named {
+        payload.extend_from_slice(&(index as u16).to_be_bytes());
+        push_str(&mut payload, name);
+    }
     payload.push(u8::from(table.row_security));
     payload.push(u8::from(table.force_row_security));
     payload.extend_from_slice(&(table.policies.len() as u16).to_be_bytes());
@@ -1124,11 +1175,11 @@ fn encode_table(table: &Table) -> Vec<u8> {
             }
         }
     }
-    encode_revisioned(TABLE_TYPE, 7, &payload)
+    encode_revisioned(TABLE_TYPE, 8, &payload)
 }
 
 fn decode_table(bytes: &[u8]) -> Result<Table> {
-    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 7)
+    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 8)
         .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let name = cursor.string()?;
@@ -1154,6 +1205,7 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
             not_null: flags & 0b01 != 0,
             default: None,
             generated: None,
+            type_ref: None,
         });
     }
     let pk_count = cursor.u16()? as usize;
@@ -1248,6 +1300,17 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
             let expression = cursor.string()?;
             if let Some(column) = columns.get_mut(index) {
                 column.generated = Some(expression);
+            }
+        }
+    }
+
+    if version >= 8 {
+        let count = cursor.u16()? as usize;
+        for _ in 0..count {
+            let index = cursor.u16()? as usize;
+            let name = cursor.string()?;
+            if let Some(column) = columns.get_mut(index) {
+                column.type_ref = Some(name);
             }
         }
     }
@@ -1527,6 +1590,150 @@ fn decode_trigger(bytes: &[u8]) -> Result<Trigger> {
         events,
         when,
         function,
+    })
+}
+
+pub fn create_enum(tx: &mut dyn WriteTransaction, value: &EnumType) -> Result<()> {
+    if get_enum(tx, &value.name)?.is_some() {
+        return Err(Error::TypeExists(value.name.clone()));
+    }
+    tx.set(&enum_key(&value.name), &encode_enum(value))?;
+    Ok(())
+}
+
+pub fn get_enum(tx: &dyn ReadTransaction, name: &str) -> Result<Option<EnumType>> {
+    let Some(bytes) = tx.get(&enum_key(name))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_enum(&bytes)?))
+}
+
+pub fn list_enums(tx: &dyn ReadTransaction) -> Result<Vec<EnumType>> {
+    let mut values = Vec::new();
+    for pair in tx.scan_prefix(&meta_prefix("en"))? {
+        let (_, bytes) = pair?;
+        values.push(decode_enum(&bytes)?);
+    }
+    Ok(values)
+}
+
+pub fn drop_enum(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
+    if get_enum(tx, name)?.is_none() {
+        return Ok(false);
+    }
+    tx.delete(&enum_key(name))?;
+    Ok(true)
+}
+
+pub fn create_domain(tx: &mut dyn WriteTransaction, value: &DomainType) -> Result<()> {
+    if get_domain(tx, &value.name)?.is_some() {
+        return Err(Error::TypeExists(value.name.clone()));
+    }
+    tx.set(&domain_key(&value.name), &encode_domain(value))?;
+    Ok(())
+}
+
+pub fn get_domain(tx: &dyn ReadTransaction, name: &str) -> Result<Option<DomainType>> {
+    let Some(bytes) = tx.get(&domain_key(name))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_domain(&bytes)?))
+}
+
+pub fn list_domains(tx: &dyn ReadTransaction) -> Result<Vec<DomainType>> {
+    let mut values = Vec::new();
+    for pair in tx.scan_prefix(&meta_prefix("dm"))? {
+        let (_, bytes) = pair?;
+        values.push(decode_domain(&bytes)?);
+    }
+    Ok(values)
+}
+
+pub fn drop_domain(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
+    if get_domain(tx, name)?.is_none() {
+        return Ok(false);
+    }
+    tx.delete(&domain_key(name))?;
+    Ok(true)
+}
+
+fn encode_enum(value: &EnumType) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &value.name);
+    payload.extend_from_slice(&(value.labels.len() as u16).to_be_bytes());
+    for label in &value.labels {
+        push_str(&mut payload, label);
+    }
+    encode_revisioned(ENUM_TYPE, 1, &payload)
+}
+
+fn decode_enum(bytes: &[u8]) -> Result<EnumType> {
+    let payload = decode_revisioned_version(bytes, ENUM_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let name = cursor.string()?;
+    let count = cursor.u16()? as usize;
+    let mut labels = Vec::with_capacity(count);
+    for _ in 0..count {
+        labels.push(cursor.string()?);
+    }
+    Ok(EnumType { name, labels })
+}
+
+fn encode_domain(value: &DomainType) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &value.name);
+    payload.push(value.base.tag());
+    if let ColumnType::Numeric { precision, scale } = value.base {
+        payload.push(precision);
+        payload.push(scale);
+    }
+    payload.push(u8::from(value.not_null));
+    match &value.default {
+        Some(text) => {
+            payload.push(1);
+            push_str(&mut payload, text);
+        }
+        None => payload.push(0),
+    }
+    payload.extend_from_slice(&(value.checks.len() as u16).to_be_bytes());
+    for check in &value.checks {
+        push_str(&mut payload, check);
+    }
+    encode_revisioned(DOMAIN_TYPE, 1, &payload)
+}
+
+fn decode_domain(bytes: &[u8]) -> Result<DomainType> {
+    let payload = decode_revisioned_version(bytes, DOMAIN_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let name = cursor.string()?;
+    let base = match ColumnType::from_tag(cursor.u8()?)? {
+        ColumnType::Numeric { .. } => ColumnType::Numeric {
+            precision: cursor.u8()?,
+            scale: cursor.u8()?,
+        },
+        other => other,
+    };
+    let not_null = cursor.u8()? != 0;
+    let default = if cursor.u8()? == 0 {
+        None
+    } else {
+        Some(cursor.string()?)
+    };
+    let count = cursor.u16()? as usize;
+    let mut checks = Vec::with_capacity(count);
+    for _ in 0..count {
+        checks.push(cursor.string()?);
+    }
+    Ok(DomainType {
+        name,
+        base,
+        not_null,
+        default,
+        checks,
     })
 }
 
@@ -2039,6 +2246,7 @@ mod tests {
                     not_null: true,
                     default: None,
                     generated: None,
+                    type_ref: None,
                 },
                 Column {
                     name: "name".into(),
@@ -2046,6 +2254,7 @@ mod tests {
                     not_null: true,
                     default: None,
                     generated: None,
+                    type_ref: None,
                 },
                 Column {
                     name: "amount".into(),
@@ -2056,6 +2265,7 @@ mod tests {
                     not_null: false,
                     default: Some("0".into()),
                     generated: None,
+                    type_ref: None,
                 },
             ],
             primary_key: vec!["id".into()],

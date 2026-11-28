@@ -79,6 +79,7 @@ impl Error {
             Error::Catalog(CatalogError::FunctionExists(_)) => "42723",
             Error::Catalog(CatalogError::TriggerExists(_)) => "42710",
             Error::Catalog(CatalogError::MaterializedViewExists(_)) => "42P07",
+            Error::Catalog(CatalogError::TypeExists(_)) => "42710",
             Error::Catalog(CatalogError::Corrupted(_)) => "XX000",
             Error::Catalog(CatalogError::Storage(error)) => storage_sqlstate(error),
             Error::Catalog(CatalogError::Encoding(_)) => "XX000",

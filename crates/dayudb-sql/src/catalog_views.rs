@@ -89,7 +89,7 @@ pub(crate) fn relation(
         "pg_am" => Some(pg_am(alias)),
         "pg_attribute" => Some(pg_attribute(rt, alias)?),
         "pg_attrdef" => Some(pg_attrdef(rt, alias)?),
-        "pg_type" => Some(pg_type(alias)),
+        "pg_type" => Some(pg_type(rt, alias)?),
         "pg_collation" => Some(pg_collation(alias)),
         "pg_index" => Some(pg_index(rt, alias)?),
         "pg_constraint" => Some(pg_constraint(rt, alias)?),
@@ -110,7 +110,7 @@ pub(crate) fn relation(
         "pg_tablespace" => Some(pg_tablespace(alias)),
         "pg_sequence" => Some(pg_sequence(alias)),
         "pg_description" => Some(pg_description(alias)),
-        "pg_enum" => Some(pg_enum(alias)),
+        "pg_enum" => Some(pg_enum(rt, alias)?),
         "pg_shdescription" => Some(pg_shdescription(alias)),
         "pg_tables" => Some(pg_tables(rt, alias, name)?),
         "information_schema.tables" | "tables" => Some(information_schema_tables(rt, alias)?),
@@ -201,6 +201,13 @@ fn relation_with(
     }
 }
 
+/// `e:<enum>` / `d:<domain>` → 裸类型名。
+pub(crate) fn named_type_name(reference: &str) -> &str {
+    reference
+        .split_once(':')
+        .map_or(reference, |(_, name)| name)
+}
+
 pub(crate) fn type_oid(ty: ColumnType) -> i64 {
     i64::from(match ty {
         ColumnType::BigInt => 20,
@@ -215,6 +222,7 @@ pub(crate) fn type_oid(ty: ColumnType) -> i64 {
         ColumnType::Interval => 1186,
         ColumnType::Bytea => 17,
         ColumnType::Jsonb => 3802,
+        ColumnType::Uuid => 2950,
     })
 }
 
@@ -232,6 +240,7 @@ pub(crate) fn type_name(ty: ColumnType) -> &'static str {
         ColumnType::Interval => "interval",
         ColumnType::Bytea => "bytea",
         ColumnType::Jsonb => "jsonb",
+        ColumnType::Uuid => "uuid",
     }
 }
 
@@ -239,6 +248,7 @@ pub(crate) fn type_size(ty: ColumnType) -> i64 {
     match ty {
         ColumnType::BigInt | ColumnType::Double => 8,
         ColumnType::Numeric { .. } | ColumnType::Text | ColumnType::Bytea | ColumnType::Jsonb => -1,
+        ColumnType::Uuid => 16,
         ColumnType::Boolean => 1,
         ColumnType::Date => 4,
         ColumnType::Time | ColumnType::Timestamp | ColumnType::TimestampTz => 8,
@@ -949,14 +959,26 @@ fn pg_sequence(alias: Option<&str>) -> Relation {
     relation_with(alias, "pg_sequence", columns, Vec::new())
 }
 
-fn pg_enum(alias: Option<&str>) -> Relation {
+fn pg_enum(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
     let columns = &[
         ("oid", ColumnType::BigInt),
         ("enumtypid", ColumnType::BigInt),
         ("enumsortorder", ColumnType::Double),
         ("enumlabel", ColumnType::Text),
     ];
-    relation_with(alias, "pg_enum", columns, Vec::new())
+    let mut rows = Vec::new();
+    for value in catalog::list_enums(rt)? {
+        let type_oid = object_oid("type", &value.name);
+        for (index, label) in value.labels.iter().enumerate() {
+            rows.push(vec![
+                integer(object_oid("enum", &format!("{}:{}", value.name, label))),
+                integer(type_oid),
+                float(index as f64 + 1.0),
+                text(label),
+            ]);
+        }
+    }
+    Ok(relation_with(alias, "pg_enum", columns, rows))
 }
 
 fn pg_description(alias: Option<&str>) -> Relation {
@@ -1252,9 +1274,16 @@ fn pg_attribute(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relatio
             rows.push(vec![
                 integer(relid),
                 text(&column.name),
-                integer(type_oid(column.ty)),
+                integer(column.type_ref.as_deref().map_or_else(
+                    || type_oid(column.ty),
+                    |reference| object_oid("type", named_type_name(reference)),
+                )),
                 integer(-1),
-                integer(type_size(column.ty)),
+                integer(if column.type_ref.is_some() {
+                    -1
+                } else {
+                    type_size(column.ty)
+                }),
                 integer(index as i64 + 1),
                 integer(0),
                 integer(-1),
@@ -1344,7 +1373,7 @@ fn pg_attrdef(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation>
     Ok(relation_with(alias, "pg_attrdef", columns, rows))
 }
 
-fn pg_type(alias: Option<&str>) -> Relation {
+fn pg_type(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
     let columns = &[
         ("oid", ColumnType::BigInt),
         ("typname", ColumnType::Text),
@@ -1398,7 +1427,7 @@ fn pg_type(alias: Option<&str>) -> Relation {
         (2205, "regclass", 4, true, "N"),
         (2206, "regtype", 4, true, "N"),
     ];
-    let rows = types
+    let mut rows: Vec<Vec<Value>> = types
         .iter()
         .map(|(oid, name, len, byval, category)| {
             vec![
@@ -1436,7 +1465,81 @@ fn pg_type(alias: Option<&str>) -> Relation {
             ]
         })
         .collect();
-    relation_with(alias, "pg_type", columns, rows)
+    for value in catalog::list_enums(rt)? {
+        rows.push(vec![
+            integer(object_oid("type", &value.name)),
+            text(value.name),
+            integer(MAIN_NAMESPACE),
+            integer(OWNER_OID),
+            integer(-1),
+            boolean(false),
+            text("e"),
+            text("E"),
+            boolean(false),
+            boolean(true),
+            text(","),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            text("i"),
+            text("p"),
+            boolean(false),
+            integer(0),
+            integer(-1),
+            integer(0),
+            integer(0),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]);
+    }
+    for domain in catalog::list_domains(rt)? {
+        rows.push(vec![
+            integer(object_oid("type", &domain.name)),
+            text(domain.name),
+            integer(MAIN_NAMESPACE),
+            integer(OWNER_OID),
+            integer(-1),
+            boolean(false),
+            text("d"),
+            text("N"),
+            boolean(false),
+            boolean(true),
+            text(","),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            integer(0),
+            text("i"),
+            text("p"),
+            boolean(domain.not_null),
+            integer(type_oid(domain.base)),
+            integer(-1),
+            integer(0),
+            integer(0),
+            domain
+                .default
+                .as_ref()
+                .map(|value| text(value.clone()))
+                .unwrap_or(Value::Null),
+            Value::Null,
+            Value::Null,
+        ]);
+    }
+    Ok(relation_with(alias, "pg_type", columns, rows))
 }
 
 fn pg_collation(alias: Option<&str>) -> Relation {
@@ -1469,6 +1572,7 @@ fn udt_name(ty: ColumnType) -> &'static str {
         ColumnType::Interval => "interval",
         ColumnType::Bytea => "bytea",
         ColumnType::Jsonb => "jsonb",
+        ColumnType::Uuid => "uuid",
     }
 }
 
@@ -1583,6 +1687,7 @@ fn information_schema_columns(rt: &dyn ReadTransaction, alias: Option<&str>) -> 
                 &column.name,
                 index + 1,
                 column.ty,
+                column.type_ref.as_deref().map(named_type_name),
                 column.not_null,
                 column.default.as_deref(),
                 "YES",
@@ -1596,6 +1701,7 @@ fn information_schema_columns(rt: &dyn ReadTransaction, alias: Option<&str>) -> 
                 column,
                 index + 1,
                 ColumnType::Text,
+                None,
                 false,
                 None,
                 "YES",
@@ -1616,6 +1722,7 @@ fn information_schema_column_row(
     column: &str,
     position: usize,
     ty: ColumnType,
+    named_type: Option<&str>,
     not_null: bool,
     default: Option<&str>,
     updatable: &str,
@@ -1656,7 +1763,7 @@ fn information_schema_column_row(
         Value::Null,
         Value::Null,
         text("main"),
-        text(udt_name(ty)),
+        text(named_type.map_or_else(|| udt_name(ty), |name| name)),
         Value::Null,
         Value::Null,
         Value::Null,

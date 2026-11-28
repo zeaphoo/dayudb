@@ -47,6 +47,38 @@ pub fn dump(database: &Database) -> BackupResult<String> {
         out.push_str(&statement);
     }
 
+    for value in catalog::list_enums(&*read)? {
+        let labels = value
+            .labels
+            .iter()
+            .map(|label| format!("'{}'", label.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "CREATE TYPE {} AS ENUM ({labels});",
+            quote_ident(&value.name)
+        );
+    }
+    for domain in catalog::list_domains(&*read)? {
+        let mut statement = format!(
+            "CREATE DOMAIN {} AS {}",
+            quote_ident(&domain.name),
+            domain.base.name()
+        );
+        if domain.not_null {
+            statement.push_str(" NOT NULL");
+        }
+        if let Some(default) = &domain.default {
+            let _ = write!(statement, " DEFAULT {default}");
+        }
+        for check in &domain.checks {
+            let _ = write!(statement, " CHECK ({check})");
+        }
+        statement.push_str(";\n");
+        out.push_str(&statement);
+    }
+
     let sequences = catalog::list_sequences(&*read)?;
     for sequence in &sequences {
         let mut statement = format!(
@@ -284,7 +316,11 @@ fn is_transaction_control(statement: &str) -> bool {
 fn create_table_statement(table: &catalog::Table) -> String {
     let mut columns = Vec::new();
     for column in &table.columns {
-        let mut text = format!("{} {}", quote_ident(&column.name), column.ty.name());
+        let type_text = column
+            .type_ref
+            .as_deref()
+            .map_or_else(|| column.ty.name(), crate::quote_type_name);
+        let mut text = format!("{} {type_text}", quote_ident(&column.name));
         if column.not_null {
             text.push_str(" NOT NULL");
         }

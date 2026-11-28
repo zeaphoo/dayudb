@@ -11,6 +11,15 @@ use dayudb_storage::{Durability, Engine, EngineOptions};
 use dayudb_storage_fjall::FjallEngine;
 
 pub use backup::{apply_changes, changes, current_csn, dump, restore, BackupError};
+
+/// `e:<enum>` / `d:<domain>` → 用于 SQL 的类型名。
+#[must_use]
+pub fn quote_type_name(reference: &str) -> String {
+    reference
+        .split_once(':')
+        .map_or(reference, |(_, name)| name)
+        .to_string()
+}
 pub use dayudb_catalog::{ChangeEntry, ColumnType};
 pub use dayudb_sql::value::{
     parse_bytea, parse_date, parse_interval, parse_numeric, parse_time, parse_timestamp,

@@ -14,7 +14,7 @@
 ## 能力（M4）
 
 - 存储：Fjall（纯 Rust LSM），revisioned 磁盘格式，目录独占锁，`kill -9` 后已提交事务可恢复。
-- 类型：`JSONB`（规范化文本、`->`/`->>`/`@>`/`?`、常用 json 函数）、`BIGINT`、`DOUBLE PRECISION`、`NUMERIC(p,s)`、`TEXT`、`BOOLEAN`、`DATE`、`TIME`、
+- 类型：`UUID`、`ENUM`（`CREATE TYPE ... AS ENUM`）、`DOMAIN`（`CREATE DOMAIN`）、`JSONB`（规范化文本、`->`/`->>`/`@>`/`?`、常用 json 函数）、`BIGINT`、`DOUBLE PRECISION`、`NUMERIC(p,s)`、`TEXT`、`BOOLEAN`、`DATE`、`TIME`、
   `TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL`、`BYTEA`、`NULL`；`CAST` 与三值逻辑。
 - `MERGE INTO ... USING ... ON ... WHEN MATCHED THEN UPDATE / WHEN NOT MATCHED THEN INSERT`。
 - 生成列：`GENERATED ALWAYS AS (expr) STORED`，写入时自动计算、显式写入返回 `428C9`。

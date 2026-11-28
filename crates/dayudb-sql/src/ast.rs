@@ -57,6 +57,25 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
+    CreateEnum {
+        name: String,
+        labels: Vec<String>,
+    },
+    DropType {
+        name: String,
+        if_exists: bool,
+    },
+    CreateDomain {
+        name: String,
+        base: ColumnType,
+        not_null: bool,
+        default: Option<String>,
+        checks: Vec<String>,
+    },
+    DropDomain {
+        name: String,
+        if_exists: bool,
+    },
     CreateFunction {
         name: String,
         args: Vec<(String, ColumnType)>,
@@ -410,6 +429,8 @@ pub struct ColumnDef {
     pub primary: bool,
     pub default: Option<String>,
     pub references: Option<ReferenceClause>,
+    /// 命名类型（ENUM / DOMAIN）；由执行阶段解析成基类型。
+    pub type_name: Option<String>,
     /// `GENERATED ALWAYS AS (expr) STORED`
     pub generated: Option<String>,
 }

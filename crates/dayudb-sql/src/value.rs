@@ -25,6 +25,7 @@ pub enum Value {
     Interval { months: i32, days: i32, micros: i64 },
     Bytea(Vec<u8>),
     Jsonb(Json),
+    Uuid(String),
 }
 
 impl Value {
@@ -44,6 +45,7 @@ impl Value {
             Value::Interval { .. } => "INTERVAL",
             Value::Bytea(_) => "BYTEA",
             Value::Jsonb(_) => "JSONB",
+            Value::Uuid(_) => "UUID",
         }
     }
 
@@ -66,6 +68,7 @@ impl Value {
             Value::Interval { .. } => ColumnType::Interval,
             Value::Bytea(_) => ColumnType::Bytea,
             Value::Jsonb(_) => ColumnType::Jsonb,
+            Value::Uuid(_) => ColumnType::Uuid,
         }
     }
 
@@ -139,6 +142,10 @@ impl Value {
                 out.push(12);
                 out.extend_from_slice(value.to_canonical().as_bytes());
             }
+            Value::Uuid(value) => {
+                out.push(13);
+                out.extend_from_slice(value.as_bytes());
+            }
         }
         Some(out)
     }
@@ -160,6 +167,7 @@ impl Value {
             ColumnType::Interval => 10,
             ColumnType::Bytea => 11,
             ColumnType::Jsonb => 12,
+            ColumnType::Uuid => 13,
         };
         if tag != expected {
             return Err(Error::internal(format!(
@@ -213,6 +221,11 @@ impl Value {
                     .map_err(|_| Error::internal("jsonb cell is not valid UTF-8"))?;
                 Json::parse(text).map(Value::Jsonb)
             }
+            ColumnType::Uuid => {
+                let text = std::str::from_utf8(payload)
+                    .map_err(|_| Error::internal("uuid cell is not valid UTF-8"))?;
+                Ok(Value::Uuid(text.to_string()))
+            }
             _ => Err(Error::internal(format!(
                 "row cell length mismatch for {}",
                 ty.name()
@@ -235,6 +248,7 @@ impl Value {
             (Value::TimestampTz(a), Value::TimestampTz(b)) => Some(a.cmp(b)),
             (Value::Bytea(a), Value::Bytea(b)) => Some(a.cmp(b)),
             (Value::Jsonb(a), Value::Jsonb(b)) => Some(a.cmp(b)),
+            (Value::Uuid(a), Value::Uuid(b)) => Some(a.cmp(b)),
             (Value::Interval { .. }, Value::Interval { .. }) => None,
             _ => {
                 let (a, b) = (numeric_value(self)?, numeric_value(other)?);
@@ -279,8 +293,30 @@ impl Value {
             } => format_interval(*months, *days, *micros),
             Value::Bytea(bytes) => format_bytea(bytes),
             Value::Jsonb(value) => value.to_canonical(),
+            Value::Uuid(value) => value.clone(),
         }
     }
+}
+
+/// 解析并规范化 UUID：接受带/不带连字符的十六进制，统一输出小写 36 字符形式。
+pub fn parse_uuid(text: &str) -> Result<String> {
+    let trimmed = text.trim();
+    let compact: String = trimmed.chars().filter(|ch| *ch != '-').collect();
+    if compact.len() != 32 || !compact.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(Error::sql(
+            "22P02",
+            format!("invalid input syntax for type uuid: \"{text}\""),
+        ));
+    }
+    let lower = compact.to_ascii_lowercase();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &lower[0..8],
+        &lower[8..12],
+        &lower[12..16],
+        &lower[16..20],
+        &lower[20..32]
+    ))
 }
 
 /// `CAST(value AS JSONB)`：文本按 JSON 解析，其它类型转成对应的 JSON 标量。
@@ -296,6 +332,7 @@ pub fn to_jsonb(value: &Value) -> Result<Json> {
         ),
         Value::Numeric(number) => Json::Number(number.clone()),
         Value::Text(text) => Json::String(text.clone()),
+        Value::Uuid(text) => Json::String(text.clone()),
         other => Json::String(other.format()),
     })
 }
