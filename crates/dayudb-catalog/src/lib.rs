@@ -133,6 +133,76 @@ pub struct CheckConstraint {
     pub expression: String,
 }
 
+/// 外键的引用动作；与 PostgreSQL 的 `confdeltype`/`confupdtype` 单字符标签一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferentialAction {
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl ReferentialAction {
+    #[must_use]
+    pub fn tag(self) -> char {
+        match self {
+            ReferentialAction::NoAction => 'a',
+            ReferentialAction::Restrict => 'r',
+            ReferentialAction::Cascade => 'c',
+            ReferentialAction::SetNull => 'n',
+            ReferentialAction::SetDefault => 'd',
+        }
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            ReferentialAction::NoAction => "NO ACTION",
+            ReferentialAction::Restrict => "RESTRICT",
+            ReferentialAction::Cascade => "CASCADE",
+            ReferentialAction::SetNull => "SET NULL",
+            ReferentialAction::SetDefault => "SET DEFAULT",
+        }
+    }
+
+    fn from_tag(tag: char) -> Result<Self> {
+        Ok(match tag {
+            'a' => ReferentialAction::NoAction,
+            'r' => ReferentialAction::Restrict,
+            'c' => ReferentialAction::Cascade,
+            'n' => ReferentialAction::SetNull,
+            'd' => ReferentialAction::SetDefault,
+            other => {
+                return Err(Error::Corrupted(format!(
+                    "unknown referential action {other}"
+                )))
+            }
+        })
+    }
+
+    /// 违反引用关系时的 SQLSTATE。
+    #[must_use]
+    pub fn is_blocking(self) -> bool {
+        matches!(
+            self,
+            ReferentialAction::NoAction | ReferentialAction::Restrict
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub name: String,
+    /// 子表（本表）列，顺序与 `referenced_columns` 一一对应。
+    pub columns: Vec<String>,
+    pub referenced_table: String,
+    /// 父表列；`CREATE TABLE` 中省略时由建表逻辑展开为父表主键。
+    pub referenced_columns: Vec<String>,
+    pub on_delete: ReferentialAction,
+    pub on_update: ReferentialAction,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     pub name: String,
@@ -140,6 +210,7 @@ pub struct Table {
     pub primary_key: Vec<String>,
     pub unique_constraints: Vec<UniqueConstraint>,
     pub checks: Vec<CheckConstraint>,
+    pub foreign_keys: Vec<ForeignKey>,
 }
 
 impl Table {
@@ -157,6 +228,22 @@ impl Table {
             .iter()
             .filter_map(|name| self.column(name).map(|(index, _)| index))
             .collect()
+    }
+
+    /// 列组是否构成主键或某个唯一约束（外键引用列必须满足）。
+    #[must_use]
+    pub fn is_unique_column_set(&self, columns: &[String]) -> bool {
+        let same = |candidate: &[String]| {
+            candidate.len() == columns.len()
+                && columns
+                    .iter()
+                    .all(|column| candidate.iter().any(|item| item == column))
+        };
+        same(&self.primary_key)
+            || self
+                .unique_constraints
+                .iter()
+                .any(|constraint| same(&constraint.columns))
     }
 
     /// 主键约束的默认名称，与 PostgreSQL 一致（`{table}_pkey`）。
@@ -506,11 +593,26 @@ fn encode_table(table: &Table) -> Vec<u8> {
         payload.extend_from_slice(&(index as u16).to_be_bytes());
         push_str(&mut payload, expression);
     }
-    encode_revisioned(TABLE_TYPE, 3, &payload)
+    payload.extend_from_slice(&(table.foreign_keys.len() as u16).to_be_bytes());
+    for foreign_key in &table.foreign_keys {
+        push_str(&mut payload, &foreign_key.name);
+        payload.extend_from_slice(&(foreign_key.columns.len() as u16).to_be_bytes());
+        for column in &foreign_key.columns {
+            push_str(&mut payload, column);
+        }
+        push_str(&mut payload, &foreign_key.referenced_table);
+        payload.extend_from_slice(&(foreign_key.referenced_columns.len() as u16).to_be_bytes());
+        for column in &foreign_key.referenced_columns {
+            push_str(&mut payload, column);
+        }
+        payload.push(foreign_key.on_delete.tag() as u8);
+        payload.push(foreign_key.on_update.tag() as u8);
+    }
+    encode_revisioned(TABLE_TYPE, 4, &payload)
 }
 
 fn decode_table(bytes: &[u8]) -> Result<Table> {
-    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 3)
+    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 4)
         .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let name = cursor.string()?;
@@ -587,12 +689,42 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
         }
     }
 
+    let mut foreign_keys = Vec::new();
+    if version >= 4 {
+        let count = cursor.u16()? as usize;
+        for _ in 0..count {
+            let name = cursor.string()?;
+            let column_count = cursor.u16()? as usize;
+            let mut fk_columns = Vec::with_capacity(column_count);
+            for _ in 0..column_count {
+                fk_columns.push(cursor.string()?);
+            }
+            let referenced_table = cursor.string()?;
+            let ref_count = cursor.u16()? as usize;
+            let mut referenced_columns = Vec::with_capacity(ref_count);
+            for _ in 0..ref_count {
+                referenced_columns.push(cursor.string()?);
+            }
+            let on_delete = ReferentialAction::from_tag(cursor.u8()? as char)?;
+            let on_update = ReferentialAction::from_tag(cursor.u8()? as char)?;
+            foreign_keys.push(ForeignKey {
+                name,
+                columns: fk_columns,
+                referenced_table,
+                referenced_columns,
+                on_delete,
+                on_update,
+            });
+        }
+    }
+
     Ok(Table {
         name,
         columns,
         primary_key,
         unique_constraints,
         checks,
+        foreign_keys,
     })
 }
 
@@ -886,6 +1018,14 @@ mod tests {
             checks: vec![CheckConstraint {
                 name: "users_amount_check".into(),
                 expression: "amount >= 0".into(),
+            }],
+            foreign_keys: vec![ForeignKey {
+                name: "users_team_fkey".into(),
+                columns: vec!["id".into()],
+                referenced_table: "teams".into(),
+                referenced_columns: vec!["id".into()],
+                on_delete: ReferentialAction::Cascade,
+                on_update: ReferentialAction::NoAction,
             }],
         }
     }

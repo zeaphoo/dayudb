@@ -4,16 +4,16 @@ use std::sync::{Arc, Mutex};
 
 use bigdecimal::{BigDecimal, ToPrimitive, Zero};
 use dayudb_catalog::{
-    self as catalog, CheckConstraint, ColumnType, Index, IndexColumn as CatalogIndexColumn,
-    Sequence, Table, UniqueConstraint, View,
+    self as catalog, CheckConstraint, ColumnType, ForeignKey, Index,
+    IndexColumn as CatalogIndexColumn, ReferentialAction, Sequence, Table, UniqueConstraint, View,
 };
 use dayudb_encoding::{decode_revisioned, encode_key, encode_revisioned, encode_row, KeyPart};
 use dayudb_storage::{Engine, ReadTransaction, WriteTransaction};
 use regex::Regex;
 
 use crate::ast::{
-    AlterTableAction, BinOp, CheckDef, ColumnDef, Expr, FromItem, IndexColumnDef, JoinKind,
-    OrderBy, Query, QueryBody, Select, SelectItem, SetOp, Statement, UnOp, UniqueDef,
+    AlterTableAction, BinOp, CheckDef, ColumnDef, Expr, ForeignDef, FromItem, IndexColumnDef,
+    JoinKind, OrderBy, Query, QueryBody, Select, SelectItem, SetOp, Statement, UnOp, UniqueDef,
 };
 use crate::value::{add_interval, coerce_numeric, parse_interval};
 use crate::{ColumnInfo, Error, QueryResult, Result, Value};
@@ -961,6 +961,27 @@ fn eval_function(
                         "CHECK ({})",
                         constraint.expression.as_deref().unwrap_or_default()
                     ),
+                    'f' => {
+                        let mut definition = format!(
+                            "FOREIGN KEY ({}) REFERENCES {} ({})",
+                            constraint.columns.join(", "),
+                            constraint.referenced_table.as_deref().unwrap_or_default(),
+                            constraint.referenced_columns.join(", ")
+                        );
+                        if constraint.on_delete != 'a' {
+                            definition.push_str(&format!(
+                                " ON DELETE {}",
+                                referential_name(constraint.on_delete)
+                            ));
+                        }
+                        if constraint.on_update != 'a' {
+                            definition.push_str(&format!(
+                                " ON UPDATE {}",
+                                referential_name(constraint.on_update)
+                            ));
+                        }
+                        definition
+                    }
                     _ => String::new(),
                 })
                 .unwrap_or_default();
@@ -2053,6 +2074,7 @@ pub(crate) fn execute_mutation(
             primary_key,
             unique_constraints,
             checks,
+            foreign_keys,
             if_not_exists,
         } => create_table(
             tx,
@@ -2061,9 +2083,14 @@ pub(crate) fn execute_mutation(
             primary_key,
             unique_constraints,
             checks,
+            foreign_keys,
             if_not_exists,
         ),
-        Statement::DropTable { name, if_exists } => drop_table(tx, &name, if_exists),
+        Statement::DropTable {
+            name,
+            if_exists,
+            cascade,
+        } => drop_table(tx, &name, if_exists, cascade),
         Statement::Truncate { tables } => truncate(tx, &tables),
         Statement::AlterTable { table, action } => alter_table(tx, ctx, &table, action, params),
         Statement::CreateIndex {
@@ -2109,6 +2136,7 @@ pub(crate) fn execute_mutation(
 
 // 以下函数从 M1 延续，签名增加 ctx 以支持 DEFAULT 中的 nextval。
 
+#[allow(clippy::too_many_arguments)]
 fn create_table(
     tx: &mut dyn WriteTransaction,
     name: String,
@@ -2116,6 +2144,7 @@ fn create_table(
     primary_key: Vec<String>,
     unique_defs: Vec<UniqueDef>,
     check_defs: Vec<CheckDef>,
+    foreign_defs: Vec<ForeignDef>,
     if_not_exists: bool,
 ) -> Result<QueryResult> {
     if catalog::get_table(tx.as_read(), &name)?.is_some()
@@ -2195,7 +2224,19 @@ fn create_table(
         });
     }
 
-    let table = Table {
+    // 列级 `REFERENCES` 等价于只含该列的表级外键。
+    let mut foreign_defs = foreign_defs;
+    for column in &columns {
+        if let Some(reference) = &column.references {
+            foreign_defs.push(ForeignDef {
+                name: None,
+                columns: vec![column.name.clone()],
+                reference: reference.clone(),
+            });
+        }
+    }
+
+    let mut table = Table {
         name,
         columns: columns
             .into_iter()
@@ -2209,7 +2250,9 @@ fn create_table(
         primary_key,
         unique_constraints,
         checks,
+        foreign_keys: Vec::new(),
     };
+    table.foreign_keys = build_foreign_keys(tx.as_read(), &table, foreign_defs)?;
     catalog::create_table(tx, &table)?;
     Ok(QueryResult::empty())
 }
@@ -2651,6 +2694,7 @@ fn insert(
         }
         check_unique_constraints(tx.as_read(), &table, &values, None)?;
         check_unique_indexes(tx.as_read(), &indexes, &table, &values, None)?;
+        check_outgoing_foreign_keys(tx.as_read(), &table, &values)?;
         tx.set(&key, &encode_stored_row(&values))?;
         write_index_entries(tx, &indexes, &table, &values, &extract_pk(&table, &key)?)?;
         affected += 1;
@@ -2743,6 +2787,8 @@ fn update(
             Some((&key, &old_pk)),
         )?;
 
+        check_outgoing_foreign_keys(tx.as_read(), &table, &values)?;
+
         delete_index_entries(tx, &indexes, &table, &row, &old_pk)?;
         if new_key != key {
             tx.delete(&key)?;
@@ -2750,6 +2796,18 @@ fn update(
         let new_pk = extract_pk(&table, &new_key)?;
         tx.set(&new_key, &encode_stored_row(&values))?;
         write_index_entries(tx, &indexes, &table, &values, &new_pk)?;
+        enforce_parent_change(
+            tx,
+            ctx,
+            &table,
+            &row,
+            &ParentChange::Update {
+                old: &row,
+                new: &values,
+            },
+            0,
+            params,
+        )?;
         affected += 1;
     }
     Ok(QueryResult {
@@ -2790,6 +2848,7 @@ fn delete(
             }
         }
         tx.lock(&key, true)?;
+        enforce_parent_change(tx, ctx, &table, &row, &ParentChange::Delete, 0, params)?;
         let pk = extract_pk(&table, &key)?;
         delete_index_entries(tx, &indexes, &table, &row, &pk)?;
         tx.delete(&key)?;
@@ -2997,6 +3056,511 @@ fn drop_index(tx: &mut dyn WriteTransaction, name: &str, if_exists: bool) -> Res
 }
 
 // ---------------------------------------------------------------------------
+// 外键与引用完整性
+// ---------------------------------------------------------------------------
+
+/// 级联深度上限：防止自引用环把栈打穿；超过后返回 `0A000`。
+const FK_DEPTH_LIMIT: usize = 16;
+
+struct ResolvedFk {
+    child_columns: Vec<usize>,
+    parent: Table,
+    parent_names: Vec<String>,
+    parent_columns: Vec<usize>,
+}
+
+enum ParentChange<'a> {
+    Delete,
+    Update { old: &'a [Value], new: &'a [Value] },
+}
+
+fn same_column_set(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len() && left.iter().all(|item| right.contains(item))
+}
+
+/// 校验并规范化外键定义（展开省略的父列、生成约束名）。
+fn build_foreign_keys(
+    tx: &dyn ReadTransaction,
+    table: &Table,
+    defs: Vec<ForeignDef>,
+) -> Result<Vec<ForeignKey>> {
+    let mut foreign_keys: Vec<ForeignKey> = Vec::new();
+    for def in defs {
+        let (columns, reference) = (def.columns, def.reference);
+        if columns.is_empty() {
+            return Err(Error::sql(
+                "42601",
+                "foreign key must have at least one column",
+            ));
+        }
+        for column in &columns {
+            if table.column(column).is_none() {
+                return Err(Error::sql(
+                    "42703",
+                    format!(
+                        "column \"{column}\" referenced in foreign key constraint does not exist"
+                    ),
+                ));
+            }
+        }
+        let mut unique = std::collections::HashSet::new();
+        for column in &columns {
+            if !unique.insert(column.clone()) {
+                return Err(Error::sql(
+                    "42701",
+                    format!("column \"{column}\" appears twice in foreign key constraint"),
+                ));
+            }
+        }
+
+        let parent = if reference.table == table.name {
+            table.clone()
+        } else {
+            catalog::get_table(tx, &reference.table)?.ok_or_else(|| {
+                Error::sql(
+                    "42P01",
+                    format!("relation \"{}\" does not exist", reference.table),
+                )
+            })?
+        };
+        let parent_names = if reference.columns.is_empty() {
+            parent.primary_key.clone()
+        } else {
+            reference.columns.clone()
+        };
+        if parent_names.is_empty() {
+            return Err(Error::sql(
+                "42830",
+                format!(
+                    "there is no primary key for referenced table \"{}\"",
+                    parent.name
+                ),
+            ));
+        }
+        let mut parent_indices = Vec::with_capacity(parent_names.len());
+        for name in &parent_names {
+            let (index, _) = parent.column(name).ok_or_else(|| {
+                Error::sql(
+                    "42703",
+                    format!(
+                        "column \"{name}\" referenced in foreign key constraint does not exist"
+                    ),
+                )
+            })?;
+            parent_indices.push(index);
+        }
+        if parent_names.len() != columns.len() {
+            return Err(Error::sql(
+                "42830",
+                "number of referencing and referenced columns for foreign key disagree",
+            ));
+        }
+        for ((child, parent_name), parent_index) in
+            columns.iter().zip(&parent_names).zip(&parent_indices)
+        {
+            let (_, child_column) = table.column(child).expect("validated above");
+            let parent_type = parent.columns[*parent_index].ty;
+            if child_column.ty != parent_type {
+                return Err(Error::sql(
+                    "42804",
+                    format!(
+                        "foreign key constraint cannot be implemented: column \"{child}\" is of type {} but referenced column \"{parent_name}\" is of type {}",
+                        child_column.ty.name(),
+                        parent_type.name()
+                    ),
+                ));
+            }
+        }
+        if !parent.is_unique_column_set(&parent_names) {
+            return Err(Error::sql(
+                "42830",
+                format!(
+                    "there is no unique constraint matching given keys for referenced table \"{}\"",
+                    parent.name
+                ),
+            ));
+        }
+
+        let name = def
+            .name
+            .unwrap_or_else(|| format!("{}_{}_fkey", table.name, columns.join("_")));
+        if foreign_keys.iter().any(|fk| fk.name == name) {
+            return Err(Error::sql(
+                "42710",
+                format!(
+                    "constraint \"{name}\" of relation \"{}\" already exists",
+                    table.name
+                ),
+            ));
+        }
+        foreign_keys.push(ForeignKey {
+            name,
+            columns,
+            referenced_table: parent.name.clone(),
+            referenced_columns: parent_names,
+            on_delete: reference.on_delete,
+            on_update: reference.on_update,
+        });
+    }
+    Ok(foreign_keys)
+}
+
+fn resolve_foreign_key(
+    tx: &dyn ReadTransaction,
+    table: &Table,
+    fk: &ForeignKey,
+) -> Result<ResolvedFk> {
+    let mut child_columns = Vec::with_capacity(fk.columns.len());
+    for column in &fk.columns {
+        let (index, _) = table.column(column).ok_or_else(|| {
+            Error::sql(
+                "42703",
+                format!(
+                    "column \"{column}\" referenced in foreign key constraint \"{}\" does not exist",
+                    fk.name
+                ),
+            )
+        })?;
+        child_columns.push(index);
+    }
+    let parent = load_table(tx, &fk.referenced_table)?;
+    let parent_names = if fk.referenced_columns.is_empty() {
+        parent.primary_key.clone()
+    } else {
+        fk.referenced_columns.clone()
+    };
+    let mut parent_columns = Vec::with_capacity(parent_names.len());
+    for column in &parent_names {
+        let (index, _) = parent.column(column).ok_or_else(|| {
+            Error::sql(
+                "42703",
+                format!("column \"{column}\" referenced in foreign key constraint does not exist"),
+            )
+        })?;
+        parent_columns.push(index);
+    }
+    Ok(ResolvedFk {
+        child_columns,
+        parent,
+        parent_names,
+        parent_columns,
+    })
+}
+
+/// 校验子行写入：外键任一分量为 NULL 时跳过（`MATCH SIMPLE`）。
+fn check_outgoing_foreign_keys(
+    tx: &dyn ReadTransaction,
+    table: &Table,
+    values: &[Value],
+) -> Result<()> {
+    for fk in &table.foreign_keys {
+        let resolved = resolve_foreign_key(tx, table, fk)?;
+        if resolved
+            .child_columns
+            .iter()
+            .any(|index| values[*index].is_null())
+        {
+            continue;
+        }
+        let child_values: Vec<Value> = resolved
+            .child_columns
+            .iter()
+            .map(|index| values[*index].clone())
+            .collect();
+        if !parent_row_exists(tx, &resolved, &child_values)? {
+            return Err(Error::sql(
+                "23503",
+                format!(
+                    "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
+                    table.name, fk.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parent_row_exists(
+    tx: &dyn ReadTransaction,
+    fk: &ResolvedFk,
+    child_values: &[Value],
+) -> Result<bool> {
+    let parent = &fk.parent;
+    // 快路径：引用列与父表主键等价时直接按主键 key 命中。
+    if same_column_set(&fk.parent_names, &parent.primary_key) {
+        let mut key_values = vec![Value::Null; parent.columns.len()];
+        for (name, value) in fk.parent_names.iter().zip(child_values) {
+            let (index, _) = parent.column(name).expect("resolved above");
+            key_values[index] = value.clone();
+        }
+        let key = row_key(parent, &key_values)?;
+        return Ok(tx.get(&key)?.is_some());
+    }
+    for (_, row) in scan_rows(tx, parent)? {
+        if fk
+            .parent_columns
+            .iter()
+            .zip(child_values)
+            .all(|(index, value)| row[*index].compare(value) == Some(Ordering::Equal))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 父行被删除或更新时，按外键动作处理所有引用它的子行。
+#[allow(clippy::too_many_arguments)]
+fn enforce_parent_change(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    parent: &Table,
+    old_values: &[Value],
+    change: &ParentChange,
+    depth: usize,
+    params: &[Value],
+) -> Result<()> {
+    if depth > FK_DEPTH_LIMIT {
+        return Err(Error::sql("0A000", "foreign key cascade depth exceeded"));
+    }
+    let tables = catalog::list_tables(tx.as_read())?;
+    for child in tables {
+        if child.foreign_keys.is_empty() {
+            continue;
+        }
+        for fk in child.foreign_keys.clone() {
+            if fk.referenced_table != parent.name {
+                continue;
+            }
+            let resolved = resolve_foreign_key(tx.as_read(), &child, &fk)?;
+            let old_ref: Vec<Value> = resolved
+                .parent_columns
+                .iter()
+                .map(|index| old_values[*index].clone())
+                .collect();
+            if old_ref.iter().any(Value::is_null) {
+                continue;
+            }
+            let new_ref: Option<Vec<Value>> = match change {
+                ParentChange::Delete => None,
+                ParentChange::Update { old, new } => {
+                    let old_ref: Vec<Value> = resolved
+                        .parent_columns
+                        .iter()
+                        .map(|index| old[*index].clone())
+                        .collect();
+                    let new_ref: Vec<Value> = resolved
+                        .parent_columns
+                        .iter()
+                        .map(|index| new[*index].clone())
+                        .collect();
+                    if old_ref
+                        .iter()
+                        .zip(&new_ref)
+                        .all(|(left, right)| left.compare(right) == Some(Ordering::Equal))
+                    {
+                        continue;
+                    }
+                    Some(new_ref)
+                }
+            };
+            let action = match change {
+                ParentChange::Delete => fk.on_delete,
+                ParentChange::Update { .. } => fk.on_update,
+            };
+            let matched = matching_child_rows(tx.as_read(), &child, &resolved, &old_ref)?;
+            if matched.is_empty() {
+                continue;
+            }
+            if action.is_blocking() {
+                let operation = match change {
+                    ParentChange::Delete => "delete",
+                    ParentChange::Update { .. } => "update",
+                };
+                return Err(Error::sql(
+                    "23503",
+                    format!(
+                        "{operation} on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
+                        parent.name, fk.name, child.name
+                    ),
+                ));
+            }
+            let deleting = matches!(change, ParentChange::Delete);
+            for (key, row) in matched {
+                if deleting && action == ReferentialAction::Cascade {
+                    delete_child_row(tx, ctx, &child, &key, &row, depth, params)?;
+                    continue;
+                }
+                let mut new_row = row.clone();
+                match action {
+                    ReferentialAction::Cascade => {
+                        let new_ref = new_ref
+                            .as_ref()
+                            .cloned()
+                            .ok_or_else(|| Error::internal("cascade update without new values"))?;
+                        for (index, value) in resolved.child_columns.iter().zip(new_ref) {
+                            new_row[*index] = value;
+                        }
+                    }
+                    ReferentialAction::SetNull => {
+                        for index in &resolved.child_columns {
+                            new_row[*index] = Value::Null;
+                        }
+                    }
+                    ReferentialAction::SetDefault => {
+                        for index in &resolved.child_columns {
+                            new_row[*index] =
+                                column_default(tx.as_read(), ctx, &child, *index, params)?;
+                        }
+                    }
+                    ReferentialAction::NoAction | ReferentialAction::Restrict => {
+                        return Err(Error::internal(
+                            "blocking referential action reached propagation",
+                        ));
+                    }
+                }
+                update_child_row(tx, ctx, &child, &key, &row, new_row, depth, params)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn matching_child_rows(
+    tx: &dyn ReadTransaction,
+    child: &Table,
+    resolved: &ResolvedFk,
+    parent_values: &[Value],
+) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+    let mut matched = Vec::new();
+    for (key, row) in scan_rows(tx, child)? {
+        if resolved
+            .child_columns
+            .iter()
+            .zip(parent_values)
+            .all(|(index, value)| row[*index].compare(value) == Some(Ordering::Equal))
+        {
+            matched.push((key, row));
+        }
+    }
+    Ok(matched)
+}
+
+fn column_default(
+    tx: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    table: &Table,
+    index: usize,
+    params: &[Value],
+) -> Result<Value> {
+    let _ = tx;
+    let Some(expression) = decode_default(table, index)? else {
+        return Ok(Value::Null);
+    };
+    let env = Env {
+        columns: &[],
+        row: &[],
+        outer: None,
+    };
+    let value = eval(&expression, &env, ctx, params)?;
+    coerce(value, table.columns[index].ty, &table.columns[index].name)
+}
+
+fn delete_child_row(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    table: &Table,
+    key: &[u8],
+    row: &[Value],
+    depth: usize,
+    params: &[Value],
+) -> Result<()> {
+    enforce_parent_change(
+        tx,
+        ctx,
+        table,
+        row,
+        &ParentChange::Delete,
+        depth + 1,
+        params,
+    )?;
+    let indexes = catalog::list_indexes(tx.as_read(), Some(&table.name))?;
+    let pk = extract_pk(table, key)?;
+    delete_index_entries(tx, &indexes, table, row, &pk)?;
+    tx.delete(key)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_child_row(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    table: &Table,
+    key: &[u8],
+    old_row: &[Value],
+    new_row: Vec<Value>,
+    depth: usize,
+    params: &[Value],
+) -> Result<()> {
+    validate_row(table, &new_row)?;
+    check_outgoing_foreign_keys(tx.as_read(), table, &new_row)?;
+    let indexes = catalog::list_indexes(tx.as_read(), Some(&table.name))?;
+    let new_key = row_key(table, &new_row)?;
+    if new_key != key && tx.get(&new_key)?.is_some() {
+        return Err(Error::sql(
+            "23505",
+            format!(
+                "duplicate key value violates unique constraint \"{}_pkey\"",
+                table.name
+            ),
+        ));
+    }
+    let old_pk = extract_pk(table, key)?;
+    check_unique_constraints(tx.as_read(), table, &new_row, Some(key))?;
+    check_unique_indexes(
+        tx.as_read(),
+        &indexes,
+        table,
+        &new_row,
+        Some((key, &old_pk)),
+    )?;
+    tx.lock(&new_key, true)?;
+    delete_index_entries(tx, &indexes, table, old_row, &old_pk)?;
+    if new_key != key {
+        tx.delete(key)?;
+    }
+    let new_pk = extract_pk(table, &new_key)?;
+    tx.set(&new_key, &encode_stored_row(&new_row))?;
+    write_index_entries(tx, &indexes, table, &new_row, &new_pk)?;
+    enforce_parent_change(
+        tx,
+        ctx,
+        table,
+        old_row,
+        &ParentChange::Update {
+            old: old_row,
+            new: &new_row,
+        },
+        depth + 1,
+        params,
+    )?;
+    Ok(())
+}
+
+/// 找出所有引用指定表的外键（跨表依赖检测用）。
+fn inbound_foreign_keys(tx: &dyn ReadTransaction, table: &str) -> Result<Vec<(Table, ForeignKey)>> {
+    let mut inbound = Vec::new();
+    for child in catalog::list_tables(tx)? {
+        for fk in &child.foreign_keys {
+            if fk.referenced_table == table {
+                inbound.push((child.clone(), fk.clone()));
+            }
+        }
+    }
+    Ok(inbound)
+}
+
+// ---------------------------------------------------------------------------
 // TRUNCATE 与 ALTER TABLE
 // ---------------------------------------------------------------------------
 
@@ -3005,6 +3569,21 @@ fn truncate(tx: &mut dyn WriteTransaction, tables: &[String]) -> Result<QueryRes
     for name in tables {
         load_table(tx.as_read(), name)?;
         tx.lock(&table_lock_key(name), true)?;
+        let referenced = inbound_foreign_keys(tx.as_read(), name)?
+            .into_iter()
+            .filter(|(child, _)| &child.name != name)
+            .collect::<Vec<_>>();
+        if !referenced.is_empty() {
+            let names = referenced
+                .iter()
+                .map(|(child, fk)| format!("{} ({})", child.name, fk.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Error::sql(
+                "0A000",
+                format!("cannot truncate a table referenced in a foreign key constraint: {names}"),
+            ));
+        }
         for index in catalog::list_indexes(tx.as_read(), Some(name))? {
             delete_all_index_entries(tx, &index.name)?;
         }
@@ -3049,11 +3628,12 @@ fn alter_table(
         AlterTableAction::AddCheck { name, expression } => {
             add_check_constraint(tx, ctx, table, name, expression, params)
         }
+        AlterTableAction::AddForeignKey(def) => add_foreign_key(tx, table, def),
         AlterTableAction::DropConstraint {
             name,
             if_exists,
-            cascade: _,
-        } => drop_constraint(tx, table, &name, if_exists),
+            cascade,
+        } => drop_constraint(tx, table, &name, if_exists, cascade),
     }
 }
 
@@ -3095,8 +3675,26 @@ fn rename_table(
         catalog::put_index(tx, &index)?;
     }
 
+    for (child, fk) in inbound_foreign_keys(tx.as_read(), &old_name)? {
+        if child.name == old_name {
+            continue;
+        }
+        let mut updated = child;
+        for item in &mut updated.foreign_keys {
+            if item.name == fk.name {
+                item.referenced_table = new_name.clone();
+            }
+        }
+        catalog::put_table(tx, &updated)?;
+    }
+
     let mut renamed = table;
     renamed.name = new_name.clone();
+    for fk in &mut renamed.foreign_keys {
+        if fk.referenced_table == old_name {
+            fk.referenced_table = new_name.clone();
+        }
+    }
     catalog::put_table(tx, &renamed)?;
     catalog::drop_table(tx, &old_name)?;
     catalog::delete_stats(tx, &old_name)?;
@@ -3147,6 +3745,36 @@ fn rename_column(
     }
     for check in &mut table.checks {
         check.expression = rewrite_identifiers(&check.expression, old, new)?;
+    }
+    for fk in &mut table.foreign_keys {
+        for column in &mut fk.columns {
+            if column == old {
+                *column = new.to_string();
+            }
+        }
+        if fk.referenced_table == table.name {
+            for column in &mut fk.referenced_columns {
+                if column == old {
+                    *column = new.to_string();
+                }
+            }
+        }
+    }
+    for (child, fk) in inbound_foreign_keys(tx.as_read(), &table.name)? {
+        if child.name == table.name {
+            continue;
+        }
+        let mut updated = child;
+        for item in &mut updated.foreign_keys {
+            if item.name == fk.name {
+                for column in &mut item.referenced_columns {
+                    if column == old {
+                        *column = new.to_string();
+                    }
+                }
+            }
+        }
+        catalog::put_table(tx, &updated)?;
     }
 
     for mut index in catalog::list_indexes(tx.as_read(), Some(&table.name))? {
@@ -3283,6 +3911,26 @@ fn drop_column(
             dependents.push(format!("constraint \"{}\"", check.name));
         }
     }
+    for fk in &table.foreign_keys {
+        let touches_child = fk.columns.iter().any(|column| column == name);
+        let touches_parent = fk.referenced_table == table.name
+            && fk.referenced_columns.iter().any(|column| column == name);
+        if touches_child || touches_parent {
+            dependents.push(format!("constraint \"{}\"", fk.name));
+        }
+    }
+    let inbound = inbound_foreign_keys(tx.as_read(), &table.name)?
+        .into_iter()
+        .filter(|(child, fk)| {
+            child.name != table.name && fk.referenced_columns.iter().any(|column| column == name)
+        })
+        .collect::<Vec<_>>();
+    for (child, fk) in &inbound {
+        dependents.push(format!(
+            "constraint \"{}\" on table \"{}\"",
+            fk.name, child.name
+        ));
+    }
     if !dependents.is_empty() && !cascade {
         return Err(Error::sql(
             "2BP01",
@@ -3316,6 +3964,18 @@ fn drop_column(
             }
         }
         table.checks = checks;
+        table.foreign_keys.retain(|fk| {
+            !fk.columns.iter().any(|column| column == name)
+                && !fk.referenced_columns.iter().any(|column| column == name)
+        });
+        for (child, fk) in inbound {
+            if child.name == table.name {
+                continue;
+            }
+            let mut updated = child;
+            updated.foreign_keys.retain(|item| item.name != fk.name);
+            catalog::put_table(tx, &updated)?;
+        }
     }
 
     let rows = scan_rows(tx.as_read(), &table)?;
@@ -3509,11 +4169,47 @@ fn add_check_constraint(
     Ok(QueryResult::empty())
 }
 
+fn add_foreign_key(
+    tx: &mut dyn WriteTransaction,
+    table: Table,
+    def: ForeignDef,
+) -> Result<QueryResult> {
+    let name = def
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("{}_{}_fkey", table.name, def.columns.join("_")));
+    if table.foreign_keys.iter().any(|fk| fk.name == name)
+        || table.unique_constraints.iter().any(|c| c.name == name)
+        || table.checks.iter().any(|c| c.name == name)
+        || table.primary_key_constraint_name() == name
+    {
+        return Err(Error::sql(
+            "42710",
+            format!(
+                "constraint \"{name}\" of relation \"{}\" already exists",
+                table.name
+            ),
+        ));
+    }
+    let mut def = def;
+    def.name = Some(name);
+    let foreign_keys = build_foreign_keys(tx.as_read(), &table, vec![def])?;
+    let mut candidate = table.clone();
+    candidate.foreign_keys.extend(foreign_keys);
+    // 已有行必须满足新外键。
+    for (_, values) in scan_rows(tx.as_read(), &table)? {
+        check_outgoing_foreign_keys(tx.as_read(), &candidate, &values)?;
+    }
+    catalog::put_table(tx, &candidate)?;
+    Ok(QueryResult::empty())
+}
+
 fn drop_constraint(
     tx: &mut dyn WriteTransaction,
     mut table: Table,
     name: &str,
     if_exists: bool,
+    cascade: bool,
 ) -> Result<QueryResult> {
     if table.primary_key_constraint_name() == name {
         return Err(Error::sql(
@@ -3526,7 +4222,35 @@ fn drop_constraint(
         .iter()
         .position(|constraint| constraint.name == name)
     {
+        let columns = table.unique_constraints[position].columns.clone();
+        let inbound = inbound_foreign_keys(tx.as_read(), &table.name)?;
+        let mut blocking = Vec::new();
+        for (child, fk) in &inbound {
+            if same_column_set(&fk.referenced_columns, &columns) {
+                blocking.push((child.clone(), fk.clone()));
+            }
+        }
+        if !blocking.is_empty() {
+            if !cascade {
+                return Err(Error::sql(
+                    "2BP01",
+                    format!(
+                        "cannot drop constraint \"{name}\" of relation \"{}\" because other objects depend on it",
+                        table.name
+                    ),
+                ));
+            }
+            for (mut child, fk) in blocking {
+                child.foreign_keys.retain(|item| item.name != fk.name);
+                catalog::put_table(tx, &child)?;
+            }
+        }
         table.unique_constraints.remove(position);
+        catalog::put_table(tx, &table)?;
+        return Ok(QueryResult::empty());
+    }
+    if let Some(position) = table.foreign_keys.iter().position(|fk| fk.name == name) {
+        table.foreign_keys.remove(position);
         catalog::put_table(tx, &table)?;
         return Ok(QueryResult::empty());
     }
@@ -3545,6 +4269,16 @@ fn drop_constraint(
             table.name
         ),
     ))
+}
+
+fn referential_name(tag: char) -> &'static str {
+    match tag {
+        'r' => "RESTRICT",
+        'c' => "CASCADE",
+        'n' => "SET NULL",
+        'd' => "SET DEFAULT",
+        _ => "NO ACTION",
+    }
 }
 
 /// 只重写与列名匹配的标识符 token，保留字符串字面量、注释与空白。
@@ -3623,7 +4357,12 @@ fn expression_references(sql: &str, column: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn drop_table(tx: &mut dyn WriteTransaction, name: &str, if_exists: bool) -> Result<QueryResult> {
+fn drop_table(
+    tx: &mut dyn WriteTransaction,
+    name: &str,
+    if_exists: bool,
+    cascade: bool,
+) -> Result<QueryResult> {
     if catalog::get_table(tx.as_read(), name)?.is_none() {
         if if_exists {
             return Ok(QueryResult::empty());
@@ -3632,6 +4371,29 @@ fn drop_table(tx: &mut dyn WriteTransaction, name: &str, if_exists: bool) -> Res
             "42P01",
             format!("relation \"{name}\" does not exist"),
         ));
+    }
+    let inbound = inbound_foreign_keys(tx.as_read(), name)?
+        .into_iter()
+        .filter(|(child, _)| child.name != name)
+        .collect::<Vec<_>>();
+    if !inbound.is_empty() {
+        if !cascade {
+            let names = inbound
+                .iter()
+                .map(|(child, fk)| format!("{} ({})", child.name, fk.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Error::sql(
+                "2BP01",
+                format!(
+                    "cannot drop table \"{name}\" because other objects depend on it: {names}; use DROP TABLE ... CASCADE"
+                ),
+            ));
+        }
+        for (mut child, fk) in inbound {
+            child.foreign_keys.retain(|item| item.name != fk.name);
+            catalog::put_table(tx, &child)?;
+        }
     }
     for index in catalog::list_indexes(tx.as_read(), Some(name))? {
         delete_all_index_entries(tx, &index.name)?;

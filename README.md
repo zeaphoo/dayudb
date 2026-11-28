@@ -3,8 +3,8 @@
 纯 Rust 编写的单机关系型数据库。目标能力对标 PostgreSQL，部分企业特性参考 Oracle；
 提供**嵌入式库**与**独立服务端**两种形态，共用同一套内核。
 
-> 当前状态：M4 服务端已完成并归档，M5 企业特性进行中（首个 change：
-> schema 演进——`TRUNCATE` 与 `ALTER TABLE`）。M4 包含 pgwire v3 简单/扩展查询、SCRAM、TLS、COPY、
+> 当前状态：M4 服务端已完成并归档，M5 企业特性进行中（已完成 schema 演进
+> `TRUNCATE`/`ALTER TABLE`、外键与引用完整性）。M4 包含 pgwire v3 简单/扩展查询、SCRAM、TLS、COPY、
 > LISTEN/NOTIFY、SQL 游标、SQL 预处理语句、`pg_catalog`/`information_schema`
 > 只读兼容视图、取消请求与优雅关闭；psql/psycopg2/SQLAlchemy/JDBC 已冒烟验证，
 > `pg_regress` 适配子集通过（见 `docs/compatibility.md`）。
@@ -19,6 +19,10 @@
   `BEGIN [ISOLATION LEVEL ...]`、`COMMIT`、`ROLLBACK`、`SAVEPOINT` / `ROLLBACK TO` / `RELEASE`、
   `EXPLAIN`、位置参数 `$1`。
 - 约束：主键（含复合）、`NOT NULL`、`UNIQUE`（含复合）、`CHECK`。
+- 外键：列级 `REFERENCES`、表级 `FOREIGN KEY (...)`、`ALTER TABLE ADD CONSTRAINT ... FOREIGN KEY`；
+  `ON DELETE`/`ON UPDATE` 支持 `NO ACTION`/`RESTRICT`/`CASCADE`/`SET NULL`/`SET DEFAULT`，
+  子表写入校验（`23503`）、父表删改按动作传播、级联链在同一事务内完成；
+  被引用表 `DROP TABLE` 需 `CASCADE`、`TRUNCATE` 直接拒绝（`0A000`）、删列/改名同步维护引用。
 - Schema 演进：`ALTER TABLE ... RENAME TO`、`RENAME [COLUMN]`、`ADD [COLUMN]`、
   `DROP [COLUMN] [CASCADE]`、`ALTER COLUMN ... SET/DROP DEFAULT`、`SET/DROP NOT NULL`、
   `ADD CONSTRAINT ... UNIQUE/CHECK`、`DROP CONSTRAINT`。改名会同步重写行 key、索引定义与
@@ -41,9 +45,9 @@
   `PREPARE/EXECUTE/DEALLOCATE`、`SET/SHOW/RESET`、取消请求与优雅关闭。
 - 接口：Rust 嵌入式 API；`dayudb` CLI（REPL + `-c` 非交互）。
 
-M5 不承诺（本轮）：`ALTER COLUMN ... TYPE`、主键增删、外键与引用完整性、权限/RLS、
-存储过程/触发器、物化视图、分区、`JSONB`、`MERGE`；CSV/BINARY COPY、窗口函数/CTE
-仍属后续里程碑；复制与分布式不做。
+M5 不承诺（本轮）：`ALTER COLUMN ... TYPE`、主键增删、权限/RLS、存储过程/触发器、
+物化视图、分区、`JSONB`、`MERGE`、延迟约束（`DEFERRABLE`）与 `MATCH FULL`；
+CSV/BINARY COPY、窗口函数/CTE 仍属后续里程碑；复制与分布式不做。
 
 ## 构建与测试
 

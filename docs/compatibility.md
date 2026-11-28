@@ -53,6 +53,9 @@ PostgreSQL 17 客户端工具与 dayudb `dayudb-server`。
 - 没有复制、逻辑复制、两阶段提交。
 - `pg_regress` 仅包含适配 dayudb 的小子集，不代表完整 PostgreSQL 回归套件。
 - 未实现 M5 的权限、RLS、触发器、存储过程、物化视图、分区等。
+- 外键已支持 `REFERENCES` / `FOREIGN KEY ... ON DELETE|UPDATE`（`NO ACTION`/`RESTRICT`/
+  `CASCADE`/`SET NULL`/`SET DEFAULT`）。`NO ACTION` 与 `RESTRICT` 行为等价（无语句级延迟检查），
+  不支持 `DEFERRABLE`、`MATCH FULL/PARTIAL`；父表删改通过扫描子表实现，子表外键列没有隐式反向索引。
 - `ALTER TABLE` 支持改名、增删列、默认值与 `NOT NULL`、`UNIQUE`/`CHECK` 约束；
   不支持 `ALTER COLUMN ... TYPE`、主键增删、外键。视图 SQL 文本不随表/列改名重写。
 

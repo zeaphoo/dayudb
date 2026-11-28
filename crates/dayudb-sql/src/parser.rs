@@ -1,4 +1,4 @@
-use dayudb_catalog::ColumnType;
+use dayudb_catalog::{ColumnType, ReferentialAction};
 
 use crate::ast::*;
 use crate::lexer::{lex, Token, TokenKind};
@@ -496,6 +496,7 @@ impl Parser<'_> {
         let mut primary_key = Vec::new();
         let mut unique_constraints = Vec::new();
         let mut checks = Vec::new();
+        let mut foreign_keys = Vec::new();
 
         loop {
             let mut constraint_name = None;
@@ -532,6 +533,15 @@ impl Parser<'_> {
                     name: constraint_name,
                     expression,
                 });
+            } else if self.eat_word("foreign") {
+                self.expect_word("key")?;
+                let columns = self.parse_column_list()?;
+                let reference = self.parse_reference_clause()?;
+                foreign_keys.push(ForeignDef {
+                    name: constraint_name,
+                    columns,
+                    reference,
+                });
             } else {
                 let column = self.parse_column_def()?;
                 if column.primary {
@@ -551,6 +561,7 @@ impl Parser<'_> {
             primary_key,
             unique_constraints,
             checks,
+            foreign_keys,
             if_not_exists,
         })
     }
@@ -565,6 +576,7 @@ impl Parser<'_> {
             unique: false,
             primary: false,
             default: None,
+            references: None,
         };
         loop {
             if self.eat_word("primary") {
@@ -577,6 +589,8 @@ impl Parser<'_> {
                 column.unique = true;
             } else if self.eat_word("default") {
                 column.default = Some(self.parse_expression_text()?);
+            } else if self.eat_word("references") {
+                column.references = Some(self.parse_reference_tail()?);
             } else if self.eat_word("constraint") {
                 // 列级命名约束（如 `CONSTRAINT c CHECK (...)`）在 `CREATE TABLE`
                 // 中才有关联的约束对象；`ALTER TABLE ADD COLUMN` 不支持，交给调用方拒绝。
@@ -598,6 +612,94 @@ impl Parser<'_> {
         }
         self.eat_word("restrict");
         false
+    }
+
+    fn parse_reference_clause(&mut self) -> Result<ReferenceClause> {
+        self.expect_word("references")?;
+        self.parse_reference_tail()
+    }
+
+    fn parse_reference_tail(&mut self) -> Result<ReferenceClause> {
+        let table = self.ident()?;
+        let columns = if matches!(self.peek(), TokenKind::Symbol("(")) {
+            self.parse_column_list()?
+        } else {
+            Vec::new()
+        };
+        let mut on_delete = ReferentialAction::NoAction;
+        let mut on_update = ReferentialAction::NoAction;
+        loop {
+            if self.eat_word("match") {
+                let pos = self.pos();
+                if self.eat_word("simple") {
+                    continue;
+                }
+                if self.eat_word("full") || self.eat_word("partial") {
+                    return Err(Error::at(
+                        "0A000",
+                        "MATCH FULL/PARTIAL is not supported",
+                        pos,
+                    ));
+                }
+                return Err(Error::at(
+                    "42601",
+                    "expected SIMPLE, FULL or PARTIAL after MATCH",
+                    pos,
+                ));
+            }
+            if self.eat_word("on") {
+                if self.eat_word("delete") {
+                    on_delete = self.parse_referential_action()?;
+                } else if self.eat_word("update") {
+                    on_update = self.parse_referential_action()?;
+                } else {
+                    return Err(Error::at(
+                        "42601",
+                        "expected DELETE or UPDATE after ON",
+                        self.pos(),
+                    ));
+                }
+                continue;
+            }
+            break;
+        }
+        Ok(ReferenceClause {
+            table,
+            columns,
+            on_delete,
+            on_update,
+        })
+    }
+
+    fn parse_referential_action(&mut self) -> Result<ReferentialAction> {
+        if self.eat_word("no") {
+            self.expect_word("action")?;
+            return Ok(ReferentialAction::NoAction);
+        }
+        if self.eat_word("restrict") {
+            return Ok(ReferentialAction::Restrict);
+        }
+        if self.eat_word("cascade") {
+            return Ok(ReferentialAction::Cascade);
+        }
+        if self.eat_word("set") {
+            if self.eat_word("null") {
+                return Ok(ReferentialAction::SetNull);
+            }
+            if self.eat_word("default") {
+                return Ok(ReferentialAction::SetDefault);
+            }
+            return Err(Error::at(
+                "42601",
+                "expected NULL or DEFAULT after SET",
+                self.pos(),
+            ));
+        }
+        Err(Error::at(
+            "42601",
+            "expected NO ACTION, RESTRICT, CASCADE, SET NULL or SET DEFAULT",
+            self.pos(),
+        ))
     }
 
     fn parse_column_list(&mut self) -> Result<Vec<String>> {
@@ -646,6 +748,16 @@ impl Parser<'_> {
                 if self.eat_word("check") {
                     let expression = self.parse_parenthesized_expression_text()?;
                     return Ok(AlterTableAction::AddCheck { name, expression });
+                }
+                if self.eat_word("foreign") {
+                    self.expect_word("key")?;
+                    let columns = self.parse_column_list()?;
+                    let reference = self.parse_reference_clause()?;
+                    return Ok(AlterTableAction::AddForeignKey(ForeignDef {
+                        name,
+                        columns,
+                        reference,
+                    }));
                 }
                 if self.eat_word("primary") {
                     return Err(Error::at(
@@ -995,9 +1107,12 @@ impl Parser<'_> {
     fn parse_drop(&mut self) -> Result<Statement> {
         if self.eat_word("table") {
             let if_exists = self.parse_if_exists()?;
+            let name = self.ident()?;
+            let cascade = self.parse_drop_behavior();
             return Ok(Statement::DropTable {
-                name: self.ident()?,
+                name,
                 if_exists,
+                cascade,
             });
         }
         if self.eat_word("index") {

@@ -37,6 +37,10 @@ pub(crate) struct VirtualConstraint {
     pub column_numbers: Vec<i64>,
     pub expression: Option<String>,
     pub index_oid: Option<i64>,
+    pub referenced_table: Option<String>,
+    pub referenced_columns: Vec<String>,
+    pub on_delete: char,
+    pub on_update: char,
 }
 
 pub(crate) fn relation(
@@ -100,21 +104,7 @@ pub(crate) fn relation(
             Some(information_schema_key_column_usage(rt, alias)?)
         }
         "information_schema.referential_constraints" | "referential_constraints" => {
-            Some(empty_named(
-                alias,
-                "information_schema.referential_constraints",
-                &[
-                    ("constraint_catalog", ColumnType::Text),
-                    ("constraint_schema", ColumnType::Text),
-                    ("constraint_name", ColumnType::Text),
-                    ("unique_constraint_catalog", ColumnType::Text),
-                    ("unique_constraint_schema", ColumnType::Text),
-                    ("unique_constraint_name", ColumnType::Text),
-                    ("match_option", ColumnType::Text),
-                    ("update_rule", ColumnType::Text),
-                    ("delete_rule", ColumnType::Text),
-                ],
-            ))
+            Some(information_schema_referential_constraints(rt, alias)?)
         }
         _ => None,
     };
@@ -489,6 +479,10 @@ pub(crate) fn virtual_constraints(rt: &dyn ReadTransaction) -> Result<Vec<Virtua
                 column_numbers,
                 expression: None,
                 index_oid: Some(index_oid(&name)),
+                referenced_table: None,
+                referenced_columns: Vec::new(),
+                on_delete: 'a',
+                on_update: 'a',
             });
         }
         for constraint in &table.unique_constraints {
@@ -505,6 +499,10 @@ pub(crate) fn virtual_constraints(rt: &dyn ReadTransaction) -> Result<Vec<Virtua
                 column_numbers,
                 expression: None,
                 index_oid: Some(index_oid(&constraint.name)),
+                referenced_table: None,
+                referenced_columns: Vec::new(),
+                on_delete: 'a',
+                on_update: 'a',
             });
         }
         for check in &table.checks {
@@ -518,6 +516,35 @@ pub(crate) fn virtual_constraints(rt: &dyn ReadTransaction) -> Result<Vec<Virtua
                 column_numbers: Vec::new(),
                 expression: Some(check.expression.clone()),
                 index_oid: None,
+                referenced_table: None,
+                referenced_columns: Vec::new(),
+                on_delete: 'a',
+                on_update: 'a',
+            });
+        }
+        for foreign_key in &table.foreign_keys {
+            let column_numbers = index_columns(
+                rt,
+                &table.name,
+                foreign_key.columns.iter().map(String::as_str),
+            )?;
+            constraints.push(VirtualConstraint {
+                oid: object_oid(
+                    "constraint",
+                    &format!("{}:{}", table.name, foreign_key.name),
+                ),
+                name: foreign_key.name.clone(),
+                table: table.name.clone(),
+                table_oid: table_oid(&table.name),
+                kind: 'f',
+                columns: foreign_key.columns.clone(),
+                column_numbers,
+                expression: None,
+                index_oid: None,
+                referenced_table: Some(foreign_key.referenced_table.clone()),
+                referenced_columns: foreign_key.referenced_columns.clone(),
+                on_delete: foreign_key.on_delete.tag(),
+                on_update: foreign_key.on_update.tag(),
             });
         }
     }
@@ -650,15 +677,34 @@ fn pg_constraint(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relati
                 integer(0),
                 integer(constraint.index_oid.unwrap_or(0)),
                 integer(0),
-                integer(0),
-                text("a"),
-                text("a"),
+                integer(constraint.referenced_table.as_deref().map_or(0, table_oid)),
+                text(constraint.on_update.to_string()),
+                text(constraint.on_delete.to_string()),
                 text("s"),
                 boolean(true),
                 integer(0),
                 boolean(false),
                 text(keys),
-                Value::Null,
+                if constraint.referenced_columns.is_empty() {
+                    Value::Null
+                } else {
+                    text(
+                        constraint
+                            .referenced_columns
+                            .iter()
+                            .map(|column| {
+                                index_columns(
+                                    rt,
+                                    &constraint.table,
+                                    std::iter::once(column.as_str()),
+                                )
+                                .map(|numbers| numbers[0].to_string())
+                                .unwrap_or_default()
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    )
+                },
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -1183,10 +1229,6 @@ fn pg_collation(alias: Option<&str>) -> Relation {
     relation_with(alias, "pg_collation", columns, Vec::new())
 }
 
-fn empty_named(alias: Option<&str>, name: &str, columns: &[(&str, ColumnType)]) -> Relation {
-    relation_with(alias, name, columns, Vec::new())
-}
-
 fn udt_name(ty: ColumnType) -> &'static str {
     match ty {
         ColumnType::BigInt => "int8",
@@ -1558,6 +1600,81 @@ fn information_schema_table_constraints(
     ))
 }
 
+fn information_schema_referential_constraints(
+    rt: &dyn ReadTransaction,
+    alias: Option<&str>,
+) -> Result<Relation> {
+    let columns = &[
+        ("constraint_catalog", ColumnType::Text),
+        ("constraint_schema", ColumnType::Text),
+        ("constraint_name", ColumnType::Text),
+        ("unique_constraint_catalog", ColumnType::Text),
+        ("unique_constraint_schema", ColumnType::Text),
+        ("unique_constraint_name", ColumnType::Text),
+        ("match_option", ColumnType::Text),
+        ("update_rule", ColumnType::Text),
+        ("delete_rule", ColumnType::Text),
+    ];
+    let mut rows = Vec::new();
+    for constraint in virtual_constraints(rt)?
+        .into_iter()
+        .filter(|constraint| constraint.kind == 'f')
+    {
+        let unique_name = constraint
+            .referenced_table
+            .as_deref()
+            .map_or_else(String::new, |table| {
+                unique_constraint_name(rt, table, &constraint.referenced_columns)
+            });
+        rows.push(vec![
+            text("main"),
+            text("main"),
+            text(&constraint.name),
+            text("main"),
+            text("main"),
+            text(unique_name),
+            text("NONE"),
+            text(rule_name(constraint.on_update)),
+            text(rule_name(constraint.on_delete)),
+        ]);
+    }
+    Ok(relation_with(
+        alias,
+        "information_schema.referential_constraints",
+        columns,
+        rows,
+    ))
+}
+
+fn rule_name(tag: char) -> &'static str {
+    match tag {
+        'r' => "RESTRICT",
+        'c' => "CASCADE",
+        'n' => "SET NULL",
+        'd' => "SET DEFAULT",
+        _ => "NO ACTION",
+    }
+}
+
+/// 父表上与被引用列匹配的唯一约束名（主键或唯一约束）。
+fn unique_constraint_name(rt: &dyn ReadTransaction, table: &str, columns: &[String]) -> String {
+    let Ok(Some(parent)) = catalog::get_table(rt, table) else {
+        return String::new();
+    };
+    let matches = |candidate: &[String]| {
+        candidate.len() == columns.len() && columns.iter().all(|item| candidate.contains(item))
+    };
+    if matches(&parent.primary_key) {
+        return parent.primary_key_constraint_name();
+    }
+    parent
+        .unique_constraints
+        .iter()
+        .find(|constraint| matches(&constraint.columns))
+        .map(|constraint| constraint.name.clone())
+        .unwrap_or_default()
+}
+
 fn information_schema_key_column_usage(
     rt: &dyn ReadTransaction,
     alias: Option<&str>,
@@ -1575,6 +1692,22 @@ fn information_schema_key_column_usage(
     ];
     let mut rows = Vec::new();
     for constraint in virtual_constraints(rt)? {
+        if constraint.kind == 'f' {
+            for (index, column) in constraint.columns.iter().enumerate() {
+                rows.push(vec![
+                    text("main"),
+                    text("main"),
+                    text(&constraint.name),
+                    text("main"),
+                    text("main"),
+                    text(&constraint.table),
+                    text(column),
+                    integer(index as i64 + 1),
+                    integer(index as i64 + 1),
+                ]);
+            }
+            continue;
+        }
         if constraint.kind != 'p' && constraint.kind != 'u' {
             continue;
         }

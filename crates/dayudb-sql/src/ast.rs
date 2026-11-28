@@ -1,4 +1,4 @@
-use dayudb_catalog::ColumnType;
+use dayudb_catalog::{ColumnType, ReferentialAction};
 
 use crate::Value;
 
@@ -10,11 +10,13 @@ pub enum Statement {
         primary_key: Vec<String>,
         unique_constraints: Vec<UniqueDef>,
         checks: Vec<CheckDef>,
+        foreign_keys: Vec<ForeignDef>,
         if_not_exists: bool,
     },
     DropTable {
         name: String,
         if_exists: bool,
+        cascade: bool,
     },
     Truncate {
         tables: Vec<String>,
@@ -261,11 +263,28 @@ pub enum AlterTableAction {
         name: Option<String>,
         expression: String,
     },
+    AddForeignKey(ForeignDef),
     DropConstraint {
         name: String,
         if_exists: bool,
         cascade: bool,
     },
+}
+
+/// `REFERENCES table [(columns)] [ON DELETE ...] [ON UPDATE ...]`
+#[derive(Debug, Clone)]
+pub struct ReferenceClause {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub on_delete: ReferentialAction,
+    pub on_update: ReferentialAction,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForeignDef {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub reference: ReferenceClause,
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +295,7 @@ pub struct ColumnDef {
     pub unique: bool,
     pub primary: bool,
     pub default: Option<String>,
+    pub references: Option<ReferenceClause>,
 }
 
 #[derive(Debug, Clone)]
