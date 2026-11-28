@@ -52,7 +52,10 @@ PostgreSQL 17 客户端工具与 dayudb `dayudb-server`。
 - `LISTEN/NOTIFY` 是单机内存实现，不持久化；服务重启后监听注册清空。
 - 没有复制、逻辑复制、两阶段提交。
 - `pg_regress` 仅包含适配 dayudb 的小子集，不代表完整 PostgreSQL 回归套件。
-- 未实现 M5 的权限、RLS、触发器、存储过程、物化视图、分区等。
+- 未实现 M5 的 RLS、触发器、存储过程、物化视图、分区等。
+- 权限只支持表级 `GRANT/REVOKE`：不支持列级权限、`WITH GRANT OPTION`、`GRANT role TO role`、
+  `ON ALL TABLES IN SCHEMA`（均返回 `0A000`）；视图按调用者对基表的权限检查，
+  比 PostgreSQL 的「视图属主」语义更严格。
 - 外键已支持 `REFERENCES` / `FOREIGN KEY ... ON DELETE|UPDATE`（`NO ACTION`/`RESTRICT`/
   `CASCADE`/`SET NULL`/`SET DEFAULT`）。`NO ACTION` 与 `RESTRICT` 行为等价（无语句级延迟检查），
   不支持 `DEFERRABLE`、`MATCH FULL/PARTIAL`；父表删改通过扫描子表实现，子表外键列没有隐式反向索引。

@@ -14,6 +14,25 @@ pub(crate) const PG_CATALOG_NAMESPACE: i64 = 11;
 pub(crate) const INFORMATION_SCHEMA_NAMESPACE: i64 = 12;
 pub(crate) const OWNER_OID: i64 = 10;
 
+/// 角色 OID：内置 `dayudb` 固定为 `OWNER_OID`，其余按名字哈希。
+pub(crate) fn role_oid(name: &str) -> i64 {
+    if name == catalog::BOOTSTRAP_USER {
+        OWNER_OID
+    } else {
+        object_oid("user", name)
+    }
+}
+
+/// 反查角色名，用于 `pg_get_userbyid`。
+pub(crate) fn user_name_by_oid(rt: &dyn ReadTransaction, oid: i64) -> Result<String> {
+    for role in catalog::list_roles(rt)? {
+        if role_oid(&role.name) == oid {
+            return Ok(role.name);
+        }
+    }
+    Ok(format!("unknown (oid={oid})"))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct VirtualIndex {
     pub oid: i64,
@@ -75,7 +94,7 @@ pub(crate) fn relation(
         "pg_index" => Some(pg_index(rt, alias)?),
         "pg_constraint" => Some(pg_constraint(rt, alias)?),
         "pg_policy" => Some(pg_policy(alias)),
-        "pg_roles" => Some(pg_roles(alias)),
+        "pg_roles" => Some(pg_roles(rt, alias)?),
         "pg_statistic_ext" => Some(pg_statistic_ext(alias)),
         "pg_publication" => Some(empty_relation(alias, "pg_publication")),
         "pg_publication_namespace" => Some(empty_relation(alias, "pg_publication_namespace")),
@@ -105,6 +124,11 @@ pub(crate) fn relation(
         }
         "information_schema.referential_constraints" | "referential_constraints" => {
             Some(information_schema_referential_constraints(rt, alias)?)
+        }
+        "information_schema.table_privileges"
+        | "table_privileges"
+        | "information_schema.role_table_grants" => {
+            Some(information_schema_table_privileges(rt, alias, name)?)
         }
         _ => None,
     };
@@ -269,12 +293,13 @@ fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
             || !table.unique_constraints.is_empty();
         rows.push(class_row(
             oid,
-            table.name,
+            table.name.clone(),
             "r",
             table.columns.len(),
             table.checks.len(),
             has_indexes,
             0,
+            role_oid(&table.owner),
         ));
     }
     for view in catalog::list_views(rt)? {
@@ -286,6 +311,7 @@ fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
             0,
             false,
             0,
+            OWNER_OID,
         ));
     }
     for sequence in catalog::list_sequences(rt)? {
@@ -297,6 +323,7 @@ fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
             0,
             false,
             0,
+            OWNER_OID,
         ));
     }
     for index in virtual_indexes(rt)? {
@@ -308,11 +335,13 @@ fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
             0,
             false,
             403,
+            OWNER_OID,
         ));
     }
     Ok(relation_with(alias, "pg_class", columns, rows))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn class_row(
     oid: i64,
     name: String,
@@ -321,6 +350,7 @@ fn class_row(
     checks: usize,
     has_indexes: bool,
     relam: i64,
+    owner: i64,
 ) -> Vec<Value> {
     vec![
         integer(oid),
@@ -328,7 +358,7 @@ fn class_row(
         integer(MAIN_NAMESPACE),
         integer(0),
         integer(0),
-        integer(OWNER_OID),
+        integer(owner),
         integer(relam),
         integer(oid),
         integer(0),
@@ -957,7 +987,7 @@ fn pg_policy(alias: Option<&str>) -> Relation {
     relation_with(alias, "pg_policy", columns, Vec::new())
 }
 
-fn pg_roles(alias: Option<&str>) -> Relation {
+fn pg_roles(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
     let columns = &[
         ("oid", ColumnType::BigInt),
         ("rolname", ColumnType::Text),
@@ -973,22 +1003,25 @@ fn pg_roles(alias: Option<&str>) -> Relation {
         ("rolbypassrls", ColumnType::Boolean),
         ("rolconfig", ColumnType::Text),
     ];
-    let rows = vec![vec![
-        integer(OWNER_OID),
-        text("dayudb"),
-        boolean(true),
-        boolean(true),
-        boolean(true),
-        boolean(true),
-        boolean(true),
-        boolean(false),
-        integer(-1),
-        text("********"),
-        Value::Null,
-        boolean(true),
-        Value::Null,
-    ]];
-    relation_with(alias, "pg_roles", columns, rows)
+    let mut rows = Vec::new();
+    for role in catalog::list_roles(rt)? {
+        rows.push(vec![
+            integer(role_oid(&role.name)),
+            text(role.name),
+            boolean(role.superuser),
+            boolean(true),
+            boolean(role.superuser),
+            boolean(role.superuser),
+            boolean(role.login),
+            boolean(false),
+            integer(-1),
+            text("********"),
+            Value::Null,
+            boolean(false),
+            Value::Null,
+        ]);
+    }
+    Ok(relation_with(alias, "pg_roles", columns, rows))
 }
 
 fn pg_attribute(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
@@ -1600,6 +1633,51 @@ fn information_schema_table_constraints(
     ))
 }
 
+fn information_schema_table_privileges(
+    rt: &dyn ReadTransaction,
+    alias: Option<&str>,
+    name: &str,
+) -> Result<Relation> {
+    let columns = &[
+        ("grantor", ColumnType::Text),
+        ("grantee", ColumnType::Text),
+        ("table_catalog", ColumnType::Text),
+        ("table_schema", ColumnType::Text),
+        ("table_name", ColumnType::Text),
+        ("privilege_type", ColumnType::Text),
+        ("is_grantable", ColumnType::Text),
+        ("with_hierarchy", ColumnType::Text),
+    ];
+    let mut rows = Vec::new();
+    for grant in catalog::list_grants(rt, None)? {
+        let owner = catalog::get_table(rt, &grant.table)?
+            .map_or_else(|| catalog::BOOTSTRAP_USER.to_string(), |table| table.owner);
+        for privilege in &grant.privileges {
+            rows.push(vec![
+                text(owner.clone()),
+                text(&grant.grantee),
+                text("main"),
+                text("main"),
+                text(&grant.table),
+                text(privilege.name()),
+                text(if grant.grant_option { "YES" } else { "NO" }),
+                text(if *privilege == catalog::Privilege::Select {
+                    "YES"
+                } else {
+                    "NO"
+                }),
+            ]);
+        }
+    }
+    let _ = name;
+    Ok(relation_with(
+        alias,
+        "information_schema.table_privileges",
+        columns,
+        rows,
+    ))
+}
+
 fn information_schema_referential_constraints(
     rt: &dyn ReadTransaction,
     alias: Option<&str>,
@@ -1745,8 +1823,8 @@ fn pg_tables(rt: &dyn ReadTransaction, alias: Option<&str>, name: &str) -> Resul
         let has_indexes = !catalog::list_indexes(rt, Some(&table.name))?.is_empty();
         rows.push(vec![
             text("main"),
-            text(table.name),
-            text("dayudb"),
+            text(table.name.clone()),
+            text(table.owner),
             boolean(has_indexes),
         ]);
     }

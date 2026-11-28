@@ -25,6 +25,25 @@ pub enum Statement {
         table: String,
         action: AlterTableAction,
     },
+    CreateRole {
+        name: String,
+        superuser: bool,
+        login: bool,
+    },
+    DropRole {
+        name: String,
+        if_exists: bool,
+    },
+    Grant {
+        privileges: Vec<String>,
+        tables: Vec<String>,
+        grantees: Vec<String>,
+    },
+    Revoke {
+        privileges: Vec<String>,
+        tables: Vec<String>,
+        grantees: Vec<String>,
+    },
     CreateIndex {
         name: String,
         table: String,
@@ -269,6 +288,7 @@ pub enum AlterTableAction {
         if_exists: bool,
         cascade: bool,
     },
+    OwnerTo(String),
 }
 
 /// `REFERENCES table [(columns)] [ON DELETE ...] [ON UPDATE ...]`

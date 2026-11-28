@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use bigdecimal::{BigDecimal, ToPrimitive, Zero};
 use dayudb_catalog::{
-    self as catalog, CheckConstraint, ColumnType, ForeignKey, Index,
-    IndexColumn as CatalogIndexColumn, ReferentialAction, Sequence, Table, UniqueConstraint, View,
+    self as catalog, CheckConstraint, ColumnType, ForeignKey, Grant, Index,
+    IndexColumn as CatalogIndexColumn, Privilege, ReferentialAction, Sequence, Table,
+    UniqueConstraint, View,
 };
 use dayudb_encoding::{decode_revisioned, encode_key, encode_revisioned, encode_row, KeyPart};
 use dayudb_storage::{Engine, ReadTransaction, WriteTransaction};
@@ -40,6 +41,7 @@ pub struct ExecContext {
     sequence_lock: Arc<Mutex<()>>,
     pub currval: HashMap<String, i64>,
     view_stack: Vec<String>,
+    user: String,
 }
 
 impl ExecContext {
@@ -50,7 +52,25 @@ impl ExecContext {
             sequence_lock: Arc::new(Mutex::new(())),
             currval: HashMap::new(),
             view_stack: Vec::new(),
+            user: catalog::BOOTSTRAP_USER.to_string(),
         }
+    }
+
+    #[must_use]
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    pub fn set_user(&mut self, user: impl Into<String>) {
+        self.user = user.into();
+    }
+
+    /// 内置 `dayudb` 与 `CREATE ROLE ... SUPERUSER` 创建的角色都是超级用户。
+    pub(crate) fn is_superuser(&self, tx: &dyn ReadTransaction) -> Result<bool> {
+        if self.user == catalog::BOOTSTRAP_USER {
+            return Ok(true);
+        }
+        Ok(catalog::get_role(tx, &self.user)?.is_some_and(|role| role.superuser))
     }
 
     fn nextval(&mut self, name: &str) -> Result<i64> {
@@ -883,7 +903,20 @@ fn eval_function(
         "version" => Ok(Value::Text(
             "PostgreSQL 16.0 (dayudb 0.1.0) on x86_64-pc-linux-gnu".into(),
         )),
-        "pg_get_userbyid" => Ok(Value::Text("dayudb".into())),
+        "current_user" | "session_user" | "user" | "current_role" => {
+            Ok(Value::Text(ctx.user().to_string()))
+        }
+        "pg_get_userbyid" => match args.first() {
+            Some(expr) => match eval(expr, env, ctx, params)? {
+                Value::BigInt(oid) => {
+                    let read = ctx.engine.begin_read()?;
+                    let name = crate::catalog_views::user_name_by_oid(&*read, oid)?;
+                    Ok(Value::Text(name))
+                }
+                _ => Ok(Value::Null),
+            },
+            None => Ok(Value::Null),
+        },
         "pg_encoding_to_char" => Ok(Value::Text("UTF8".into())),
         "pg_get_serial_sequence" => Ok(Value::Null),
         "json_build_object" => Ok(Value::Text("{}".into())),
@@ -1017,7 +1050,6 @@ fn eval_function(
 
         "current_database" | "current_catalog" => Ok(Value::Text("main".into())),
         "current_schema" => Ok(Value::Text("main".into())),
-        "current_user" | "session_user" => Ok(Value::Text("dayudb".into())),
         "pg_backend_pid" => Ok(Value::BigInt(std::process::id() as i64)),
         "count" | "sum" | "avg" | "min" | "max" => Err(Error::sql(
             "42803",
@@ -1526,9 +1558,14 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
             }),
             "nextval" | "currval" | "setval" | "pg_backend_pid" | "row_number" | "rank"
             | "dense_rank" | "_pg_expandarray" => Ok(ColumnType::BigInt),
-            "version" | "current_database" | "current_catalog" | "current_schema"
-            | "current_user" | "session_user" => Ok(ColumnType::Text),
-            "pg_get_userbyid"
+            "version" | "current_database" | "current_catalog" | "current_schema" => {
+                Ok(ColumnType::Text)
+            }
+            "current_user"
+            | "session_user"
+            | "user"
+            | "current_role"
+            | "pg_get_userbyid"
             | "format_type"
             | "pg_get_expr"
             | "pg_get_indexdef"
@@ -1691,7 +1728,7 @@ fn load_relation(
             rows.push(vec![
                 Value::Text("main".into()),
                 Value::Text(table.name),
-                Value::Text("dayudb".into()),
+                Value::Text(table.owner),
                 Value::Boolean(has_indexes),
             ]);
         }
@@ -1702,6 +1739,7 @@ fn load_relation(
         });
     }
     if let Some(table) = catalog::get_table(rt, name)? {
+        require_privilege(rt, ctx, &table, Privilege::Select)?;
         let mut columns = Vec::new();
         for column in &table.columns {
             columns.push(ColumnMeta {
@@ -2078,6 +2116,7 @@ pub(crate) fn execute_mutation(
             if_not_exists,
         } => create_table(
             tx,
+            ctx,
             name,
             columns,
             primary_key,
@@ -2090,17 +2129,33 @@ pub(crate) fn execute_mutation(
             name,
             if_exists,
             cascade,
-        } => drop_table(tx, &name, if_exists, cascade),
-        Statement::Truncate { tables } => truncate(tx, &tables),
+        } => drop_table(tx, ctx, &name, if_exists, cascade),
+        Statement::Truncate { tables } => truncate(tx, ctx, &tables),
         Statement::AlterTable { table, action } => alter_table(tx, ctx, &table, action, params),
+        Statement::CreateRole {
+            name,
+            superuser,
+            login,
+        } => create_role(tx, ctx, name, superuser, login),
+        Statement::DropRole { name, if_exists } => drop_role(tx, ctx, &name, if_exists),
+        Statement::Grant {
+            privileges,
+            tables,
+            grantees,
+        } => grant(tx, ctx, &privileges, &tables, &grantees),
+        Statement::Revoke {
+            privileges,
+            tables,
+            grantees,
+        } => revoke(tx, ctx, &privileges, &tables, &grantees),
         Statement::CreateIndex {
             name,
             table,
             columns,
             unique,
             if_not_exists,
-        } => create_index(tx, name, &table, columns, unique, if_not_exists),
-        Statement::DropIndex { name, if_exists } => drop_index(tx, &name, if_exists),
+        } => create_index(tx, ctx, name, &table, columns, unique, if_not_exists),
+        Statement::DropIndex { name, if_exists } => drop_index(tx, ctx, &name, if_exists),
         Statement::CreateView {
             name,
             columns,
@@ -2139,6 +2194,7 @@ pub(crate) fn execute_mutation(
 #[allow(clippy::too_many_arguments)]
 fn create_table(
     tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
     name: String,
     columns: Vec<ColumnDef>,
     primary_key: Vec<String>,
@@ -2251,8 +2307,9 @@ fn create_table(
         unique_constraints,
         checks,
         foreign_keys: Vec::new(),
+        owner: ctx.user().to_string(),
     };
-    table.foreign_keys = build_foreign_keys(tx.as_read(), &table, foreign_defs)?;
+    table.foreign_keys = build_foreign_keys(tx.as_read(), ctx, &table, foreign_defs)?;
     catalog::create_table(tx, &table)?;
     Ok(QueryResult::empty())
 }
@@ -2601,6 +2658,7 @@ fn insert(
     params: &[Value],
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
+    require_privilege(tx.as_read(), ctx, &table, Privilege::Insert)?;
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
     let checks = load_checks(&table)?;
     tx.lock(&table_lock_key(table_name), false)?;
@@ -2714,6 +2772,7 @@ fn update(
     params: &[Value],
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
+    require_privilege(tx.as_read(), ctx, &table, Privilege::Update)?;
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
     let checks = load_checks(&table)?;
     tx.lock(&table_lock_key(table_name), false)?;
@@ -2824,6 +2883,7 @@ fn delete(
     params: &[Value],
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
+    require_privilege(tx.as_read(), ctx, &table, Privilege::Delete)?;
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
     tx.lock(&table_lock_key(table_name), false)?;
     let mut affected = 0;
@@ -2982,6 +3042,7 @@ fn check_unique_indexes(
 
 fn create_index(
     tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
     name: String,
     table_name: &str,
     columns: Vec<IndexColumnDef>,
@@ -2998,6 +3059,7 @@ fn create_index(
         ));
     }
     let table = load_table(tx.as_read(), table_name)?;
+    require_owner(tx.as_read(), ctx, &table)?;
     let mut index_columns = Vec::new();
     for column in &columns {
         if table.column(&column.name).is_none() {
@@ -3040,7 +3102,16 @@ fn create_index(
     Ok(QueryResult::empty())
 }
 
-fn drop_index(tx: &mut dyn WriteTransaction, name: &str, if_exists: bool) -> Result<QueryResult> {
+fn drop_index(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    if_exists: bool,
+) -> Result<QueryResult> {
+    if let Some(index) = catalog::get_index(tx.as_read(), name)? {
+        let table = load_table(tx.as_read(), &index.table)?;
+        require_owner(tx.as_read(), ctx, &table)?;
+    }
     if catalog::get_index(tx.as_read(), name)?.is_none() {
         if if_exists {
             return Ok(QueryResult::empty());
@@ -3052,6 +3123,211 @@ fn drop_index(tx: &mut dyn WriteTransaction, name: &str, if_exists: bool) -> Res
     }
     delete_all_index_entries(tx, name)?;
     catalog::drop_index(tx, name)?;
+    Ok(QueryResult::empty())
+}
+
+// ---------------------------------------------------------------------------
+// 角色与权限
+// ---------------------------------------------------------------------------
+
+fn require_privilege(
+    tx: &dyn ReadTransaction,
+    ctx: &ExecContext,
+    table: &Table,
+    privilege: Privilege,
+) -> Result<()> {
+    if ctx.is_superuser(tx)? || table.owner == ctx.user() {
+        return Ok(());
+    }
+    if let Some(grant) = catalog::get_grant(tx, &table.name, ctx.user())? {
+        if grant.grants(privilege) {
+            return Ok(());
+        }
+    }
+    Err(Error::sql(
+        "42501",
+        format!(
+            "permission denied for table {} (need {})",
+            table.name,
+            privilege.name()
+        ),
+    ))
+}
+
+fn require_owner(tx: &dyn ReadTransaction, ctx: &ExecContext, table: &Table) -> Result<()> {
+    if ctx.is_superuser(tx)? || table.owner == ctx.user() {
+        return Ok(());
+    }
+    Err(Error::sql(
+        "42501",
+        format!("must be owner of table {}", table.name),
+    ))
+}
+
+fn expand_privileges(names: &[String]) -> Result<Vec<Privilege>> {
+    let mut privileges = Vec::new();
+    for name in names {
+        if name.eq_ignore_ascii_case("all") {
+            privileges.extend_from_slice(Privilege::all());
+            continue;
+        }
+        let privilege = Privilege::parse(name).ok_or_else(|| {
+            Error::sql("42601", format!("unrecognized privilege type: \"{name}\""))
+        })?;
+        privileges.push(privilege);
+    }
+    privileges.sort();
+    privileges.dedup();
+    Ok(privileges)
+}
+
+fn create_role(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: String,
+    superuser: bool,
+    login: bool,
+) -> Result<QueryResult> {
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to create role"));
+    }
+    catalog::create_role(
+        tx,
+        &catalog::Role {
+            name,
+            superuser,
+            login,
+        },
+    )?;
+    Ok(QueryResult::empty())
+}
+
+fn drop_role(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    if_exists: bool,
+) -> Result<QueryResult> {
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to drop role"));
+    }
+    if name == catalog::BOOTSTRAP_USER {
+        return Err(Error::sql(
+            "42501",
+            format!("role \"{name}\" is the bootstrap superuser and cannot be dropped"),
+        ));
+    }
+    for table in catalog::list_tables(tx.as_read())? {
+        if table.owner == name {
+            return Err(Error::sql(
+                "2BP01",
+                format!(
+                    "role \"{name}\" cannot be dropped because it owns table \"{}\"",
+                    table.name
+                ),
+            ));
+        }
+    }
+    let grants = catalog::list_grants(tx.as_read(), None)?;
+    for grant in grants {
+        if grant.grantee == name {
+            catalog::delete_grant(tx, &grant.table, &grant.grantee)?;
+        }
+    }
+    if !catalog::drop_role(tx, name)? && !if_exists {
+        return Err(Error::sql(
+            "42704",
+            format!("role \"{name}\" does not exist"),
+        ));
+    }
+    Ok(QueryResult::empty())
+}
+
+fn grant(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    privileges: &[String],
+    tables: &[String],
+    grantees: &[String],
+) -> Result<QueryResult> {
+    let privileges = expand_privileges(privileges)?;
+    for table_name in tables {
+        let table = load_table(tx.as_read(), table_name)?;
+        require_owner(tx.as_read(), ctx, &table)?;
+        for grantee in grantees {
+            if grantee != "public" && catalog::get_role(tx.as_read(), grantee)?.is_none() {
+                return Err(Error::sql(
+                    "42704",
+                    format!("role \"{grantee}\" does not exist"),
+                ));
+            }
+            let mut current =
+                catalog::get_grant(tx.as_read(), &table.name, grantee)?.unwrap_or(Grant {
+                    table: table.name.clone(),
+                    grantee: grantee.clone(),
+                    privileges: Vec::new(),
+                    grant_option: false,
+                });
+            for privilege in &privileges {
+                if !current.privileges.contains(privilege) {
+                    current.privileges.push(*privilege);
+                }
+            }
+            current.privileges.sort();
+            catalog::put_grant(tx, &current)?;
+        }
+    }
+    Ok(QueryResult::empty())
+}
+
+fn revoke(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    privileges: &[String],
+    tables: &[String],
+    grantees: &[String],
+) -> Result<QueryResult> {
+    let privileges = expand_privileges(privileges)?;
+    for table_name in tables {
+        let table = load_table(tx.as_read(), table_name)?;
+        require_owner(tx.as_read(), ctx, &table)?;
+        for grantee in grantees {
+            let Some(mut current) = catalog::get_grant(tx.as_read(), &table.name, grantee)? else {
+                continue;
+            };
+            current
+                .privileges
+                .retain(|privilege| !privileges.contains(privilege));
+            if current.privileges.is_empty() {
+                catalog::delete_grant(tx, &table.name, grantee)?;
+            } else {
+                catalog::put_grant(tx, &current)?;
+            }
+        }
+    }
+    Ok(QueryResult::empty())
+}
+
+fn set_owner(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    mut table: Table,
+    role: String,
+) -> Result<QueryResult> {
+    require_owner(tx.as_read(), ctx, &table)?;
+    let role = if role.is_empty() {
+        ctx.user().to_string()
+    } else {
+        role
+    };
+    if catalog::get_role(tx.as_read(), &role)?.is_none() {
+        return Err(Error::sql(
+            "42704",
+            format!("role \"{role}\" does not exist"),
+        ));
+    }
+    table.owner = role;
+    catalog::put_table(tx, &table)?;
     Ok(QueryResult::empty())
 }
 
@@ -3081,6 +3357,7 @@ fn same_column_set(left: &[String], right: &[String]) -> bool {
 /// 校验并规范化外键定义（展开省略的父列、生成约束名）。
 fn build_foreign_keys(
     tx: &dyn ReadTransaction,
+    ctx: &ExecContext,
     table: &Table,
     defs: Vec<ForeignDef>,
 ) -> Result<Vec<ForeignKey>> {
@@ -3170,6 +3447,9 @@ fn build_foreign_keys(
                     ),
                 ));
             }
+        }
+        if parent.name != table.name {
+            require_privilege(tx, ctx, &parent, Privilege::References)?;
         }
         if !parent.is_unique_column_set(&parent_names) {
             return Err(Error::sql(
@@ -3564,10 +3844,15 @@ fn inbound_foreign_keys(tx: &dyn ReadTransaction, table: &str) -> Result<Vec<(Ta
 // TRUNCATE 与 ALTER TABLE
 // ---------------------------------------------------------------------------
 
-fn truncate(tx: &mut dyn WriteTransaction, tables: &[String]) -> Result<QueryResult> {
+fn truncate(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    tables: &[String],
+) -> Result<QueryResult> {
     let mut affected = 0;
     for name in tables {
-        load_table(tx.as_read(), name)?;
+        let table = load_table(tx.as_read(), name)?;
+        require_privilege(tx.as_read(), ctx, &table, Privilege::Truncate)?;
         tx.lock(&table_lock_key(name), true)?;
         let referenced = inbound_foreign_keys(tx.as_read(), name)?
             .into_iter()
@@ -3612,6 +3897,22 @@ fn alter_table(
     let table = load_table(tx.as_read(), name)?;
     tx.lock(&table_lock_key(name), true)?;
     match action {
+        AlterTableAction::OwnerTo(role) => set_owner(tx, ctx, table, role),
+        _ => {
+            require_owner(tx.as_read(), ctx, &table)?;
+            alter_table_action(tx, ctx, table, action, params)
+        }
+    }
+}
+
+fn alter_table_action(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    table: Table,
+    action: AlterTableAction,
+    params: &[Value],
+) -> Result<QueryResult> {
+    match action {
         AlterTableAction::RenameTable(new_name) => rename_table(tx, table, new_name),
         AlterTableAction::RenameColumn { old, new } => rename_column(tx, table, &old, &new),
         AlterTableAction::AddColumn(def) => add_column(tx, ctx, table, def, params),
@@ -3628,12 +3929,15 @@ fn alter_table(
         AlterTableAction::AddCheck { name, expression } => {
             add_check_constraint(tx, ctx, table, name, expression, params)
         }
-        AlterTableAction::AddForeignKey(def) => add_foreign_key(tx, table, def),
+        AlterTableAction::AddForeignKey(def) => add_foreign_key(tx, ctx, table, def),
         AlterTableAction::DropConstraint {
             name,
             if_exists,
             cascade,
         } => drop_constraint(tx, table, &name, if_exists, cascade),
+        AlterTableAction::OwnerTo(_) => Err(Error::internal(
+            "ALTER TABLE ... OWNER TO must be handled before generic actions",
+        )),
     }
 }
 
@@ -4171,6 +4475,7 @@ fn add_check_constraint(
 
 fn add_foreign_key(
     tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
     table: Table,
     def: ForeignDef,
 ) -> Result<QueryResult> {
@@ -4193,7 +4498,7 @@ fn add_foreign_key(
     }
     let mut def = def;
     def.name = Some(name);
-    let foreign_keys = build_foreign_keys(tx.as_read(), &table, vec![def])?;
+    let foreign_keys = build_foreign_keys(tx.as_read(), ctx, &table, vec![def])?;
     let mut candidate = table.clone();
     candidate.foreign_keys.extend(foreign_keys);
     // 已有行必须满足新外键。
@@ -4359,10 +4664,14 @@ fn expression_references(sql: &str, column: &str) -> Result<bool> {
 
 fn drop_table(
     tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
     name: &str,
     if_exists: bool,
     cascade: bool,
 ) -> Result<QueryResult> {
+    if let Some(table) = catalog::get_table(tx.as_read(), name)? {
+        require_owner(tx.as_read(), ctx, &table)?;
+    }
     if catalog::get_table(tx.as_read(), name)?.is_none() {
         if if_exists {
             return Ok(QueryResult::empty());
@@ -4407,6 +4716,7 @@ fn drop_table(
         tx.delete(&key)?;
     }
     catalog::drop_table(tx, name)?;
+    catalog::delete_table_grants(tx, name)?;
     Ok(QueryResult::empty())
 }
 

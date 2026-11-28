@@ -161,6 +161,12 @@ impl Parser<'_> {
         if self.eat_word("alter") {
             return self.parse_alter();
         }
+        if self.eat_word("grant") {
+            return self.parse_grant();
+        }
+        if self.eat_word("revoke") {
+            return self.parse_revoke();
+        }
         if self.eat_word("insert") {
             return self.parse_insert();
         }
@@ -462,6 +468,12 @@ impl Parser<'_> {
     }
 
     fn parse_create(&mut self) -> Result<Statement> {
+        if self.eat_word("role") {
+            return self.parse_create_role(false);
+        }
+        if self.eat_word("user") {
+            return self.parse_create_role(true);
+        }
         if self.eat_word("table") {
             return self.parse_create_table();
         }
@@ -612,6 +624,191 @@ impl Parser<'_> {
         }
         self.eat_word("restrict");
         false
+    }
+
+    fn parse_create_role(&mut self, user_alias: bool) -> Result<Statement> {
+        let name = self.ident()?;
+        let mut superuser = false;
+        let mut login = user_alias;
+        loop {
+            if self.eat_word("superuser") {
+                superuser = true;
+            } else if self.eat_word("nosuperuser") {
+                superuser = false;
+            } else if self.eat_word("login") {
+                login = true;
+            } else if self.eat_word("nologin") {
+                login = false;
+            } else if self.eat_word("password") {
+                // 口令认证由服务端 `--password` 统一处理，角色口令只做语法兼容。
+                match self.next() {
+                    TokenKind::String(_) | TokenKind::Word(_) => {}
+                    _ => {
+                        return Err(Error::at("42601", "expected a password", self.pos()));
+                    }
+                }
+            } else if self.eat_word("createdb")
+                || self.eat_word("nocreatedb")
+                || self.eat_word("createrole")
+                || self.eat_word("nocreaterole")
+                || self.eat_word("inherit")
+                || self.eat_word("noinherit")
+            {
+                // 暂不支持的属性：接受并忽略，避免迁移脚本直接失败。
+            } else {
+                break;
+            }
+        }
+        Ok(Statement::CreateRole {
+            name,
+            superuser,
+            login,
+        })
+    }
+
+    /// 只接受 `ON [TABLE] name`，其它对象类型（`ALL TABLES IN SCHEMA` 等）返回 `0A000`。
+    fn expect_on_table(&mut self) -> Result<()> {
+        if self.eat_word("on") {
+            self.eat_word("table");
+            return Ok(());
+        }
+        let pos = self.pos();
+        let word = match self.peek() {
+            TokenKind::Word(word) => word.to_ascii_lowercase(),
+            _ => String::new(),
+        };
+        if matches!(
+            word.as_str(),
+            "all" | "tables" | "in" | "schema" | "database" | "sequence" | "function" | "type"
+        ) {
+            return Err(Error::at(
+                "0A000",
+                "only GRANT/REVOKE ... ON table is supported",
+                pos,
+            ));
+        }
+        Err(Error::at("42601", "expected ON", pos))
+    }
+
+    fn parse_privilege_list(&mut self) -> Result<Vec<String>> {
+        let mut privileges = Vec::new();
+        loop {
+            let pos = self.pos();
+            let name = match self.next() {
+                TokenKind::Word(word) => word.to_ascii_uppercase(),
+                _ => return Err(Error::at("42601", "expected a privilege name", pos)),
+            };
+            if name == "ALL" {
+                self.eat_word("privileges");
+                privileges.push("ALL".to_string());
+            } else if matches!(
+                name.as_str(),
+                "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "REFERENCES" | "TRIGGER"
+            ) {
+                if matches!(self.peek(), TokenKind::Symbol("(")) {
+                    return Err(Error::at(
+                        "0A000",
+                        "column-level privileges are not supported",
+                        self.pos(),
+                    ));
+                }
+                privileges.push(name);
+            } else {
+                return Err(Error::at(
+                    "42601",
+                    format!("unrecognized privilege type: \"{}\"", name.to_lowercase()),
+                    pos,
+                ));
+            }
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        Ok(privileges)
+    }
+
+    fn parse_grant(&mut self) -> Result<Statement> {
+        let privileges = self.parse_privilege_list()?;
+        self.expect_on_table()?;
+        if self.eat_word("all") {
+            return Err(Error::at(
+                "0A000",
+                "GRANT ... ON ALL TABLES IN SCHEMA is not supported",
+                self.pos(),
+            ));
+        }
+        let mut tables = Vec::new();
+        loop {
+            tables.push(self.ident()?);
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        self.expect_word("to")?;
+        let mut grantees = Vec::new();
+        loop {
+            if self.eat_word("public") {
+                grantees.push("public".to_string());
+            } else {
+                grantees.push(self.ident()?);
+            }
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        if self.eat_word("with") {
+            self.expect_word("grant")?;
+            self.expect_word("option")?;
+            return Err(Error::at(
+                "0A000",
+                "WITH GRANT OPTION is not supported",
+                self.pos(),
+            ));
+        }
+        Ok(Statement::Grant {
+            privileges,
+            tables,
+            grantees,
+        })
+    }
+
+    fn parse_revoke(&mut self) -> Result<Statement> {
+        if self.eat_word("grant") {
+            self.expect_word("option")?;
+            self.expect_word("for")?;
+            return Err(Error::at(
+                "0A000",
+                "REVOKE GRANT OPTION FOR is not supported",
+                self.pos(),
+            ));
+        }
+        let privileges = self.parse_privilege_list()?;
+        self.expect_on_table()?;
+        let mut tables = Vec::new();
+        loop {
+            tables.push(self.ident()?);
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        self.expect_word("from")?;
+        let mut grantees = Vec::new();
+        loop {
+            if self.eat_word("public") {
+                grantees.push("public".to_string());
+            } else {
+                grantees.push(self.ident()?);
+            }
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        self.parse_drop_behavior();
+        Ok(Statement::Revoke {
+            privileges,
+            tables,
+            grantees,
+        })
     }
 
     fn parse_reference_clause(&mut self) -> Result<ReferenceClause> {
@@ -790,6 +987,15 @@ impl Parser<'_> {
             let name = self.ident()?;
             let cascade = self.parse_drop_behavior();
             return Ok(AlterTableAction::DropColumn { name, cascade });
+        }
+        if self.eat_word("owner") {
+            self.expect_word("to")?;
+            let role = if self.eat_word("current_user") || self.eat_word("session_user") {
+                String::new()
+            } else {
+                self.ident()?
+            };
+            return Ok(AlterTableAction::OwnerTo(role));
         }
         if self.eat_word("alter") {
             self.eat_word("column");
@@ -1105,6 +1311,13 @@ impl Parser<'_> {
     }
 
     fn parse_drop(&mut self) -> Result<Statement> {
+        if self.eat_word("role") || self.eat_word("user") {
+            let if_exists = self.parse_if_exists()?;
+            return Ok(Statement::DropRole {
+                name: self.ident()?,
+                if_exists,
+            });
+        }
         if self.eat_word("table") {
             let if_exists = self.parse_if_exists()?;
             let name = self.ident()?;

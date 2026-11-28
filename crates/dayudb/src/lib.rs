@@ -69,6 +69,15 @@ impl Database {
         Session::with_lock_manager(Arc::clone(&self.engine), Arc::clone(&self.locks))
     }
 
+    /// 以指定角色连接；权限判定基于该角色。
+    #[must_use]
+    pub fn connect_as(&self, user: impl Into<String>) -> Session {
+        let mut session =
+            Session::with_lock_manager(Arc::clone(&self.engine), Arc::clone(&self.locks));
+        session.set_user(user);
+        session
+    }
+
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path

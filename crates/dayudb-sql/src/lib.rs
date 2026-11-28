@@ -72,6 +72,8 @@ impl Error {
             Error::Catalog(CatalogError::ViewNotFound(_)) => "42P01",
             Error::Catalog(CatalogError::SequenceExists(_)) => "42P07",
             Error::Catalog(CatalogError::SequenceNotFound(_)) => "42P01",
+            Error::Catalog(CatalogError::RoleExists(_)) => "42710",
+            Error::Catalog(CatalogError::RoleNotFound(_)) => "42704",
             Error::Catalog(CatalogError::Corrupted(_)) => "XX000",
             Error::Catalog(CatalogError::Storage(error)) => storage_sqlstate(error),
             Error::Catalog(CatalogError::Encoding(_)) => "XX000",
@@ -138,6 +140,7 @@ pub struct Session {
     prepared: HashMap<String, ast::Statement>,
     cursors: HashMap<String, Cursor>,
     settings: HashMap<String, String>,
+    user: String,
 }
 
 impl Session {
@@ -158,7 +161,20 @@ impl Session {
             prepared: HashMap::new(),
             cursors: HashMap::new(),
             settings: default_settings(),
+            user: dayudb_catalog::BOOTSTRAP_USER.to_string(),
         }
+    }
+
+    /// 当前会话用户；服务端用启动包中的 `user`，嵌入式默认 `dayudb`。
+    #[must_use]
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    pub fn set_user(&mut self, user: impl Into<String>) {
+        let user = user.into();
+        self.ctx.set_user(user.clone());
+        self.user = user;
     }
 
     #[must_use]

@@ -13,6 +13,8 @@ const INDEX_TYPE: u8 = 3;
 const VIEW_TYPE: u8 = 4;
 const SEQUENCE_TYPE: u8 = 5;
 const STATS_TYPE: u8 = 6;
+const ROLE_TYPE: u8 = 7;
+const GRANT_TYPE: u8 = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -32,6 +34,10 @@ pub enum Error {
     SequenceExists(String),
     #[error("sequence not found: {0}")]
     SequenceNotFound(String),
+    #[error("role already exists: {0}")]
+    RoleExists(String),
+    #[error("role not found: {0}")]
+    RoleNotFound(String),
     #[error("corrupted catalog entry: {0}")]
     Corrupted(String),
     #[error(transparent)]
@@ -211,6 +217,8 @@ pub struct Table {
     pub unique_constraints: Vec<UniqueConstraint>,
     pub checks: Vec<CheckConstraint>,
     pub foreign_keys: Vec<ForeignKey>,
+    /// 对象属主；属主隐含该表的全部权限。
+    pub owner: String,
 }
 
 impl Table {
@@ -265,6 +273,109 @@ impl Table {
                 indices.map(|indices| (constraint.name.clone(), indices))
             })
             .collect()
+    }
+}
+
+/// 默认引导超级用户：隐式存在、不可删除。
+pub const BOOTSTRAP_USER: &str = "dayudb";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Role {
+    pub name: String,
+    pub superuser: bool,
+    pub login: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Privilege {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Truncate,
+    References,
+    Trigger,
+}
+
+impl Privilege {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Privilege::Select => "SELECT",
+            Privilege::Insert => "INSERT",
+            Privilege::Update => "UPDATE",
+            Privilege::Delete => "DELETE",
+            Privilege::Truncate => "TRUNCATE",
+            Privilege::References => "REFERENCES",
+            Privilege::Trigger => "TRIGGER",
+        }
+    }
+
+    #[must_use]
+    pub fn all() -> &'static [Privilege] {
+        &[
+            Privilege::Select,
+            Privilege::Insert,
+            Privilege::Update,
+            Privilege::Delete,
+            Privilege::Truncate,
+            Privilege::References,
+            Privilege::Trigger,
+        ]
+    }
+
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_uppercase().as_str() {
+            "SELECT" => Privilege::Select,
+            "INSERT" => Privilege::Insert,
+            "UPDATE" => Privilege::Update,
+            "DELETE" => Privilege::Delete,
+            "TRUNCATE" => Privilege::Truncate,
+            "REFERENCES" => Privilege::References,
+            "TRIGGER" => Privilege::Trigger,
+            _ => return None,
+        })
+    }
+
+    fn tag(self) -> u8 {
+        match self {
+            Privilege::Select => 1,
+            Privilege::Insert => 2,
+            Privilege::Update => 3,
+            Privilege::Delete => 4,
+            Privilege::Truncate => 5,
+            Privilege::References => 6,
+            Privilege::Trigger => 7,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Result<Self> {
+        Ok(match tag {
+            1 => Privilege::Select,
+            2 => Privilege::Insert,
+            3 => Privilege::Update,
+            4 => Privilege::Delete,
+            5 => Privilege::Truncate,
+            6 => Privilege::References,
+            7 => Privilege::Trigger,
+            other => return Err(Error::Corrupted(format!("unknown privilege {other}"))),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub table: String,
+    pub grantee: String,
+    pub privileges: Vec<Privilege>,
+    pub grant_option: bool,
+}
+
+impl Grant {
+    #[must_use]
+    pub fn grants(&self, privilege: Privilege) -> bool {
+        self.privileges.contains(&privilege)
     }
 }
 
@@ -345,6 +456,28 @@ pub fn view_key(name: &str) -> Vec<u8> {
 #[must_use]
 pub fn sequence_key(name: &str) -> Vec<u8> {
     format!("/ns/{NAMESPACE}/db/{DATABASE}/!seq/{name}").into_bytes()
+}
+
+#[must_use]
+pub fn role_key(name: &str) -> Vec<u8> {
+    let mut key = meta_prefix("rl");
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+#[must_use]
+pub fn grant_prefix(table: &str) -> Vec<u8> {
+    let mut key = meta_prefix("gr");
+    key.extend_from_slice(table.as_bytes());
+    key.push(b'/');
+    key
+}
+
+#[must_use]
+pub fn grant_key(table: &str, grantee: &str) -> Vec<u8> {
+    let mut key = grant_prefix(table);
+    key.extend_from_slice(grantee.as_bytes());
+    key
 }
 
 #[must_use]
@@ -608,11 +741,12 @@ fn encode_table(table: &Table) -> Vec<u8> {
         payload.push(foreign_key.on_delete.tag() as u8);
         payload.push(foreign_key.on_update.tag() as u8);
     }
-    encode_revisioned(TABLE_TYPE, 4, &payload)
+    push_str(&mut payload, &table.owner);
+    encode_revisioned(TABLE_TYPE, 5, &payload)
 }
 
 fn decode_table(bytes: &[u8]) -> Result<Table> {
-    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 4)
+    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 5)
         .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let name = cursor.string()?;
@@ -718,6 +852,12 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
         }
     }
 
+    let owner = if version >= 5 {
+        cursor.string()?
+    } else {
+        BOOTSTRAP_USER.to_string()
+    };
+
     Ok(Table {
         name,
         columns,
@@ -725,6 +865,161 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
         unique_constraints,
         checks,
         foreign_keys,
+        owner,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 角色与授权
+// ---------------------------------------------------------------------------
+
+pub fn create_role(tx: &mut dyn WriteTransaction, role: &Role) -> Result<()> {
+    if role.name == BOOTSTRAP_USER || get_role(tx, &role.name)?.is_some() {
+        return Err(Error::RoleExists(role.name.clone()));
+    }
+    tx.set(&role_key(&role.name), &encode_role(role))?;
+    Ok(())
+}
+
+pub fn drop_role(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
+    if name == BOOTSTRAP_USER {
+        return Err(Error::RoleNotFound(name.to_string()));
+    }
+    if get_role(tx, name)?.is_none() {
+        return Ok(false);
+    }
+    tx.delete(&role_key(name))?;
+    Ok(true)
+}
+
+pub fn get_role(tx: &dyn ReadTransaction, name: &str) -> Result<Option<Role>> {
+    if name == BOOTSTRAP_USER {
+        return Ok(Some(Role {
+            name: BOOTSTRAP_USER.to_string(),
+            superuser: true,
+            login: true,
+        }));
+    }
+    let Some(bytes) = tx.get(&role_key(name))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_role(&bytes)?))
+}
+
+pub fn list_roles(tx: &dyn ReadTransaction) -> Result<Vec<Role>> {
+    let mut roles = vec![Role {
+        name: BOOTSTRAP_USER.to_string(),
+        superuser: true,
+        login: true,
+    }];
+    for pair in tx.scan_prefix(&meta_prefix("rl"))? {
+        let (_, value) = pair?;
+        roles.push(decode_role(&value)?);
+    }
+    Ok(roles)
+}
+
+pub fn put_grant(tx: &mut dyn WriteTransaction, grant: &Grant) -> Result<()> {
+    tx.set(
+        &grant_key(&grant.table, &grant.grantee),
+        &encode_grant(grant),
+    )?;
+    Ok(())
+}
+
+pub fn get_grant(tx: &dyn ReadTransaction, table: &str, grantee: &str) -> Result<Option<Grant>> {
+    let Some(bytes) = tx.get(&grant_key(table, grantee))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_grant(&bytes)?))
+}
+
+pub fn list_grants(tx: &dyn ReadTransaction, table: Option<&str>) -> Result<Vec<Grant>> {
+    let mut grants = Vec::new();
+    let prefix = match table {
+        Some(table) => grant_prefix(table),
+        None => meta_prefix("gr"),
+    };
+    for pair in tx.scan_prefix(&prefix)? {
+        let (_, value) = pair?;
+        let grant = decode_grant(&value)?;
+        if table.is_none_or(|name| name == grant.table) {
+            grants.push(grant);
+        }
+    }
+    Ok(grants)
+}
+
+pub fn delete_grant(tx: &mut dyn WriteTransaction, table: &str, grantee: &str) -> Result<()> {
+    tx.delete(&grant_key(table, grantee))?;
+    Ok(())
+}
+
+/// 删除某张表的全部授权（`DROP TABLE` 时调用）。
+pub fn delete_table_grants(tx: &mut dyn WriteTransaction, table: &str) -> Result<()> {
+    let keys: Vec<Vec<u8>> = tx
+        .scan_prefix(&grant_prefix(table))?
+        .map(|item| item.map(|(key, _)| key))
+        .collect::<StorageResult<Vec<_>>>()?;
+    for key in keys {
+        tx.delete(&key)?;
+    }
+    Ok(())
+}
+
+fn encode_role(role: &Role) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &role.name);
+    payload.push(u8::from(role.superuser));
+    payload.push(u8::from(role.login));
+    encode_revisioned(ROLE_TYPE, 1, &payload)
+}
+
+fn decode_role(bytes: &[u8]) -> Result<Role> {
+    let payload = decode_revisioned_version(bytes, ROLE_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let name = cursor.string()?;
+    let superuser = cursor.u8()? != 0;
+    let login = cursor.u8()? != 0;
+    Ok(Role {
+        name,
+        superuser,
+        login,
+    })
+}
+
+fn encode_grant(grant: &Grant) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &grant.table);
+    push_str(&mut payload, &grant.grantee);
+    payload.push(u8::from(grant.grant_option));
+    payload.extend_from_slice(&(grant.privileges.len() as u16).to_be_bytes());
+    for privilege in &grant.privileges {
+        payload.push(privilege.tag());
+    }
+    encode_revisioned(GRANT_TYPE, 1, &payload)
+}
+
+fn decode_grant(bytes: &[u8]) -> Result<Grant> {
+    let payload = decode_revisioned_version(bytes, GRANT_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let table = cursor.string()?;
+    let grantee = cursor.string()?;
+    let grant_option = cursor.u8()? != 0;
+    let count = cursor.u16()? as usize;
+    let mut privileges = Vec::with_capacity(count);
+    for _ in 0..count {
+        privileges.push(Privilege::from_tag(cursor.u8()?)?);
+    }
+    Ok(Grant {
+        table,
+        grantee,
+        privileges,
+        grant_option,
     })
 }
 
@@ -1019,6 +1314,7 @@ mod tests {
                 name: "users_amount_check".into(),
                 expression: "amount >= 0".into(),
             }],
+            owner: BOOTSTRAP_USER.to_string(),
             foreign_keys: vec![ForeignKey {
                 name: "users_team_fkey".into(),
                 columns: vec!["id".into()],

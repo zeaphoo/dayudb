@@ -271,7 +271,7 @@ pub fn serve_connection_with_hub(
 ) -> io::Result<()> {
     let reader = ConnectionReader::Plain(stream.try_clone()?);
     let writer = WireWriter::new_plain(stream);
-    serve_connection_io(reader, writer, database, hub)
+    serve_connection_io(reader, writer, database, hub, None)
 }
 
 fn serve_connection_io(
@@ -279,13 +279,17 @@ fn serve_connection_io(
     writer: WireWriter,
     database: Arc<Database>,
     hub: Arc<NotifyHub>,
+    user: Option<String>,
 ) -> io::Result<()> {
     let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
     let _guard = ConnectionGuard {
         hub: Arc::clone(&hub),
         connection,
     };
-    let mut session = database.connect();
+    let mut session = match user {
+        Some(user) => database.connect_as(user),
+        None => database.connect(),
+    };
     let mut statements: HashMap<String, PreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, Portal> = HashMap::new();
     let mut extended_error = false;
@@ -1751,6 +1755,8 @@ fn command_tag(sql: &str, result: &QueryResult) -> String {
         "SHOW" => "SHOW".into(),
         "RESET" => "RESET".into(),
         "ANALYZE" => "ANALYZE".into(),
+        "GRANT" => "GRANT".into(),
+        "REVOKE" => "REVOKE".into(),
         "TRUNCATE" => "TRUNCATE TABLE".into(),
         "LISTEN" => "LISTEN".into(),
         "UNLISTEN" => "UNLISTEN".into(),
@@ -1955,11 +1961,15 @@ fn startup_handshake<S: Read + Write>(
     stream: &mut S,
     auth: &AuthConfig,
     startup_payload: &[u8],
-) -> io::Result<(bool, Option<u32>)> {
+) -> io::Result<(bool, Option<u32>, String)> {
     let params = startup_parameters(startup_payload);
-    let user = params.get("user").cloned().unwrap_or_default();
+    let user = params
+        .get("user")
+        .cloned()
+        .filter(|user| !user.is_empty())
+        .unwrap_or_else(|| auth.user.clone());
     if auth.password.is_some() && !sasl_authenticate(stream, auth, &user)? {
-        return Ok((false, None));
+        return Ok((false, None, user));
     }
     write_message(stream, b'R', &0u32.to_be_bytes())?;
     let application_name = params.get("application_name").cloned().unwrap_or_default();
@@ -1989,7 +1999,7 @@ fn startup_handshake<S: Read + Write>(
     backend.extend_from_slice(&secret.to_be_bytes());
     write_message(stream, b'K', &backend)?;
     write_ready_raw(stream, b'I')?;
-    Ok((true, Some(secret)))
+    Ok((true, Some(secret), user))
 }
 
 pub fn load_tls_config(
@@ -2035,10 +2045,12 @@ pub fn serve_client(
 ) -> io::Result<()> {
     let Some(config) = tls else {
         let mut stream = stream;
-        if !handshake(&mut stream, auth)? {
+        let Some(user) = handshake(&mut stream, auth)? else {
             return Ok(());
-        }
-        return serve_connection_with_hub(stream, database, hub);
+        };
+        let reader = ConnectionReader::Plain(stream.try_clone()?);
+        let writer = WireWriter::new_plain(stream);
+        return serve_connection_io(reader, writer, database, hub, Some(user));
     };
 
     let mut stream = stream;
@@ -2055,7 +2067,7 @@ pub fn serve_client(
             let Some(startup) = read_startup_message(&mut tls_stream)? else {
                 return Ok(());
             };
-            let (ok, _) = startup_handshake(&mut tls_stream, auth, &startup[4..])?;
+            let (ok, _, user) = startup_handshake(&mut tls_stream, auth, &startup[4..])?;
             if !ok {
                 return Ok(());
             }
@@ -2067,7 +2079,7 @@ pub fn serve_client(
                 connection,
                 stream: write_stream,
             })));
-            serve_connection_io(reader, writer, database, hub)
+            serve_connection_io(reader, writer, database, hub, Some(user))
         }
         80877102 => {
             if payload.len() >= 8 {
@@ -2084,7 +2096,7 @@ pub fn serve_client(
             Ok(())
         }
         196608 => {
-            let (ok, secret) = startup_handshake(&mut stream, auth, &payload[4..])?;
+            let (ok, secret, user) = startup_handshake(&mut stream, auth, &payload[4..])?;
             if !ok {
                 return Ok(());
             }
@@ -2096,7 +2108,9 @@ pub fn serve_client(
                         .insert((std::process::id() as i32, secret), target);
                 }
             }
-            serve_connection_with_hub(stream, database, hub)
+            let reader = ConnectionReader::Plain(stream.try_clone()?);
+            let writer = WireWriter::new_plain(stream);
+            serve_connection_io(reader, writer, database, hub, Some(user))
         }
         _ => {
             write_error_raw(&mut stream, "08P01", "unsupported protocol version", None)?;
@@ -2105,15 +2119,15 @@ pub fn serve_client(
     }
 }
 
-pub fn handshake(stream: &mut TcpStream, auth: &AuthConfig) -> io::Result<bool> {
+pub fn handshake(stream: &mut TcpStream, auth: &AuthConfig) -> io::Result<Option<String>> {
     loop {
         let mut length = [0u8; 4];
         if stream.read_exact(&mut length).is_err() {
-            return Ok(false);
+            return Ok(None);
         }
         let length = u32::from_be_bytes(length) as usize;
         if !(8..=MAX_MESSAGE).contains(&length) {
-            return Ok(false);
+            return Ok(None);
         }
         let mut payload = vec![0u8; length - 4];
         stream.read_exact(&mut payload)?;
@@ -2137,12 +2151,12 @@ pub fn handshake(stream: &mut TcpStream, auth: &AuthConfig) -> io::Result<bool> 
                         let _ = target.shutdown(Shutdown::Both);
                     }
                 }
-                return Ok(false);
+                return Ok(None);
             }
             196608 => {
-                let (ok, secret) = startup_handshake(stream, auth, &payload[4..])?;
+                let (ok, secret, user) = startup_handshake(stream, auth, &payload[4..])?;
                 if !ok {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if let Some(secret) = secret {
                     if let Ok(target) = stream.try_clone() {
@@ -2152,11 +2166,11 @@ pub fn handshake(stream: &mut TcpStream, auth: &AuthConfig) -> io::Result<bool> 
                             .insert((std::process::id() as i32, secret), target);
                     }
                 }
-                return Ok(true);
+                return Ok(Some(user));
             }
             _ => {
                 write_error_raw(stream, "08P01", "unsupported protocol version", None)?;
-                return Ok(false);
+                return Ok(None);
             }
         }
     }
@@ -2256,6 +2270,11 @@ mod tests {
             "ALTER TABLE"
         );
         assert_eq!(command_tag("NOTIFY chan, 'x'", &select), "NOTIFY");
+        assert_eq!(command_tag("GRANT SELECT ON t TO alice", &select), "GRANT");
+        assert_eq!(
+            command_tag("CREATE ROLE alice LOGIN", &select),
+            "CREATE ROLE"
+        );
     }
 }
 
