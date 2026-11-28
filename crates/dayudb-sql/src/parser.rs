@@ -161,6 +161,9 @@ impl Parser<'_> {
         if self.eat_word("alter") {
             return self.parse_alter();
         }
+        if self.eat_word("merge") {
+            return self.parse_merge();
+        }
         if self.eat_word("grant") {
             return self.parse_grant();
         }
@@ -855,6 +858,9 @@ impl Parser<'_> {
     }
 
     fn parse_revoke(&mut self) -> Result<Statement> {
+        if self.eat_word("merge") {
+            return self.parse_merge();
+        }
         if self.eat_word("grant") {
             self.expect_word("option")?;
             self.expect_word("for")?;
@@ -1834,6 +1840,12 @@ impl Parser<'_> {
             "intersect",
             "except",
             "from",
+            "when",
+            "then",
+            "set",
+            "values",
+            "returning",
+            "to",
         ];
         match self.peek() {
             TokenKind::Word(word) if !reserved.iter().any(|kw| word.eq_ignore_ascii_case(kw)) => {
@@ -1883,6 +1895,85 @@ impl Parser<'_> {
             table,
             filter,
             returning,
+        })
+    }
+
+    fn parse_merge(&mut self) -> Result<Statement> {
+        self.expect_word("into")?;
+        let target = self.ident()?;
+        let target_alias = self.parse_optional_alias()?;
+        self.expect_word("using")?;
+        let source = if self.eat_symbol("(") {
+            let query = self.parse_query()?;
+            self.expect_symbol(")")?;
+            let alias = self
+                .parse_optional_alias()?
+                .unwrap_or_else(|| "source".into());
+            FromItem::Derived {
+                query: Box::new(query),
+                alias,
+            }
+        } else {
+            let name = self.ident()?;
+            let alias = self.parse_optional_alias()?;
+            FromItem::Table { name, alias }
+        };
+        self.expect_word("on")?;
+        let on = self.parse_expr()?;
+        let mut whens = Vec::new();
+        while self.eat_word("when") {
+            if self.eat_word("matched") {
+                self.expect_word("then")?;
+                self.expect_word("update")?;
+                self.expect_word("set")?;
+                let mut assignments = Vec::new();
+                loop {
+                    let column = self.ident()?;
+                    self.expect_symbol("=")?;
+                    assignments.push((column, self.parse_expr()?));
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                whens.push(MergeWhen::MatchedUpdate { assignments });
+                continue;
+            }
+            self.expect_word("not")?;
+            self.expect_word("matched")?;
+            self.expect_word("then")?;
+            self.expect_word("insert")?;
+            let columns = if matches!(self.peek(), TokenKind::Symbol("(")) {
+                self.parse_column_list()?
+            } else {
+                Vec::new()
+            };
+            self.expect_word("values")?;
+            self.expect_symbol("(")?;
+            let mut values = Vec::new();
+            if !self.eat_symbol(")") {
+                loop {
+                    values.push(self.parse_expr()?);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+            }
+            whens.push(MergeWhen::NotMatchedInsert { columns, values });
+        }
+        if whens.is_empty() {
+            return Err(Error::at(
+                "42601",
+                "MERGE requires at least one WHEN clause",
+                self.pos(),
+            ));
+        }
+        Ok(Statement::Merge {
+            target,
+            target_alias,
+            source,
+            on,
+            whens,
         })
     }
 

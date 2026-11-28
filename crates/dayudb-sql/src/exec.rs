@@ -14,8 +14,8 @@ use regex::Regex;
 
 use crate::ast::{
     AlterTableAction, BinOp, CheckDef, ColumnDef, Expr, ForeignDef, FromItem, IndexColumnDef,
-    JoinKind, OnConflict, OrderBy, Query, QueryBody, Select, SelectItem, SetOp, Statement, UnOp,
-    UniqueDef,
+    JoinKind, MergeWhen, OnConflict, OrderBy, Query, QueryBody, Select, SelectItem, SetOp,
+    Statement, UnOp, UniqueDef,
 };
 use crate::value::{add_interval, coerce_numeric, parse_interval};
 use crate::{ColumnInfo, Error, QueryResult, Result, Value};
@@ -2237,6 +2237,22 @@ pub(crate) fn execute_mutation(
             filter,
             returning,
         } => delete(tx, ctx, &table, filter.as_ref(), &returning, params),
+        Statement::Merge {
+            target,
+            target_alias,
+            source,
+            on,
+            whens,
+        } => merge(
+            tx,
+            ctx,
+            &target,
+            target_alias.as_deref(),
+            &source,
+            &on,
+            &whens,
+            params,
+        ),
         Statement::Analyze { table } => analyze(tx, table.as_deref()),
         _ => Err(Error::internal("statement is not a mutation")),
     }
@@ -3847,6 +3863,139 @@ fn drop_policy(
 }
 
 // ---------------------------------------------------------------------------
+// MERGE
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn merge(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    target: &str,
+    target_alias: Option<&str>,
+    source: &FromItem,
+    on: &Expr,
+    whens: &[MergeWhen],
+    params: &[Value],
+) -> Result<QueryResult> {
+    let table = load_table(tx.as_read(), target)?;
+    let matched_update = whens.iter().find_map(|item| match item {
+        MergeWhen::MatchedUpdate { assignments } => Some(assignments),
+        MergeWhen::NotMatchedInsert { .. } => None,
+    });
+    let not_matched_insert = whens.iter().find_map(|item| match item {
+        MergeWhen::NotMatchedInsert { columns, values } => Some((columns, values)),
+        MergeWhen::MatchedUpdate { .. } => None,
+    });
+    if matched_update.is_some() {
+        require_privilege(tx.as_read(), ctx, &table, Privilege::Update)?;
+    }
+    if not_matched_insert.is_some() {
+        require_privilege(tx.as_read(), ctx, &table, Privilege::Insert)?;
+    }
+    tx.lock(&table_lock_key(target), false)?;
+
+    let qualifier = target_alias.unwrap_or(target).to_string();
+    let target_columns: Vec<ColumnMeta> = table
+        .columns
+        .iter()
+        .map(|column| ColumnMeta {
+            qualifier: Some(qualifier.clone()),
+            name: column.name.clone(),
+            ty: column.ty,
+        })
+        .collect();
+    let source_relation = build_from(tx.as_read(), ctx, source, params, None)?;
+    let source_columns = source_relation.columns.clone();
+    let mut env_columns = target_columns.clone();
+    env_columns.extend(source_columns.clone());
+
+    let mut affected = 0;
+    let mut matched_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    for source_row in &source_relation.rows {
+        let mut matches = Vec::new();
+        for (key, row) in scan_rows(tx.as_read(), &table)? {
+            let mut env_row = row.clone();
+            env_row.extend(source_row.clone());
+            let env = Env {
+                columns: &env_columns,
+                row: &env_row,
+                outer: None,
+            };
+            if eval(on, &env, ctx, params)?.truth() == Some(true) {
+                matches.push((key, row, env_row));
+            }
+        }
+        if matches.len() > 1 {
+            return Err(Error::sql(
+                "21000",
+                format!("MERGE command cannot affect row a second time on table \"{target}\""),
+            ));
+        }
+        if let Some((key, row, env_row)) = matches.pop() {
+            let Some(assignments) = matched_update else {
+                continue;
+            };
+            if !matched_keys.insert(key.clone()) {
+                continue;
+            }
+            let env = Env {
+                columns: &env_columns,
+                row: &env_row,
+                outer: None,
+            };
+            let mut updated = row.clone();
+            for (name, expression) in assignments {
+                let (index, column) = table.column(name).ok_or_else(|| {
+                    Error::sql(
+                        "42703",
+                        format!(
+                            "column \"{name}\" of relation \"{}\" does not exist",
+                            table.name
+                        ),
+                    )
+                })?;
+                updated[index] = coerce(eval(expression, &env, ctx, params)?, column.ty, name)?;
+            }
+            update_child_row(tx, ctx, &table, &key, &row, updated, 0, params)?;
+            affected += 1;
+            continue;
+        }
+        let Some((columns, values)) = not_matched_insert else {
+            continue;
+        };
+        let env = Env {
+            columns: &source_columns,
+            row: source_row,
+            outer: None,
+        };
+        let mut literals = Vec::with_capacity(values.len());
+        for expression in values {
+            literals.push(Expr::Literal(eval(expression, &env, ctx, params)?));
+        }
+        let column_slice = if columns.is_empty() {
+            None
+        } else {
+            Some(columns.as_slice())
+        };
+        let inserted = insert(
+            tx,
+            ctx,
+            target,
+            column_slice,
+            &[literals],
+            None,
+            &[],
+            params,
+        )?;
+        affected += inserted.affected;
+    }
+    Ok(QueryResult {
+        affected,
+        ..QueryResult::default()
+    })
+}
+
+// ---------------------------------------------------------------------------
 // 外键与引用完整性
 // ---------------------------------------------------------------------------
 
@@ -4298,6 +4447,8 @@ fn update_child_row(
     params: &[Value],
 ) -> Result<()> {
     validate_row(table, &new_row)?;
+    let checks = load_checks(table)?;
+    evaluate_checks(table, &checks, &new_row, ctx, params)?;
     check_outgoing_foreign_keys(tx.as_read(), table, &new_row)?;
     let indexes = catalog::list_indexes(tx.as_read(), Some(&table.name))?;
     let new_key = row_key(table, &new_row)?;

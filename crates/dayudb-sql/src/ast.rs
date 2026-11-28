@@ -44,6 +44,13 @@ pub enum Statement {
         tables: Vec<String>,
         grantees: Vec<String>,
     },
+    Merge {
+        target: String,
+        target_alias: Option<String>,
+        source: FromItem,
+        on: Expr,
+        whens: Vec<MergeWhen>,
+    },
     CreatePolicy {
         name: String,
         table: String,
@@ -186,6 +193,17 @@ pub enum Statement {
 pub enum FetchDirection {
     Forward,
     Backward,
+}
+
+#[derive(Debug, Clone)]
+pub enum MergeWhen {
+    MatchedUpdate {
+        assignments: Vec<(String, Expr)>,
+    },
+    NotMatchedInsert {
+        columns: Vec<String>,
+        values: Vec<Expr>,
+    },
 }
 
 /// `INSERT ... ON CONFLICT ...`
