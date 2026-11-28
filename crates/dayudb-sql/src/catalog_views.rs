@@ -95,6 +95,7 @@ pub(crate) fn relation(
         "pg_constraint" => Some(pg_constraint(rt, alias)?),
         "pg_policy" => Some(pg_policy(rt, alias)?),
         "pg_policies" => Some(pg_policies(rt, alias)?),
+        "pg_matviews" => Some(pg_matviews(rt, alias)?),
         "pg_stat_activity" => Some(pg_stat_activity(alias)?),
         "pg_stat_user_tables" => Some(pg_stat_user_tables(rt, alias)?),
         "pg_roles" => Some(pg_roles(rt, alias)?),
@@ -313,6 +314,20 @@ fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
             view.name,
             "v",
             view.columns.len(),
+            0,
+            false,
+            0,
+            OWNER_OID,
+            false,
+            false,
+        ));
+    }
+    for materialized in catalog::list_materialized_views(rt)? {
+        rows.push(class_row(
+            object_oid("materialized", &materialized.name),
+            materialized.name.clone(),
+            "m",
+            materialized.columns.len(),
             0,
             false,
             0,
@@ -984,6 +999,29 @@ fn empty_relation(alias: Option<&str>, name: &str) -> Relation {
         ("prattrs", ColumnType::Text),
     ];
     relation_with(alias, name, columns, Vec::new())
+}
+
+fn pg_matviews(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("schemaname", ColumnType::Text),
+        ("matviewname", ColumnType::Text),
+        ("matviewowner", ColumnType::Text),
+        ("ispopulated", ColumnType::Boolean),
+        ("definition", ColumnType::Text),
+    ];
+    let rows = catalog::list_materialized_views(rt)?
+        .into_iter()
+        .map(|view| {
+            vec![
+                text("main"),
+                text(view.name),
+                text(catalog::BOOTSTRAP_USER),
+                boolean(true),
+                text(view.sql),
+            ]
+        })
+        .collect();
+    Ok(relation_with(alias, "pg_matviews", columns, rows))
 }
 
 fn pg_stat_activity(alias: Option<&str>) -> Result<Relation> {

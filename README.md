@@ -5,7 +5,7 @@
 
 > 当前状态：M4 服务端已完成并归档；M5 已完成 schema 演进、外键、角色与表级权限、
 > 行级安全 RLS、`RETURNING`/`ON CONFLICT`；M6 已完成逻辑备份/恢复与监控视图。
-> 仍缺：物化视图/分区/生成列（M5）、物理备份与 PITR、在线 DDL、审计（M6）、
+> 仍缺：分区表与 `JSONB`/新类型（M5）、物理备份与 PITR、在线 DDL、审计（M6）、
 > 向量化与并行执行（M7）。M4 包含 pgwire v3 简单/扩展查询、SCRAM、TLS、COPY、
 > LISTEN/NOTIFY、SQL 游标、SQL 预处理语句、`pg_catalog`/`information_schema`
 > 只读兼容视图、取消请求与优雅关闭；psql/psycopg2/SQLAlchemy/JDBC 已冒烟验证，
@@ -17,6 +17,9 @@
 - 类型：`BIGINT`、`DOUBLE PRECISION`、`NUMERIC(p,s)`、`TEXT`、`BOOLEAN`、`DATE`、`TIME`、
   `TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL`、`BYTEA`、`NULL`；`CAST` 与三值逻辑。
 - `MERGE INTO ... USING ... ON ... WHEN MATCHED THEN UPDATE / WHEN NOT MATCHED THEN INSERT`。
+- 生成列：`GENERATED ALWAYS AS (expr) STORED`，写入时自动计算、显式写入返回 `428C9`。
+- 物化视图：`CREATE MATERIALIZED VIEW ... AS SELECT`、`REFRESH MATERIALIZED VIEW`、
+  `DROP MATERIALIZED VIEW`；元数据见 `pg_matviews` 与 `pg_class.relkind='m'`。
 - 函数与触发器：`CREATE [OR REPLACE] FUNCTION ... RETURNS ... LANGUAGE sql|plpgsql AS $$ ... $$`
   （SQL 体或 PL/pgSQL 子集：`BEGIN/END`、`RETURN`、`IF/ELSIF/ELSE`、触发器内的 DML）、`DROP FUNCTION`；
   `CREATE TRIGGER ... BEFORE|AFTER INSERT|UPDATE|DELETE ... WHEN (NEW./OLD.) EXECUTE FUNCTION`、

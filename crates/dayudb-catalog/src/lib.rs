@@ -17,6 +17,7 @@ const ROLE_TYPE: u8 = 7;
 const GRANT_TYPE: u8 = 8;
 const FUNCTION_TYPE: u8 = 9;
 const TRIGGER_TYPE: u8 = 10;
+const MATERIALIZED_TYPE: u8 = 11;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -44,6 +45,8 @@ pub enum Error {
     FunctionExists(String),
     #[error("trigger already exists: {0}")]
     TriggerExists(String),
+    #[error("materialized view already exists: {0}")]
+    MaterializedViewExists(String),
     #[error("corrupted catalog entry: {0}")]
     Corrupted(String),
     #[error(transparent)]
@@ -130,6 +133,31 @@ pub struct Column {
     pub ty: ColumnType,
     pub not_null: bool,
     pub default: Option<String>,
+    /// `GENERATED ALWAYS AS (expr) STORED`；有值时不允许显式写入。
+    pub generated: Option<String>,
+}
+
+impl Column {
+    /// 便于构造普通列。
+    #[must_use]
+    pub fn plain(name: &str, ty: ColumnType, not_null: bool, default: Option<String>) -> Self {
+        Self {
+            name: name.to_string(),
+            ty,
+            not_null,
+            default,
+            generated: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedView {
+    pub name: String,
+    /// 定义用的 SELECT 语句文本。
+    pub sql: String,
+    /// 列名与类型，来自定义查询的输出。
+    pub columns: Vec<Column>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -616,6 +644,18 @@ pub fn trigger_key(table: &str, name: &str) -> Vec<u8> {
 }
 
 #[must_use]
+pub fn materialized_key(name: &str) -> Vec<u8> {
+    let mut key = meta_prefix("mv");
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+#[must_use]
+pub fn materialized_row_prefix(name: &str) -> Vec<u8> {
+    format!("/ns/{NAMESPACE}/db/{DATABASE}/mv/{name}/r/").into_bytes()
+}
+
+#[must_use]
 pub fn stats_key(table: &str) -> Vec<u8> {
     let mut key = meta_prefix("st");
     key.extend_from_slice(table.as_bytes());
@@ -877,6 +917,17 @@ fn encode_table(table: &Table) -> Vec<u8> {
         payload.push(foreign_key.on_update.tag() as u8);
     }
     push_str(&mut payload, &table.owner);
+    let generated: Vec<(usize, &str)> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| column.generated.as_deref().map(|expr| (index, expr)))
+        .collect();
+    payload.extend_from_slice(&(generated.len() as u16).to_be_bytes());
+    for (index, expression) in generated {
+        payload.extend_from_slice(&(index as u16).to_be_bytes());
+        push_str(&mut payload, expression);
+    }
     payload.push(u8::from(table.row_security));
     payload.push(u8::from(table.force_row_security));
     payload.extend_from_slice(&(table.policies.len() as u16).to_be_bytes());
@@ -898,11 +949,11 @@ fn encode_table(table: &Table) -> Vec<u8> {
             }
         }
     }
-    encode_revisioned(TABLE_TYPE, 6, &payload)
+    encode_revisioned(TABLE_TYPE, 7, &payload)
 }
 
 fn decode_table(bytes: &[u8]) -> Result<Table> {
-    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 6)
+    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 7)
         .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let name = cursor.string()?;
@@ -927,6 +978,7 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
             ty,
             not_null: flags & 0b01 != 0,
             default: None,
+            generated: None,
         });
     }
     let pk_count = cursor.u16()? as usize;
@@ -1013,6 +1065,17 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
     } else {
         BOOTSTRAP_USER.to_string()
     };
+
+    if version >= 7 {
+        let count = cursor.u16()? as usize;
+        for _ in 0..count {
+            let index = cursor.u16()? as usize;
+            let expression = cursor.string()?;
+            if let Some(column) = columns.get_mut(index) {
+                column.generated = Some(expression);
+            }
+        }
+    }
 
     let mut row_security = false;
     let mut force_row_security = false;
@@ -1290,6 +1353,95 @@ fn decode_trigger(bytes: &[u8]) -> Result<Trigger> {
         when,
         function,
     })
+}
+
+pub fn create_materialized_view(
+    tx: &mut dyn WriteTransaction,
+    view: &MaterializedView,
+) -> Result<()> {
+    if get_materialized_view(tx, &view.name)?.is_some() {
+        return Err(Error::MaterializedViewExists(view.name.clone()));
+    }
+    tx.set(&materialized_key(&view.name), &encode_materialized(view))?;
+    Ok(())
+}
+
+pub fn put_materialized_view(tx: &mut dyn WriteTransaction, view: &MaterializedView) -> Result<()> {
+    tx.set(&materialized_key(&view.name), &encode_materialized(view))?;
+    Ok(())
+}
+
+pub fn get_materialized_view(
+    tx: &dyn ReadTransaction,
+    name: &str,
+) -> Result<Option<MaterializedView>> {
+    let Some(bytes) = tx.get(&materialized_key(name))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_materialized(&bytes)?))
+}
+
+pub fn list_materialized_views(tx: &dyn ReadTransaction) -> Result<Vec<MaterializedView>> {
+    let mut views = Vec::new();
+    for pair in tx.scan_prefix(&meta_prefix("mv"))? {
+        let (_, value) = pair?;
+        views.push(decode_materialized(&value)?);
+    }
+    Ok(views)
+}
+
+pub fn drop_materialized_view(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
+    if get_materialized_view(tx, name)?.is_none() {
+        return Ok(false);
+    }
+    tx.delete(&materialized_key(name))?;
+    let keys: Vec<Vec<u8>> = tx
+        .scan_prefix(&materialized_row_prefix(name))?
+        .map(|item| item.map(|(key, _)| key))
+        .collect::<StorageResult<Vec<_>>>()?;
+    for key in keys {
+        tx.delete(&key)?;
+    }
+    Ok(true)
+}
+
+fn encode_materialized(view: &MaterializedView) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &view.name);
+    push_str(&mut payload, &view.sql);
+    payload.extend_from_slice(&(view.columns.len() as u16).to_be_bytes());
+    for column in &view.columns {
+        push_str(&mut payload, &column.name);
+        payload.push(column.ty.tag());
+        if let ColumnType::Numeric { precision, scale } = column.ty {
+            payload.push(precision);
+            payload.push(scale);
+        }
+    }
+    encode_revisioned(MATERIALIZED_TYPE, 1, &payload)
+}
+
+fn decode_materialized(bytes: &[u8]) -> Result<MaterializedView> {
+    let payload = decode_revisioned_version(bytes, MATERIALIZED_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let name = cursor.string()?;
+    let sql = cursor.string()?;
+    let count = cursor.u16()? as usize;
+    let mut columns = Vec::with_capacity(count);
+    for _ in 0..count {
+        let column_name = cursor.string()?;
+        let ty = match ColumnType::from_tag(cursor.u8()?)? {
+            ColumnType::Numeric { .. } => ColumnType::Numeric {
+                precision: cursor.u8()?,
+                scale: cursor.u8()?,
+            },
+            other => other,
+        };
+        columns.push(Column::plain(&column_name, ty, false, None));
+    }
+    Ok(MaterializedView { name, sql, columns })
 }
 
 // ---------------------------------------------------------------------------
@@ -1711,12 +1863,14 @@ mod tests {
                     ty: ColumnType::BigInt,
                     not_null: true,
                     default: None,
+                    generated: None,
                 },
                 Column {
                     name: "name".into(),
                     ty: ColumnType::Text,
                     not_null: true,
                     default: None,
+                    generated: None,
                 },
                 Column {
                     name: "amount".into(),
@@ -1726,6 +1880,7 @@ mod tests {
                     },
                     not_null: false,
                     default: Some("0".into()),
+                    generated: None,
                 },
             ],
             primary_key: vec!["id".into()],

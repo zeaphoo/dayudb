@@ -44,6 +44,19 @@ pub enum Statement {
         tables: Vec<String>,
         grantees: Vec<String>,
     },
+    CreateMaterializedView {
+        name: String,
+        columns: Vec<String>,
+        sql: String,
+        if_not_exists: bool,
+    },
+    RefreshMaterializedView {
+        name: String,
+    },
+    DropMaterializedView {
+        name: String,
+        if_exists: bool,
+    },
     CreateFunction {
         name: String,
         args: Vec<(String, ColumnType)>,
@@ -397,6 +410,8 @@ pub struct ColumnDef {
     pub primary: bool,
     pub default: Option<String>,
     pub references: Option<ReferenceClause>,
+    /// `GENERATED ALWAYS AS (expr) STORED`
+    pub generated: Option<String>,
 }
 
 #[derive(Debug, Clone)]

@@ -1777,6 +1777,30 @@ fn load_relation(
             keys: Vec::new(),
         });
     }
+    if let Some(materialized) = catalog::get_materialized_view(rt, name)? {
+        let qualifier = Some(alias.unwrap_or(name).to_string());
+        let columns = materialized
+            .columns
+            .iter()
+            .map(|column| ColumnMeta {
+                qualifier: qualifier.clone(),
+                name: column.name.clone(),
+                ty: column.ty,
+            })
+            .collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        let mut keys = Vec::new();
+        for item in rt.scan_prefix(&catalog::materialized_row_prefix(name))? {
+            let (key, bytes) = item?;
+            rows.push(decode_row_columns(&materialized.columns, &bytes)?);
+            keys.push(key);
+        }
+        return Ok(Relation {
+            columns,
+            rows,
+            keys,
+        });
+    }
     if let Some(table) = catalog::get_table(rt, name)? {
         require_privilege(rt, ctx, &table, Privilege::Select)?;
         let mut columns = Vec::new();
@@ -2275,6 +2299,16 @@ pub(crate) fn execute_mutation(
             filter,
             returning,
         } => delete(tx, ctx, &table, filter.as_ref(), &returning, params),
+        Statement::CreateMaterializedView {
+            name,
+            columns,
+            sql,
+            if_not_exists,
+        } => create_materialized_view(tx, ctx, name, columns, sql, if_not_exists),
+        Statement::RefreshMaterializedView { name } => refresh_materialized_view(tx, ctx, &name),
+        Statement::DropMaterializedView { name, if_exists } => {
+            drop_materialized_view(tx, ctx, &name, if_exists)
+        }
         Statement::CreateFunction {
             name,
             args,
@@ -2432,6 +2466,21 @@ fn create_table(
         }
     }
 
+    for column in &columns {
+        if let Some(expression) = &column.generated {
+            if column.default.is_some() {
+                return Err(Error::sql(
+                    "42601",
+                    format!(
+                        "column \"{}\" cannot have both DEFAULT and GENERATED",
+                        column.name
+                    ),
+                ));
+            }
+            crate::parser::parse_expression(expression)?;
+        }
+    }
+
     let mut table = Table {
         name,
         columns: columns
@@ -2441,6 +2490,7 @@ fn create_table(
                 ty: column.ty,
                 not_null: column.not_null || column.primary,
                 default: column.default,
+                generated: column.generated,
             })
             .collect(),
         primary_key,
@@ -2646,13 +2696,17 @@ fn encode_stored_row(values: &[Value]) -> Vec<u8> {
 }
 
 fn decode_stored_row(table: &Table, bytes: &[u8]) -> Result<Vec<Value>> {
+    decode_row_columns(&table.columns, bytes)
+}
+
+fn decode_row_columns(columns: &[catalog::Column], bytes: &[u8]) -> Result<Vec<Value>> {
     let payload = decode_revisioned(bytes, ROW_TYPE, 1)?;
     let cells = dayudb_encoding::decode_row(payload)?;
-    if cells.len() != table.columns.len() {
+    if cells.len() != columns.len() {
         return Err(Error::internal("row column count does not match schema"));
     }
     let mut values = Vec::with_capacity(cells.len());
-    for (cell, column) in cells.into_iter().zip(&table.columns) {
+    for (cell, column) in cells.into_iter().zip(columns) {
         values.push(match cell {
             None => Value::Null,
             Some(bytes) => Value::decode_cell(column.ty, &bytes)?,
@@ -2822,6 +2876,17 @@ fn insert(
     tx.lock(&table_lock_key(table_name), false)?;
 
     let insert_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Insert, true)?;
+    let generated: Vec<(usize, Expr)> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| {
+            column
+                .generated
+                .as_deref()
+                .map(|text| crate::parser::parse_expression(text).map(|expr| (index, expr)))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut result_columns: Vec<ColumnInfo> = Vec::new();
     let mut result_rows: Vec<Vec<Value>> = Vec::new();
     let targets: Vec<usize> = match columns {
@@ -2850,6 +2915,21 @@ fn insert(
         }
         None => (0..table.columns.len()).collect(),
     };
+
+    for index in targets.iter() {
+        if generated
+            .iter()
+            .any(|(generated_index, _)| generated_index == index)
+        {
+            return Err(Error::sql(
+                "428C9",
+                format!(
+                    "column \"{}\" can only be updated to DEFAULT",
+                    table.columns[*index].name
+                ),
+            ));
+        }
+    }
 
     let mut affected = 0;
     for expressions in rows {
@@ -2897,6 +2977,20 @@ fn insert(
         }
         for (index, column) in table.columns.iter().enumerate() {
             values[index] = coerce(values[index].clone(), column.ty, &column.name)?;
+        }
+        let generated_columns = table_columns(&table);
+        for (index, expression) in &generated {
+            let env = Env {
+                columns: &generated_columns,
+                row: &values,
+                outer: None,
+            };
+            let column = &table.columns[*index];
+            values[*index] = coerce(
+                eval(expression, &env, ctx, params)?,
+                column.ty,
+                &column.name,
+            )?;
         }
         validate_row(&table, &values)?;
         evaluate_checks(&table, &checks, &values, ctx, params)?;
@@ -3082,7 +3176,14 @@ fn update(
                 format!("column \"{name}\" assigned more than once"),
             ));
         }
-        if table.column(name).is_none() {
+        if let Some((_, column)) = table.column(name) {
+            if column.generated.is_some() {
+                return Err(Error::sql(
+                    "428C9",
+                    format!("column \"{name}\" can only be updated to DEFAULT"),
+                ));
+            }
+        } else {
             return Err(Error::sql(
                 "42703",
                 format!(
@@ -3092,6 +3193,18 @@ fn update(
             ));
         }
     }
+
+    let generated: Vec<(usize, Expr)> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| {
+            column
+                .generated
+                .as_deref()
+                .map(|text| crate::parser::parse_expression(text).map(|expr| (index, expr)))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     let using_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Update, false)?;
     let check_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Update, true)?;
@@ -3129,6 +3242,20 @@ fn update(
         for (name, expression) in assignments {
             let (index, column) = table.column(name).expect("validated above");
             values[index] = coerce(eval(expression, &env, ctx, params)?, column.ty, name)?;
+        }
+        let generated_columns = table_columns(&table);
+        for (index, expression) in &generated {
+            let env = Env {
+                columns: &generated_columns,
+                row: &values,
+                outer: None,
+            };
+            let column = &table.columns[*index];
+            values[*index] = coerce(
+                eval(expression, &env, ctx, params)?,
+                column.ty,
+                &column.name,
+            )?;
         }
         if !fire_triggers(
             tx,
@@ -4011,6 +4138,152 @@ fn drop_policy(
     };
     table.policies.remove(position);
     catalog::put_table(tx, &table)?;
+    Ok(QueryResult::empty())
+}
+
+// ---------------------------------------------------------------------------
+// 物化视图
+// ---------------------------------------------------------------------------
+
+fn materialized_rows(
+    ctx: &mut ExecContext,
+    sql: &str,
+    params: &[Value],
+) -> Result<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+    let statement = crate::parser::parse(sql)?;
+    let Statement::Select(query) = statement else {
+        return Err(Error::sql(
+            "42601",
+            "materialized view must be defined by SELECT",
+        ));
+    };
+    let read = ctx.engine.begin_read()?;
+    let relation = execute_query_inner(&*read, ctx, &query, params, None)?;
+    let columns = relation
+        .columns
+        .iter()
+        .map(|column| ColumnInfo {
+            name: column.name.clone(),
+            ty: column.ty,
+        })
+        .collect();
+    Ok((columns, relation.rows))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_materialized_view(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    name: String,
+    columns: Vec<String>,
+    sql: String,
+    if_not_exists: bool,
+) -> Result<QueryResult> {
+    if catalog::get_table(tx.as_read(), &name)?.is_some()
+        || catalog::get_view(tx.as_read(), &name)?.is_some()
+        || catalog::get_materialized_view(tx.as_read(), &name)?.is_some()
+    {
+        if if_not_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P07",
+            format!("relation \"{name}\" already exists"),
+        ));
+    }
+    let (mut result_columns, rows) = materialized_rows(ctx, &sql, &[])?;
+    if !columns.is_empty() {
+        if columns.len() != result_columns.len() {
+            return Err(Error::sql(
+                "42P17",
+                "materialized view column count does not match definition",
+            ));
+        }
+        for (column, alias) in result_columns.iter_mut().zip(columns) {
+            column.name = alias;
+        }
+    }
+    let view = catalog::MaterializedView {
+        name: name.clone(),
+        sql,
+        columns: result_columns
+            .iter()
+            .map(|column| catalog::Column::plain(&column.name, column.ty, false, None))
+            .collect(),
+    };
+    catalog::create_materialized_view(tx, &view)?;
+    write_materialized_rows(tx, &name, &rows)?;
+    Ok(QueryResult::empty())
+}
+
+fn write_materialized_rows(
+    tx: &mut dyn WriteTransaction,
+    name: &str,
+    rows: &[Vec<Value>],
+) -> Result<()> {
+    for (index, row) in rows.iter().enumerate() {
+        let mut key = catalog::materialized_row_prefix(name);
+        key.extend_from_slice(&(index as u64).to_be_bytes());
+        tx.set(&key, &encode_stored_row(row))?;
+    }
+    Ok(())
+}
+
+fn refresh_materialized_view(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    name: &str,
+) -> Result<QueryResult> {
+    let view = catalog::get_materialized_view(tx.as_read(), name)?.ok_or_else(|| {
+        Error::sql(
+            "42P01",
+            format!("materialized view \"{name}\" does not exist"),
+        )
+    })?;
+    let (columns, rows) = materialized_rows(ctx, &view.sql, &[])?;
+    let keys: Vec<Vec<u8>> = tx
+        .scan_prefix(&catalog::materialized_row_prefix(name))?
+        .map(|item| item.map(|(key, _)| key))
+        .collect::<std::result::Result<_, _>>()?;
+    for key in keys {
+        tx.delete(&key)?;
+    }
+    write_materialized_rows(tx, name, &rows)?;
+    let updated = catalog::MaterializedView {
+        name: view.name,
+        sql: view.sql,
+        columns: columns
+            .iter()
+            .map(|column| catalog::Column::plain(&column.name, column.ty, false, None))
+            .collect(),
+    };
+    catalog::put_materialized_view(tx, &updated)?;
+    Ok(QueryResult::empty())
+}
+
+fn drop_materialized_view(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    if_exists: bool,
+) -> Result<QueryResult> {
+    let Some(view) = catalog::get_materialized_view(tx.as_read(), name)? else {
+        if if_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P01",
+            format!("materialized view \"{name}\" does not exist"),
+        ));
+    };
+    let _ = view;
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql(
+            "42501",
+            "permission denied to drop materialized view",
+        ));
+    }
+    catalog::drop_materialized_view(tx, name)?;
     Ok(QueryResult::empty())
 }
 
@@ -5817,6 +6090,7 @@ fn add_column(
         ty: def.ty,
         not_null: def.not_null,
         default: def.default,
+        generated: def.generated,
     });
     catalog::put_table(tx, &table)?;
     catalog::delete_stats(tx, &table.name)?;

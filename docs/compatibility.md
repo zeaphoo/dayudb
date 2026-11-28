@@ -58,7 +58,8 @@ PostgreSQL 17 客户端工具与 dayudb `dayudb-server`。
 - 函数/触发器已支持 SQL 与 PL/pgSQL 子集（`BEGIN/END`、`RETURN`、`IF/ELSIF/ELSE`、触发器内 DML）；
   不支持 `DECLARE` 变量、循环、异常、`RAISE`、`SECURITY DEFINER`、`INSTEAD OF`、
   `FOR EACH STATEMENT` 触发器；`DROP FUNCTION` 不检查触发器依赖。
-- 未实现 M5 的物化视图、分区、生成列、`JSONB` 运算符与新类型。
+- 物化视图已支持（非并发 `REFRESH`）；生成列已支持（`STORED`）。
+- 未实现 M5 的分区表、`JSONB` 运算符与路径索引、`UUID`/`ARRAY`/`ENUM`/`DOMAIN`。
 - `RETURNING`、`ON CONFLICT DO NOTHING/DO UPDATE`、`MERGE` 已支持；不支持
   `ON CONFLICT ON CONSTRAINT`、`RETURNING OLD/NEW`、`WHEN MATCHED AND ...`、
   `WHEN NOT MATCHED BY SOURCE`。

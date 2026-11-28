@@ -161,6 +161,14 @@ impl Parser<'_> {
         if self.eat_word("alter") {
             return self.parse_alter();
         }
+        if self.eat_word("refresh") {
+            self.expect_word("materialized")?;
+            self.expect_word("view")?;
+            self.eat_word("concurrently");
+            return Ok(Statement::RefreshMaterializedView {
+                name: self.ident()?,
+            });
+        }
         if self.eat_word("merge") {
             return self.parse_merge();
         }
@@ -477,6 +485,10 @@ impl Parser<'_> {
         if self.eat_word("user") {
             return self.parse_create_role(true);
         }
+        if self.eat_word("materialized") {
+            self.expect_word("view")?;
+            return self.parse_create_materialized_view();
+        }
         if self.eat_word("trigger") {
             return self.parse_create_trigger();
         }
@@ -609,6 +621,7 @@ impl Parser<'_> {
             primary: false,
             default: None,
             references: None,
+            generated: None,
         };
         loop {
             if self.eat_word("primary") {
@@ -621,6 +634,12 @@ impl Parser<'_> {
                 column.unique = true;
             } else if self.eat_word("default") {
                 column.default = Some(self.parse_expression_text()?);
+            } else if self.eat_word("generated") {
+                self.expect_word("always")?;
+                self.expect_word("as")?;
+                let expression = self.parse_parenthesized_expression_text()?;
+                self.expect_word("stored")?;
+                column.generated = Some(expression);
             } else if self.eat_word("references") {
                 column.references = Some(self.parse_reference_tail()?);
             } else if self.eat_word("constraint") {
@@ -644,6 +663,27 @@ impl Parser<'_> {
         }
         self.eat_word("restrict");
         false
+    }
+
+    fn parse_create_materialized_view(&mut self) -> Result<Statement> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.ident()?;
+        let columns = if matches!(self.peek(), TokenKind::Symbol("(")) {
+            self.parse_column_list()?
+        } else {
+            Vec::new()
+        };
+        self.expect_word("as")?;
+        let start = self.pos;
+        let _ = self.parse_query()?;
+        let end = self.pos;
+        let sql = self.text_between(start, end);
+        Ok(Statement::CreateMaterializedView {
+            name,
+            columns,
+            sql,
+            if_not_exists,
+        })
     }
 
     fn parse_create_trigger(&mut self) -> Result<Statement> {
@@ -1054,6 +1094,14 @@ impl Parser<'_> {
     }
 
     fn parse_revoke(&mut self) -> Result<Statement> {
+        if self.eat_word("refresh") {
+            self.expect_word("materialized")?;
+            self.expect_word("view")?;
+            self.eat_word("concurrently");
+            return Ok(Statement::RefreshMaterializedView {
+                name: self.ident()?,
+            });
+        }
         if self.eat_word("merge") {
             return self.parse_merge();
         }
@@ -1636,6 +1684,14 @@ impl Parser<'_> {
                 self.expect_symbol(")")?;
             }
             return Ok(Statement::DropFunction { name, if_exists });
+        }
+        if self.eat_word("materialized") {
+            self.expect_word("view")?;
+            let if_exists = self.parse_if_exists()?;
+            return Ok(Statement::DropMaterializedView {
+                name: self.ident()?,
+                if_exists,
+            });
         }
         if self.eat_word("trigger") {
             let if_exists = self.parse_if_exists()?;
