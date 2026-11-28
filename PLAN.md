@@ -14,6 +14,30 @@
 
 ---
 
+## 零、当前进度（按里程碑）
+
+> 详细交付记录见 `openspec/changes/archive/`；每条能力都有对应的 spec 与测试。
+
+| 里程碑 | 状态 | 已交付 | 仍缺 |
+| --- | --- | --- | --- |
+| M0 内核骨架 | ✅ | encoding、Engine trait、Fjall 适配器、Catalog、最小 DDL/DML、嵌入式 API | — |
+| M1 SQL 核心 | ✅（除 SSI） | 完整类型、`CHECK`/复合约束、二级索引、索引选择、`EXPLAIN`、RC/RR、savepoint、行锁 | `SERIALIZABLE` 仍返回 `0A000`（未做 SSI） |
+| M2 关系能力 | ✅ | join、子查询、聚合、集合运算、视图、序列 | — |
+| M3 优化器 | ◐ 部分 | `ANALYZE` 统计（null_frac/distinct/min/max）、代价模型、索引选择、`EXPLAIN`/`EXPLAIN ANALYZE`、计划缓存 | MCV 与直方图、采样 `ANALYZE`、连接重排、`MergeJoin`、位图/仅索引扫描、`EXPLAIN (BUFFERS)` |
+| M4 服务端 | ✅ | pgwire v3 全量查询协议、SCRAM/TLS、`COPY`（文本）、游标、预处理语句、`LISTEN/NOTIFY`、取消、`pg_catalog`/`information_schema` | CSV/BINARY `COPY`、绝对意义上的查询中断 |
+| M5 企业特性 | ◐ 部分 | schema 演进（`TRUNCATE`/`ALTER TABLE`）、外键与引用完整性、角色与表级权限、RLS、`RETURNING`/`ON CONFLICT`、`MERGE` | 存储过程与 PL/pgSQL、触发器、物化视图、分区、生成列、`JSONB` 运算符与路径索引、`UUID`/`ARRAY`/`ENUM`/`DOMAIN` |
+| M6 备份与运维 | ◐ 部分 | 逻辑备份/恢复（`dayudb --backup/--restore`）、`pg_stat_activity`、`pg_stat_user_tables` | 物理备份、变更日志与 PITR、在线 DDL、审计日志、`pg_stat_statements` |
+| M7 性能 | ❌ | — | 向量化 `Batch` 执行、并行扫描/连接/聚合、`work_mem` 落盘 spill、列存、TPC-C/TPC-H 基准与门禁 |
+
+**下一步建议顺序**：
+
+1. M5 剩余：`CREATE FUNCTION/PROCEDURE` + PL/pgSQL 子集 + `CREATE TRIGGER`（依赖已有的表达式求值与权限体系）。
+2. M5 剩余：物化视图 → 分区表 → 生成列 → `JSONB` 与路径索引 → 新类型（`UUID`/`ARRAY`/`ENUM`/`DOMAIN`）。
+3. M6 剩余：变更日志 `!chg/{csn}` + 基础备份 + `pitr` 重放；在线 DDL 分片重写；审计日志。
+4. M3 补齐与 M7 并行推进：直方图/MCV、`MergeJoin`、位图扫描、`Batch` 向量化、并行扫描。
+
+---
+
 ## 一、总体架构
 
 ```
