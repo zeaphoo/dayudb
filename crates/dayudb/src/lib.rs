@@ -2,12 +2,15 @@
 //!
 //! 服务端形态将复用同一 `Session`，因此这里是两种部署方式的共同入口。
 
+mod backup;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dayudb_storage::{Durability, Engine, EngineOptions};
 use dayudb_storage_fjall::FjallEngine;
 
+pub use backup::{dump, restore, BackupError};
 pub use dayudb_catalog::ColumnType;
 pub use dayudb_sql::value::{
     parse_bytea, parse_date, parse_interval, parse_numeric, parse_time, parse_timestamp,

@@ -1,5 +1,6 @@
 //! dayudb 的 SQL 前端与执行器。
 
+pub mod activity;
 pub mod ast;
 mod catalog_views;
 mod exec;
@@ -141,6 +142,7 @@ pub struct Session {
     cursors: HashMap<String, Cursor>,
     settings: HashMap<String, String>,
     user: String,
+    pid: i64,
 }
 
 impl Session {
@@ -151,6 +153,7 @@ impl Session {
 
     #[must_use]
     pub fn with_lock_manager(engine: Arc<dyn Engine>, locks: Arc<LockManager>) -> Self {
+        let pid = activity::register(dayudb_catalog::BOOTSTRAP_USER);
         Self {
             ctx: exec::ExecContext::new(Arc::clone(&engine)),
             engine,
@@ -162,6 +165,7 @@ impl Session {
             cursors: HashMap::new(),
             settings: default_settings(),
             user: dayudb_catalog::BOOTSTRAP_USER.to_string(),
+            pid,
         }
     }
 
@@ -173,8 +177,15 @@ impl Session {
 
     pub fn set_user(&mut self, user: impl Into<String>) {
         let user = user.into();
+        activity::set_user(self.pid, &user);
         self.ctx.set_user(user.clone());
         self.user = user;
+    }
+
+    /// 会话在后端进程内的编号，对应 `pg_stat_activity.pid`。
+    #[must_use]
+    pub fn pid(&self) -> i64 {
+        self.pid
     }
 
     #[must_use]
@@ -213,6 +224,13 @@ impl Session {
     }
 
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
+        activity::set_query(self.pid, activity::STATE_ACTIVE, sql);
+        let result = self.execute_inner(sql, params);
+        activity::set_query(self.pid, activity::STATE_IDLE, "");
+        result
+    }
+
+    fn execute_inner(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         let statement = if let Some(cached) = self.cache.get(sql) {
             cached.clone()
         } else {
@@ -685,5 +703,11 @@ fn to_result(relation: exec::Relation) -> QueryResult {
             .collect(),
         rows: relation.rows,
         affected: 0,
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        activity::unregister(self.pid);
     }
 }

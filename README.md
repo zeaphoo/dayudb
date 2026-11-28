@@ -3,8 +3,10 @@
 纯 Rust 编写的单机关系型数据库。目标能力对标 PostgreSQL，部分企业特性参考 Oracle；
 提供**嵌入式库**与**独立服务端**两种形态，共用同一套内核。
 
-> 当前状态：M4 服务端已完成并归档，M5 企业特性进行中（已完成 schema 演进
-> `TRUNCATE`/`ALTER TABLE`、外键与引用完整性、角色与表级权限、行级安全 RLS）。M4 包含 pgwire v3 简单/扩展查询、SCRAM、TLS、COPY、
+> 当前状态：M4 服务端已完成并归档；M5 已完成 schema 演进、外键、角色与表级权限、
+> 行级安全 RLS、`RETURNING`/`ON CONFLICT`；M6 已完成逻辑备份/恢复与监控视图。
+> 仍缺：存储过程/触发器/物化视图/分区/生成列（M5）、物理备份与 PITR、在线 DDL、审计（M6）、
+> 向量化与并行执行（M7）。M4 包含 pgwire v3 简单/扩展查询、SCRAM、TLS、COPY、
 > LISTEN/NOTIFY、SQL 游标、SQL 预处理语句、`pg_catalog`/`information_schema`
 > 只读兼容视图、取消请求与优雅关闭；psql/psycopg2/SQLAlchemy/JDBC 已冒烟验证，
 > `pg_regress` 适配子集通过（见 `docs/compatibility.md`）。
@@ -59,6 +61,24 @@ M5 不承诺（本轮）：`ALTER COLUMN ... TYPE`、主键增删、列级权限
 `ALTER POLICY`、存储过程/触发器、
 物化视图、分区、`JSONB`、`MERGE`、延迟约束（`DEFERRABLE`）与 `MATCH FULL`；
 CSV/BINARY COPY、窗口函数/CTE 仍属后续里程碑；复制与分布式不做。
+
+## 备份与监控
+
+```bash
+# 逻辑备份（在线，单读快照）
+dayudb ./data --backup dump.sql
+# 逻辑恢复（单事务，失败整体回滚）
+dayudb ./data --restore dump.sql
+```
+
+```sql
+-- 当前连接与状态
+SELECT pid, usename, state, query FROM pg_catalog.pg_stat_activity;
+-- 表行数
+SELECT relname, n_live_tup FROM pg_catalog.pg_stat_user_tables;
+```
+
+嵌入式 API：`dayudb::dump(&db)?` / `dayudb::restore(&db, &sql)?`。
 
 ## 构建与测试
 

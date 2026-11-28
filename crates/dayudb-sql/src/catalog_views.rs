@@ -95,6 +95,8 @@ pub(crate) fn relation(
         "pg_constraint" => Some(pg_constraint(rt, alias)?),
         "pg_policy" => Some(pg_policy(rt, alias)?),
         "pg_policies" => Some(pg_policies(rt, alias)?),
+        "pg_stat_activity" => Some(pg_stat_activity(alias)?),
+        "pg_stat_user_tables" => Some(pg_stat_user_tables(rt, alias)?),
         "pg_roles" => Some(pg_roles(rt, alias)?),
         "pg_statistic_ext" => Some(pg_statistic_ext(alias)),
         "pg_publication" => Some(empty_relation(alias, "pg_publication")),
@@ -982,6 +984,65 @@ fn empty_relation(alias: Option<&str>, name: &str) -> Relation {
         ("prattrs", ColumnType::Text),
     ];
     relation_with(alias, name, columns, Vec::new())
+}
+
+fn pg_stat_activity(alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("datid", ColumnType::BigInt),
+        ("datname", ColumnType::Text),
+        ("pid", ColumnType::BigInt),
+        ("usesysid", ColumnType::BigInt),
+        ("usename", ColumnType::Text),
+        ("application_name", ColumnType::Text),
+        ("client_addr", ColumnType::Text),
+        ("backend_start", ColumnType::Timestamp),
+        ("state", ColumnType::Text),
+        ("query", ColumnType::Text),
+    ];
+    let rows = crate::activity::snapshot()
+        .into_iter()
+        .map(|activity| {
+            vec![
+                integer(1),
+                text("main"),
+                integer(activity.pid),
+                integer(role_oid(&activity.user)),
+                text(activity.user),
+                Value::Null,
+                Value::Null,
+                Value::Timestamp(activity.backend_start),
+                text(activity.state),
+                text(activity.query),
+            ]
+        })
+        .collect();
+    Ok(relation_with(alias, "pg_stat_activity", columns, rows))
+}
+
+fn pg_stat_user_tables(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("relid", ColumnType::BigInt),
+        ("schemaname", ColumnType::Text),
+        ("relname", ColumnType::Text),
+        ("n_live_tup", ColumnType::BigInt),
+        ("n_tup_ins", ColumnType::BigInt),
+        ("n_tup_upd", ColumnType::BigInt),
+        ("n_tup_del", ColumnType::BigInt),
+    ];
+    let mut rows = Vec::new();
+    for table in catalog::list_tables(rt)? {
+        let live = rt.scan_prefix(&catalog::row_prefix(&table.name))?.count() as i64;
+        rows.push(vec![
+            integer(table_oid(&table.name)),
+            text("main"),
+            text(table.name),
+            integer(live),
+            integer(0),
+            integer(0),
+            integer(0),
+        ]);
+    }
+    Ok(relation_with(alias, "pg_stat_user_tables", columns, rows))
 }
 
 fn pg_policy(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {

@@ -14,6 +14,14 @@ struct Cli {
     /// 执行一条 SQL 后退出（非交互模式）
     #[arg(short = 'c', long = "command")]
     command: Option<String>,
+
+    /// 逻辑备份：把整个库导出为 SQL 文件
+    #[arg(long = "backup", value_name = "FILE")]
+    backup: Option<std::path::PathBuf>,
+
+    /// 逻辑恢复：从 SQL 文件还原
+    #[arg(long = "restore", value_name = "FILE")]
+    restore: Option<std::path::PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -25,6 +33,45 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if let Some(file) = &cli.backup {
+        return match dayudb::dump(&database).and_then(|sql| {
+            std::fs::write(file, sql).map_err(|error| {
+                dayudb::BackupError::Sql(dayudb::Error::sql(
+                    "58030",
+                    format!("cannot write {}: {error}", file.display()),
+                ))
+            })
+        }) {
+            Ok(()) => {
+                eprintln!("backup written to {}", file.display());
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("ERROR: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(file) = &cli.restore {
+        return match std::fs::read_to_string(file) {
+            Ok(sql) => match dayudb::restore(&database, &sql) {
+                Ok(()) => {
+                    eprintln!("restored from {}", file.display());
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("ERROR: {error}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(error) => {
+                eprintln!("ERROR: cannot read {}: {error}", file.display());
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     match cli.command {
         Some(sql) => {
