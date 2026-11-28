@@ -51,7 +51,8 @@
   `COUNT/SUM/AVG/MIN/MAX`、`GROUP BY`、`HAVING`、`DISTINCT`、标量/`IN`/`EXISTS`/相关子查询、派生表、
   `UNION/INTERSECT/EXCEPT [ALL]`。
 - 模式对象：`CREATE/DROP VIEW`、`CREATE/DROP SEQUENCE`、`nextval`/`currval`/`setval`、列 `DEFAULT`。
-- 优化器：`ANALYZE` 统计信息、选择率与代价模型、代价化索引选择、`EXPLAIN` 估算、
+- 优化器：`ANALYZE` 采样统计（`null_frac`/`distinct`/min/max/MCV/等深直方图）、
+  基于 MCV 与直方图的选择率、代价模型、代价化索引选择、`EXPLAIN` 估算、
   `EXPLAIN ANALYZE` 实际行数/耗时、会话级计划缓存（DDL/ANALYZE 失效）。
 - 服务端：`dayudb-server`，pgwire v3 启动、trust 或 SCRAM-SHA-256 认证、简单查询、扩展查询
   （Parse/Bind/Describe/Execute/Sync/Close）、Describe 列元数据、文本/二进制格式码、

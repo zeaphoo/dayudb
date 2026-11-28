@@ -6773,13 +6773,20 @@ fn explain_query(
 }
 
 fn analyze(tx: &mut dyn WriteTransaction, table: Option<&str>) -> Result<QueryResult> {
+    const SAMPLE_LIMIT: usize = 3000;
+    const MCV_SIZE: usize = 10;
+    const HISTOGRAM_BUCKETS: usize = 16;
+
     let tables = match table {
         Some(name) => vec![load_table(tx.as_read(), name)?],
         None => catalog::list_tables(tx.as_read())?,
     };
     for table in tables {
-        let rows = scan_rows(tx.as_read(), &table)?;
-        let row_count = rows.len() as f64;
+        let all_rows = scan_rows(tx.as_read(), &table)?;
+        // 采样：大步长时按固定间隔取样，保证「同一份数据、同一份统计」。
+        let step = (all_rows.len() / SAMPLE_LIMIT).max(1);
+        let sampled: Vec<&(Vec<u8>, Vec<Value>)> = all_rows.iter().step_by(step).collect();
+        let row_count = sampled.len() as f64;
         let mut total_bytes = 0.0;
         let mut columns: Vec<catalog::ColumnStats> = table
             .columns
@@ -6790,21 +6797,24 @@ fn analyze(tx: &mut dyn WriteTransaction, table: Option<&str>) -> Result<QueryRe
                 min: None,
                 max: None,
                 avg_width: 0.0,
+                mcv: Vec::new(),
+                histogram: Vec::new(),
             })
             .collect();
-        let mut distinct_sets: Vec<std::collections::HashSet<Vec<u8>>> = (0..table.columns.len())
-            .map(|_| std::collections::HashSet::new())
-            .collect();
+        let mut frequencies: Vec<std::collections::HashMap<Vec<u8>, usize>> =
+            (0..table.columns.len())
+                .map(|_| std::collections::HashMap::new())
+                .collect();
         let mut null_counts = vec![0usize; table.columns.len()];
         let mut widths = vec![0usize; table.columns.len()];
-        for (_, row) in &rows {
+        for (_, row) in &sampled {
             for (index, value) in row.iter().enumerate() {
                 total_bytes += value.encode_cell().map_or(1.0, |cell| cell.len() as f64);
                 match value.encode_cell() {
                     None => null_counts[index] += 1,
                     Some(cell) => {
                         widths[index] += cell.len();
-                        distinct_sets[index].insert(cell);
+                        *frequencies[index].entry(cell.clone()).or_insert(0) += 1;
                         let less = match &columns[index].min {
                             None => true,
                             Some(min) => {
@@ -6839,18 +6849,43 @@ fn analyze(tx: &mut dyn WriteTransaction, table: Option<&str>) -> Result<QueryRe
             } else {
                 0.0
             };
-            stats.distinct = distinct_sets[index].len() as f64;
+            stats.distinct = frequencies[index].len() as f64;
             stats.avg_width = if row_count > 0.0 {
                 widths[index] as f64 / row_count
             } else {
                 0.0
             };
+            // MCV：频率最高的若干个值。
+            let mut counts: Vec<(Vec<u8>, usize)> = frequencies[index]
+                .iter()
+                .map(|(cell, count)| (cell.clone(), *count))
+                .collect();
+            counts.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+            stats.mcv = counts
+                .iter()
+                .take(MCV_SIZE)
+                .map(|(cell, count)| (cell.clone(), *count as f64 / row_count.max(1.0)))
+                .collect();
+            // 等深直方图：排序后按等距切分，取每个桶的右边界。
+            let mut cells: Vec<Vec<u8>> = frequencies[index].keys().cloned().collect();
+            cells.sort();
+            if !cells.is_empty() {
+                let bucket = (cells.len() / HISTOGRAM_BUCKETS).max(1);
+                let mut position = bucket.saturating_sub(1);
+                while position < cells.len() {
+                    stats.histogram.push(cells[position].clone());
+                    position += bucket;
+                }
+                if stats.histogram.last() != cells.last() {
+                    stats.histogram.push(cells[cells.len() - 1].clone());
+                }
+            }
         }
         catalog::put_stats(
             tx,
             &table.name,
             &catalog::TableStats {
-                row_count,
+                row_count: all_rows.len() as f64,
                 total_bytes: total_bytes.max(8192.0),
                 columns,
             },
@@ -7018,6 +7053,23 @@ fn estimate_selectivity(
                 let column_stats = stats.and_then(|stats| stats.columns.get(index));
                 match op {
                     BinOp::Eq => {
+                        if let Some(stats) = column_stats {
+                            if let Some(cell) = constant.encode_cell() {
+                                if let Some((_, frequency)) =
+                                    stats.mcv.iter().find(|(candidate, _)| *candidate == cell)
+                                {
+                                    return *frequency;
+                                }
+                                // 不在 MCV 里：剩余概率平均分配给其它 distinct 值。
+                                let mcv_mass: f64 =
+                                    stats.mcv.iter().map(|(_, frequency)| frequency).sum();
+                                let remaining_distinct =
+                                    (stats.distinct - stats.mcv.len() as f64).max(1.0);
+                                return ((1.0 - stats.null_frac - mcv_mass).max(0.0)
+                                    / remaining_distinct)
+                                    .clamp(0.0, 1.0);
+                            }
+                        }
                         1.0 / column_stats.map_or(DEFAULT_DISTINCT, |stats| stats.distinct.max(1.0))
                     }
                     BinOp::Ne => {
@@ -7107,29 +7159,60 @@ fn range_selectivity(
     let (Ok(min), Ok(max)) = (Value::decode_cell(ty, min), Value::decode_cell(ty, max)) else {
         return 0.33;
     };
+    // 优先用等深直方图估计「值落在第几个桶之前」。
+    let bucket_fraction = |value: &Value| -> Option<f64> {
+        if stats.histogram.is_empty() {
+            return None;
+        }
+        if value.compare(&min) == Some(Ordering::Less) {
+            return Some(0.0);
+        }
+        if value.compare(&max) == Some(Ordering::Greater) {
+            return Some(1.0);
+        }
+        for (position, bound) in stats.histogram.iter().enumerate() {
+            let Ok(bound) = Value::decode_cell(ty, bound) else {
+                return None;
+            };
+            if value.compare(&bound) != Some(Ordering::Greater) {
+                // 该值落在第 position 个桶内，取桶的平均覆盖率。
+                let width = 1.0 / stats.histogram.len() as f64;
+                return Some((position as f64 + 0.5) * width);
+            }
+        }
+        Some(1.0)
+    };
+    let op = if swapped { swap_range_op(op) } else { op };
+    if let Some(fraction) = bucket_fraction(value) {
+        let estimate = match op {
+            BinOp::Lt | BinOp::Le => fraction,
+            BinOp::Gt | BinOp::Ge => 1.0 - fraction,
+            _ => 0.33,
+        };
+        return estimate.clamp(0.0, 1.0);
+    }
     let Some((min, max, value)) = numeric_triplet(&min, &max, value) else {
         return 0.33;
     };
     if (max - min).abs() < f64::EPSILON {
         return 0.33;
     }
-    let op = if swapped {
-        match op {
-            BinOp::Lt => BinOp::Gt,
-            BinOp::Le => BinOp::Ge,
-            BinOp::Gt => BinOp::Lt,
-            BinOp::Ge => BinOp::Le,
-            other => other,
-        }
-    } else {
-        op
-    };
     let fraction = match op {
         BinOp::Lt | BinOp::Le => (value - min) / (max - min),
         BinOp::Gt | BinOp::Ge => (max - value) / (max - min),
         _ => 0.33,
     };
     fraction.clamp(0.0, 1.0)
+}
+
+fn swap_range_op(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        other => other,
+    }
 }
 
 fn numeric_triplet(min: &Value, max: &Value, value: &Value) -> Option<(f64, f64, f64)> {

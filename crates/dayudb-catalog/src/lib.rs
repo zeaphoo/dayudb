@@ -561,6 +561,10 @@ pub struct ColumnStats {
     pub min: Option<Vec<u8>>,
     pub max: Option<Vec<u8>>,
     pub avg_width: f64,
+    /// 最常见值（编码后的 cell）与其频率；按频率降序。
+    pub mcv: Vec<(Vec<u8>, f64)>,
+    /// 等深直方图边界（编码后的 cell，升序）。
+    pub histogram: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -838,14 +842,24 @@ fn encode_stats(stats: &TableStats) -> Vec<u8> {
                 None => payload.push(0),
             }
         }
+        payload.extend_from_slice(&(column.mcv.len() as u16).to_be_bytes());
+        for (cell, frequency) in &column.mcv {
+            payload.extend_from_slice(&(cell.len() as u32).to_be_bytes());
+            payload.extend_from_slice(cell);
+            payload.extend_from_slice(&frequency.to_bits().to_be_bytes());
+        }
+        payload.extend_from_slice(&(column.histogram.len() as u16).to_be_bytes());
+        for bound in &column.histogram {
+            payload.extend_from_slice(&(bound.len() as u32).to_be_bytes());
+            payload.extend_from_slice(bound);
+        }
     }
-    encode_revisioned(STATS_TYPE, 1, &payload)
+    encode_revisioned(STATS_TYPE, 2, &payload)
 }
 
 fn decode_stats(bytes: &[u8]) -> Result<TableStats> {
-    let payload = decode_revisioned_version(bytes, STATS_TYPE, 1)
-        .map_err(|error| Error::Corrupted(error.to_string()))?
-        .1;
+    let (version, payload) = decode_revisioned_version(bytes, STATS_TYPE, 2)
+        .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let row_count = f64::from_bits(cursor.u64()?);
     let total_bytes = f64::from_bits(cursor.u64()?);
@@ -867,12 +881,30 @@ fn decode_stats(bytes: &[u8]) -> Result<TableStats> {
         } else {
             None
         };
+        let mut mcv = Vec::new();
+        let mut histogram = Vec::new();
+        if version >= 2 {
+            let mcv_count = cursor.u16()? as usize;
+            for _ in 0..mcv_count {
+                let len = cursor.u32()? as usize;
+                let cell = cursor.bytes(len)?.to_vec();
+                let frequency = f64::from_bits(cursor.u64()?);
+                mcv.push((cell, frequency));
+            }
+            let bound_count = cursor.u16()? as usize;
+            for _ in 0..bound_count {
+                let len = cursor.u32()? as usize;
+                histogram.push(cursor.bytes(len)?.to_vec());
+            }
+        }
         columns.push(ColumnStats {
             null_frac,
             distinct,
             min,
             max,
             avg_width,
+            mcv,
+            histogram,
         });
     }
     Ok(TableStats {

@@ -23,7 +23,7 @@
 | M0 内核骨架 | ✅ | encoding、Engine trait、Fjall 适配器、Catalog、最小 DDL/DML、嵌入式 API | — |
 | M1 SQL 核心 | ✅（除 SSI） | 完整类型、`CHECK`/复合约束、二级索引、索引选择、`EXPLAIN`、RC/RR、savepoint、行锁 | `SERIALIZABLE` 仍返回 `0A000`（未做 SSI） |
 | M2 关系能力 | ✅ | join、子查询、聚合、集合运算、视图、序列 | — |
-| M3 优化器 | ◐ 部分 | `ANALYZE` 统计（null_frac/distinct/min/max）、代价模型、索引选择、`EXPLAIN`/`EXPLAIN ANALYZE`、计划缓存 | MCV 与直方图、采样 `ANALYZE`、连接重排、`MergeJoin`、位图/仅索引扫描、`EXPLAIN (BUFFERS)` |
+| M3 优化器 | ◐ 部分 | `ANALYZE` 采样统计（null_frac/distinct/min/max/MCV/等深直方图）、代价模型、索引选择、`EXPLAIN`/`EXPLAIN ANALYZE`、计划缓存 | 连接重排、`MergeJoin`、位图/仅索引扫描、`EXPLAIN (BUFFERS)`、扩展统计 |
 | M4 服务端 | ✅ | pgwire v3 全量查询协议、SCRAM/TLS、`COPY`（文本）、游标、预处理语句、`LISTEN/NOTIFY`、取消、`pg_catalog`/`information_schema` | CSV/BINARY `COPY`、绝对意义上的查询中断 |
 | M5 企业特性 | ◐ 部分 | schema 演进（`TRUNCATE`/`ALTER TABLE`）、外键与引用完整性、角色与表级权限、RLS、`RETURNING`/`ON CONFLICT`、`MERGE` | 存储过程与 PL/pgSQL、触发器、物化视图、分区、生成列、`JSONB` 运算符与路径索引、`UUID`/`ARRAY`/`ENUM`/`DOMAIN` |
 | M6 备份与运维 | ◐ 部分 | 逻辑备份/恢复（`dayudb --backup/--restore`）、`pg_stat_activity`、`pg_stat_user_tables` | 物理备份、变更日志与 PITR、在线 DDL、审计日志、`pg_stat_statements` |
