@@ -25,9 +25,12 @@ context: |
 
   ## 当前阶段
   阶段 M5/M6（部分完成）：M0–M4 已归档；M5 已交付 schema 演进、外键、角色与表级权限、
-  RLS、`RETURNING`/`ON CONFLICT`、`MERGE`；M6 已交付逻辑备份/恢复与监控视图。
-  仍缺：存储过程/触发器/物化视图/分区/生成列/`JSONB`（M5）、物理备份与 PITR/在线 DDL/
-  审计（M6）、向量化与并行执行（M7）。进度表见 `PLAN.md` 的「当前进度」。
+  RLS、`RETURNING`/`ON CONFLICT`、`MERGE`、用户函数与触发器、生成列、物化视图；
+  M6 已交付逻辑备份/恢复、监控视图、变更日志 CDC 与 PITR 重放；
+  M3 已补齐采样 `ANALYZE` 与 MCV/等深直方图。
+  仍缺：分区表/`JSONB`/新类型（M5）、在线物理备份、审计与在线 DDL（M6）、
+  连接重排/MergeJoin/位图扫描（M3）、向量化与并行执行（M7）。
+  进度表见 `PLAN.md` 的「当前进度」。
 
   ## 硬约束（持续有效）
   - 唯一生产 KV 后端是 Fjall，版本精确 pin `=3.1.13`。
