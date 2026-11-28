@@ -1,4 +1,4 @@
-use dayudb_catalog::{ColumnType, ReferentialAction};
+use dayudb_catalog::{ColumnType, PolicyCommand, ReferentialAction};
 
 use crate::Value;
 
@@ -43,6 +43,20 @@ pub enum Statement {
         privileges: Vec<String>,
         tables: Vec<String>,
         grantees: Vec<String>,
+    },
+    CreatePolicy {
+        name: String,
+        table: String,
+        command: PolicyCommand,
+        permissive: bool,
+        roles: Vec<String>,
+        using: Option<String>,
+        check: Option<String>,
+    },
+    DropPolicy {
+        name: String,
+        table: String,
+        if_exists: bool,
     },
     CreateIndex {
         name: String,
@@ -289,6 +303,12 @@ pub enum AlterTableAction {
         cascade: bool,
     },
     OwnerTo(String),
+    RowSecurity {
+        enable: bool,
+    },
+    ForceRowSecurity {
+        force: bool,
+    },
 }
 
 /// `REFERENCES table [(columns)] [ON DELETE ...] [ON UPDATE ...]`

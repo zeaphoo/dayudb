@@ -4,7 +4,7 @@
 提供**嵌入式库**与**独立服务端**两种形态，共用同一套内核。
 
 > 当前状态：M4 服务端已完成并归档，M5 企业特性进行中（已完成 schema 演进
-> `TRUNCATE`/`ALTER TABLE`、外键与引用完整性、角色与表级权限）。M4 包含 pgwire v3 简单/扩展查询、SCRAM、TLS、COPY、
+> `TRUNCATE`/`ALTER TABLE`、外键与引用完整性、角色与表级权限、行级安全 RLS）。M4 包含 pgwire v3 简单/扩展查询、SCRAM、TLS、COPY、
 > LISTEN/NOTIFY、SQL 游标、SQL 预处理语句、`pg_catalog`/`information_schema`
 > 只读兼容视图、取消请求与优雅关闭；psql/psycopg2/SQLAlchemy/JDBC 已冒烟验证，
 > `pg_regress` 适配子集通过（见 `docs/compatibility.md`）。
@@ -19,6 +19,10 @@
   `BEGIN [ISOLATION LEVEL ...]`、`COMMIT`、`ROLLBACK`、`SAVEPOINT` / `ROLLBACK TO` / `RELEASE`、
   `EXPLAIN`、位置参数 `$1`。
 - 约束：主键（含复合）、`NOT NULL`、`UNIQUE`（含复合）、`CHECK`。
+- 行级安全：`ALTER TABLE ... ENABLE/DISABLE/FORCE ROW LEVEL SECURITY`、
+  `CREATE POLICY ... [AS PERMISSIVE|RESTRICTIVE] [FOR ...] [TO ...] [USING (...)] [WITH CHECK (...)]`、
+  `DROP POLICY`；`SELECT`/`UPDATE`/`DELETE` 按 `USING` 过滤，`INSERT`/`UPDATE` 按 `WITH CHECK` 校验；
+  超级用户绕过，属主默认绕过（`FORCE` 后受约束）；策略信息见 `pg_policy` / `pg_policies`。
 - 权限：`CREATE ROLE` / `DROP ROLE`、`GRANT`/`REVOKE` 表级 `SELECT/INSERT/UPDATE/DELETE/
   TRUNCATE/REFERENCES/TRIGGER`、`ALTER TABLE ... OWNER TO`；属主与超级用户（`dayudb`）隐含全部权限，
   越权返回 `42501`；服务端按启动包中的 `user` 判定身份，`pg_roles`/`pg_class.relowner`/
@@ -50,7 +54,7 @@
 - 接口：Rust 嵌入式 API；`dayudb` CLI（REPL + `-c` 非交互）。
 
 M5 不承诺（本轮）：`ALTER COLUMN ... TYPE`、主键增删、列级权限、`WITH GRANT OPTION`、
-行级安全（RLS）、存储过程/触发器、
+`ALTER POLICY`、存储过程/触发器、
 物化视图、分区、`JSONB`、`MERGE`、延迟约束（`DEFERRABLE`）与 `MATCH FULL`；
 CSV/BINARY COPY、窗口函数/CTE 仍属后续里程碑；复制与分布式不做。
 

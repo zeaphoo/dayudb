@@ -93,7 +93,8 @@ pub(crate) fn relation(
         "pg_collation" => Some(pg_collation(alias)),
         "pg_index" => Some(pg_index(rt, alias)?),
         "pg_constraint" => Some(pg_constraint(rt, alias)?),
-        "pg_policy" => Some(pg_policy(alias)),
+        "pg_policy" => Some(pg_policy(rt, alias)?),
+        "pg_policies" => Some(pg_policies(rt, alias)?),
         "pg_roles" => Some(pg_roles(rt, alias)?),
         "pg_statistic_ext" => Some(pg_statistic_ext(alias)),
         "pg_publication" => Some(empty_relation(alias, "pg_publication")),
@@ -300,6 +301,8 @@ fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
             has_indexes,
             0,
             role_oid(&table.owner),
+            table.row_security,
+            table.force_row_security,
         ));
     }
     for view in catalog::list_views(rt)? {
@@ -312,6 +315,8 @@ fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
             false,
             0,
             OWNER_OID,
+            false,
+            false,
         ));
     }
     for sequence in catalog::list_sequences(rt)? {
@@ -324,6 +329,8 @@ fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
             false,
             0,
             OWNER_OID,
+            false,
+            false,
         ));
     }
     for index in virtual_indexes(rt)? {
@@ -336,6 +343,8 @@ fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
             false,
             403,
             OWNER_OID,
+            false,
+            false,
         ));
     }
     Ok(relation_with(alias, "pg_class", columns, rows))
@@ -351,6 +360,8 @@ fn class_row(
     has_indexes: bool,
     relam: i64,
     owner: i64,
+    row_security: bool,
+    force_row_security: bool,
 ) -> Vec<Value> {
     vec![
         integer(oid),
@@ -375,8 +386,8 @@ fn class_row(
         boolean(false),
         boolean(false),
         boolean(false),
-        boolean(false),
-        boolean(false),
+        boolean(row_security),
+        boolean(force_row_security),
         boolean(true),
         text("d"),
         boolean(false),
@@ -973,7 +984,7 @@ fn empty_relation(alias: Option<&str>, name: &str) -> Relation {
     relation_with(alias, name, columns, Vec::new())
 }
 
-fn pg_policy(alias: Option<&str>) -> Relation {
+fn pg_policy(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
     let columns = &[
         ("oid", ColumnType::BigInt),
         ("polname", ColumnType::Text),
@@ -984,7 +995,88 @@ fn pg_policy(alias: Option<&str>) -> Relation {
         ("polqual", ColumnType::Text),
         ("polwithcheck", ColumnType::Text),
     ];
-    relation_with(alias, "pg_policy", columns, Vec::new())
+    let mut rows = Vec::new();
+    for table in catalog::list_tables(rt)? {
+        for policy in &table.policies {
+            let roles = if policy.roles.is_empty() {
+                "0".to_string()
+            } else {
+                policy
+                    .roles
+                    .iter()
+                    .map(|role| role_oid(role).to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            rows.push(vec![
+                integer(object_oid(
+                    "policy",
+                    &format!("{}:{}", table.name, policy.name),
+                )),
+                text(&policy.name),
+                integer(table_oid(&table.name)),
+                text(policy.command.tag().to_string()),
+                boolean(policy.permissive),
+                text(roles),
+                policy
+                    .using
+                    .as_ref()
+                    .map(|value| text(value.clone()))
+                    .unwrap_or(Value::Null),
+                policy
+                    .check
+                    .as_ref()
+                    .map(|value| text(value.clone()))
+                    .unwrap_or(Value::Null),
+            ]);
+        }
+    }
+    Ok(relation_with(alias, "pg_policy", columns, rows))
+}
+
+fn pg_policies(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("schemaname", ColumnType::Text),
+        ("tablename", ColumnType::Text),
+        ("policyname", ColumnType::Text),
+        ("permissive", ColumnType::Text),
+        ("roles", ColumnType::Text),
+        ("cmd", ColumnType::Text),
+        ("qual", ColumnType::Text),
+        ("with_check", ColumnType::Text),
+    ];
+    let mut rows = Vec::new();
+    for table in catalog::list_tables(rt)? {
+        for policy in &table.policies {
+            rows.push(vec![
+                text("main"),
+                text(&table.name),
+                text(&policy.name),
+                text(if policy.permissive {
+                    "PERMISSIVE"
+                } else {
+                    "RESTRICTIVE"
+                }),
+                text(if policy.roles.is_empty() {
+                    "{public}".to_string()
+                } else {
+                    format!("{{{}}}", policy.roles.join(","))
+                }),
+                text(policy.command.name()),
+                policy
+                    .using
+                    .as_ref()
+                    .map(|value| text(value.clone()))
+                    .unwrap_or(Value::Null),
+                policy
+                    .check
+                    .as_ref()
+                    .map(|value| text(value.clone()))
+                    .unwrap_or(Value::Null),
+            ]);
+        }
+    }
+    Ok(relation_with(alias, "pg_policies", columns, rows))
 }
 
 fn pg_roles(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {

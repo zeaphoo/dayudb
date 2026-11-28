@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use bigdecimal::{BigDecimal, ToPrimitive, Zero};
 use dayudb_catalog::{
     self as catalog, CheckConstraint, ColumnType, ForeignKey, Grant, Index,
-    IndexColumn as CatalogIndexColumn, Privilege, ReferentialAction, Sequence, Table,
-    UniqueConstraint, View,
+    IndexColumn as CatalogIndexColumn, PolicyCommand, Privilege, ReferentialAction, Sequence,
+    Table, UniqueConstraint, View,
 };
 use dayudb_encoding::{decode_revisioned, encode_key, encode_revisioned, encode_row, KeyPart};
 use dayudb_storage::{Engine, ReadTransaction, WriteTransaction};
@@ -1755,6 +1755,18 @@ fn load_relation(
             rows.push(decode_stored_row(&table, &bytes)?);
             keys.push(key);
         }
+        if let Some(policy) = row_policy(rt, ctx, &table, PolicyCommand::Select, false)? {
+            let mut visible_rows = Vec::with_capacity(rows.len());
+            let mut visible_keys = Vec::with_capacity(keys.len());
+            for (row, key) in rows.into_iter().zip(keys) {
+                if policy_allows(&policy, &columns, &row, ctx, params)? {
+                    visible_rows.push(row);
+                    visible_keys.push(key);
+                }
+            }
+            rows = visible_rows;
+            keys = visible_keys;
+        }
         return Ok(Relation {
             columns,
             rows,
@@ -2148,6 +2160,22 @@ pub(crate) fn execute_mutation(
             tables,
             grantees,
         } => revoke(tx, ctx, &privileges, &tables, &grantees),
+        Statement::CreatePolicy {
+            name,
+            table,
+            command,
+            permissive,
+            roles,
+            using,
+            check,
+        } => create_policy(
+            tx, ctx, name, &table, command, permissive, roles, using, check,
+        ),
+        Statement::DropPolicy {
+            name,
+            table,
+            if_exists,
+        } => drop_policy(tx, ctx, &name, &table, if_exists),
         Statement::CreateIndex {
             name,
             table,
@@ -2308,6 +2336,9 @@ fn create_table(
         checks,
         foreign_keys: Vec::new(),
         owner: ctx.user().to_string(),
+        row_security: false,
+        force_row_security: false,
+        policies: Vec::new(),
     };
     table.foreign_keys = build_foreign_keys(tx.as_read(), ctx, &table, foreign_defs)?;
     catalog::create_table(tx, &table)?;
@@ -2426,6 +2457,18 @@ fn drop_sequence(
 fn load_table(tx: &dyn ReadTransaction, name: &str) -> Result<Table> {
     catalog::get_table(tx, name)?
         .ok_or_else(|| Error::sql("42P01", format!("relation \"{name}\" does not exist")))
+}
+
+fn table_columns(table: &Table) -> Vec<ColumnMeta> {
+    table
+        .columns
+        .iter()
+        .map(|column| ColumnMeta {
+            qualifier: None,
+            name: column.name.clone(),
+            ty: column.ty,
+        })
+        .collect()
 }
 
 fn table_lock_key(table: &str) -> Vec<u8> {
@@ -2663,6 +2706,7 @@ fn insert(
     let checks = load_checks(&table)?;
     tx.lock(&table_lock_key(table_name), false)?;
 
+    let insert_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Insert, true)?;
     let targets: Vec<usize> = match columns {
         Some(names) => {
             let mut seen = std::collections::HashSet::new();
@@ -2750,6 +2794,12 @@ fn insert(
                 ),
             ));
         }
+        if let Some(policy) = insert_policy.as_ref() {
+            let columns = table_columns(&table);
+            if !policy_allows(policy, &columns, &values, ctx, params)? {
+                return Err(policy_violation(&table.name, "INSERT"));
+            }
+        }
         check_unique_constraints(tx.as_read(), &table, &values, None)?;
         check_unique_indexes(tx.as_read(), &indexes, &table, &values, None)?;
         check_outgoing_foreign_keys(tx.as_read(), &table, &values)?;
@@ -2796,6 +2846,9 @@ fn update(
         }
     }
 
+    let using_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Update, false)?;
+    let check_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Update, true)?;
+    let policy_columns = table_columns(&table);
     let mut affected = 0;
     for (key, row) in scan_rows(tx.as_read(), &table)? {
         let columns = table
@@ -2817,6 +2870,11 @@ fn update(
                 continue;
             }
         }
+        if let Some(policy) = using_policy.as_ref() {
+            if !policy_allows(policy, &policy_columns, &row, ctx, params)? {
+                continue;
+            }
+        }
         tx.lock(&key, true)?;
         let mut values = row.clone();
         for (name, expression) in assignments {
@@ -2825,6 +2883,11 @@ fn update(
         }
         validate_row(&table, &values)?;
         evaluate_checks(&table, &checks, &values, ctx, params)?;
+        if let Some(policy) = check_policy.as_ref() {
+            if !policy_allows(policy, &policy_columns, &values, ctx, params)? {
+                return Err(policy_violation(&table.name, "UPDATE"));
+            }
+        }
 
         let new_key = row_key(&table, &values)?;
         if new_key != key && tx.get(&new_key)?.is_some() {
@@ -2885,6 +2948,8 @@ fn delete(
     let table = load_table(tx.as_read(), table_name)?;
     require_privilege(tx.as_read(), ctx, &table, Privilege::Delete)?;
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
+    let delete_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Delete, false)?;
+    let policy_columns = table_columns(&table);
     tx.lock(&table_lock_key(table_name), false)?;
     let mut affected = 0;
     for (key, row) in scan_rows(tx.as_read(), &table)? {
@@ -2904,6 +2969,11 @@ fn delete(
         };
         if let Some(filter) = filter {
             if eval(filter, &env, ctx, params)?.truth() != Some(true) {
+                continue;
+            }
+        }
+        if let Some(policy) = delete_policy.as_ref() {
+            if !policy_allows(policy, &policy_columns, &row, ctx, params)? {
                 continue;
             }
         }
@@ -3327,6 +3397,188 @@ fn set_owner(
         ));
     }
     table.owner = role;
+    catalog::put_table(tx, &table)?;
+    Ok(QueryResult::empty())
+}
+
+// ---------------------------------------------------------------------------
+// 行级安全
+// ---------------------------------------------------------------------------
+
+/// 组合后的策略集合：`permissive` 为 OR，`restrictive` 为 AND，两组之间取 AND。
+struct RowPolicy {
+    permissive: Vec<Option<Expr>>,
+    restrictive: Vec<Option<Expr>>,
+}
+
+fn policy_applies(policy: &catalog::Policy, user: &str, command: PolicyCommand) -> bool {
+    if !matches!(policy.command, PolicyCommand::All) && policy.command != command {
+        return false;
+    }
+    if policy.roles.is_empty() {
+        return true;
+    }
+    policy
+        .roles
+        .iter()
+        .any(|role| role == user || role == "public")
+}
+
+/// 计算某个命令下生效的策略；`None` 表示不做行级检查。
+fn row_policy(
+    tx: &dyn ReadTransaction,
+    ctx: &ExecContext,
+    table: &Table,
+    command: PolicyCommand,
+    use_check: bool,
+) -> Result<Option<RowPolicy>> {
+    if !table.row_security || ctx.is_superuser(tx)? {
+        return Ok(None);
+    }
+    if table.owner == ctx.user() && !table.force_row_security {
+        return Ok(None);
+    }
+    let mut policy = RowPolicy {
+        permissive: Vec::new(),
+        restrictive: Vec::new(),
+    };
+    for item in &table.policies {
+        if !policy_applies(item, ctx.user(), command) {
+            continue;
+        }
+        let expression = if use_check {
+            item.check.as_ref().or(item.using.as_ref())
+        } else {
+            item.using.as_ref()
+        };
+        let parsed = expression
+            .map(|text| crate::parser::parse_expression(text))
+            .transpose()?;
+        if item.permissive {
+            policy.permissive.push(parsed);
+        } else {
+            policy.restrictive.push(parsed);
+        }
+    }
+    Ok(Some(policy))
+}
+
+fn policy_expression_allows(
+    expression: &Option<Expr>,
+    columns: &[ColumnMeta],
+    row: &[Value],
+    ctx: &mut ExecContext,
+    params: &[Value],
+) -> Result<bool> {
+    let Some(expression) = expression else {
+        return Ok(true);
+    };
+    let env = Env {
+        columns,
+        row,
+        outer: None,
+    };
+    Ok(eval(expression, &env, ctx, params)?.truth() == Some(true))
+}
+
+fn policy_allows(
+    policy: &RowPolicy,
+    columns: &[ColumnMeta],
+    row: &[Value],
+    ctx: &mut ExecContext,
+    params: &[Value],
+) -> Result<bool> {
+    if policy.permissive.is_empty() {
+        return Ok(false);
+    }
+    let mut allowed = false;
+    for expression in &policy.permissive {
+        if policy_expression_allows(expression, columns, row, ctx, params)? {
+            allowed = true;
+            break;
+        }
+    }
+    if !allowed {
+        return Ok(false);
+    }
+    for expression in &policy.restrictive {
+        if !policy_expression_allows(expression, columns, row, ctx, params)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn policy_violation(table: &str, command: &str) -> Error {
+    Error::sql(
+        "42501",
+        format!("new row violates row-level security policy for table \"{table}\" ({command})"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_policy(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: String,
+    table_name: &str,
+    command: PolicyCommand,
+    permissive: bool,
+    roles: Vec<String>,
+    using: Option<String>,
+    check: Option<String>,
+) -> Result<QueryResult> {
+    let mut table = load_table(tx.as_read(), table_name)?;
+    require_owner(tx.as_read(), ctx, &table)?;
+    if table.policies.iter().any(|policy| policy.name == name) {
+        return Err(Error::sql(
+            "42710",
+            format!("policy \"{name}\" for table \"{table_name}\" already exists"),
+        ));
+    }
+    for role in &roles {
+        if role != "public" && catalog::get_role(tx.as_read(), role)?.is_none() {
+            return Err(Error::sql(
+                "42704",
+                format!("role \"{role}\" does not exist"),
+            ));
+        }
+    }
+    for expression in [&using, &check].into_iter().flatten() {
+        crate::parser::parse_expression(expression)?;
+    }
+    table.policies.push(catalog::Policy {
+        name,
+        command,
+        permissive,
+        roles,
+        using,
+        check,
+    });
+    catalog::put_table(tx, &table)?;
+    Ok(QueryResult::empty())
+}
+
+fn drop_policy(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    table_name: &str,
+    if_exists: bool,
+) -> Result<QueryResult> {
+    let mut table = load_table(tx.as_read(), table_name)?;
+    require_owner(tx.as_read(), ctx, &table)?;
+    let position = table.policies.iter().position(|policy| policy.name == name);
+    let Some(position) = position else {
+        if if_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42704",
+            format!("policy \"{name}\" for table \"{table_name}\" does not exist"),
+        ));
+    };
+    table.policies.remove(position);
     catalog::put_table(tx, &table)?;
     Ok(QueryResult::empty())
 }
@@ -3938,6 +4190,22 @@ fn alter_table_action(
         AlterTableAction::OwnerTo(_) => Err(Error::internal(
             "ALTER TABLE ... OWNER TO must be handled before generic actions",
         )),
+        AlterTableAction::RowSecurity { enable } => {
+            let mut table = table;
+            table.row_security = enable;
+            if !enable {
+                table.force_row_security = false;
+            }
+            catalog::put_table(tx, &table)?;
+            Ok(QueryResult::empty())
+        }
+        AlterTableAction::ForceRowSecurity { force } => {
+            let mut table = table;
+            table.row_security = true;
+            table.force_row_security = force;
+            catalog::put_table(tx, &table)?;
+            Ok(QueryResult::empty())
+        }
     }
 }
 

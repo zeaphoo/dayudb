@@ -219,6 +219,9 @@ pub struct Table {
     pub foreign_keys: Vec<ForeignKey>,
     /// 对象属主；属主隐含该表的全部权限。
     pub owner: String,
+    pub row_security: bool,
+    pub force_row_security: bool,
+    pub policies: Vec<Policy>,
 }
 
 impl Table {
@@ -274,6 +277,62 @@ impl Table {
             })
             .collect()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyCommand {
+    All,
+    Select,
+    Insert,
+    Update,
+    Delete,
+}
+
+impl PolicyCommand {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            PolicyCommand::All => "ALL",
+            PolicyCommand::Select => "SELECT",
+            PolicyCommand::Insert => "INSERT",
+            PolicyCommand::Update => "UPDATE",
+            PolicyCommand::Delete => "DELETE",
+        }
+    }
+
+    /// PostgreSQL `pg_policy.polcmd` 的单字符表示。
+    #[must_use]
+    pub fn tag(self) -> char {
+        match self {
+            PolicyCommand::All => '*',
+            PolicyCommand::Select => 'r',
+            PolicyCommand::Insert => 'a',
+            PolicyCommand::Update => 'w',
+            PolicyCommand::Delete => 'd',
+        }
+    }
+
+    fn from_tag(tag: char) -> Result<Self> {
+        Ok(match tag {
+            '*' => PolicyCommand::All,
+            'r' => PolicyCommand::Select,
+            'a' => PolicyCommand::Insert,
+            'w' => PolicyCommand::Update,
+            'd' => PolicyCommand::Delete,
+            other => return Err(Error::Corrupted(format!("unknown policy command {other}"))),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Policy {
+    pub name: String,
+    pub command: PolicyCommand,
+    pub permissive: bool,
+    /// 空表示 PUBLIC（对所有角色生效）。
+    pub roles: Vec<String>,
+    pub using: Option<String>,
+    pub check: Option<String>,
 }
 
 /// 默认引导超级用户：隐式存在、不可删除。
@@ -742,11 +801,32 @@ fn encode_table(table: &Table) -> Vec<u8> {
         payload.push(foreign_key.on_update.tag() as u8);
     }
     push_str(&mut payload, &table.owner);
-    encode_revisioned(TABLE_TYPE, 5, &payload)
+    payload.push(u8::from(table.row_security));
+    payload.push(u8::from(table.force_row_security));
+    payload.extend_from_slice(&(table.policies.len() as u16).to_be_bytes());
+    for policy in &table.policies {
+        push_str(&mut payload, &policy.name);
+        payload.push(policy.command.tag() as u8);
+        payload.push(u8::from(policy.permissive));
+        payload.extend_from_slice(&(policy.roles.len() as u16).to_be_bytes());
+        for role in &policy.roles {
+            push_str(&mut payload, role);
+        }
+        for expression in [&policy.using, &policy.check] {
+            match expression {
+                Some(text) => {
+                    payload.push(1);
+                    push_str(&mut payload, text);
+                }
+                None => payload.push(0),
+            }
+        }
+    }
+    encode_revisioned(TABLE_TYPE, 6, &payload)
 }
 
 fn decode_table(bytes: &[u8]) -> Result<Table> {
-    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 5)
+    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 6)
         .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let name = cursor.string()?;
@@ -858,6 +938,41 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
         BOOTSTRAP_USER.to_string()
     };
 
+    let mut row_security = false;
+    let mut force_row_security = false;
+    let mut policies = Vec::new();
+    if version >= 6 {
+        row_security = cursor.u8()? != 0;
+        force_row_security = cursor.u8()? != 0;
+        let count = cursor.u16()? as usize;
+        for _ in 0..count {
+            let name = cursor.string()?;
+            let command = PolicyCommand::from_tag(cursor.u8()? as char)?;
+            let permissive = cursor.u8()? != 0;
+            let role_count = cursor.u16()? as usize;
+            let mut roles = Vec::with_capacity(role_count);
+            for _ in 0..role_count {
+                roles.push(cursor.string()?);
+            }
+            let read_expression = |cursor: &mut Cursor<'_>| -> Result<Option<String>> {
+                if cursor.u8()? == 0 {
+                    return Ok(None);
+                }
+                Ok(Some(cursor.string()?))
+            };
+            let using = read_expression(&mut cursor)?;
+            let check = read_expression(&mut cursor)?;
+            policies.push(Policy {
+                name,
+                command,
+                permissive,
+                roles,
+                using,
+                check,
+            });
+        }
+    }
+
     Ok(Table {
         name,
         columns,
@@ -866,6 +981,9 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
         checks,
         foreign_keys,
         owner,
+        row_security,
+        force_row_security,
+        policies,
     })
 }
 
@@ -1315,6 +1433,9 @@ mod tests {
                 expression: "amount >= 0".into(),
             }],
             owner: BOOTSTRAP_USER.to_string(),
+            row_security: false,
+            force_row_security: false,
+            policies: Vec::new(),
             foreign_keys: vec![ForeignKey {
                 name: "users_team_fkey".into(),
                 columns: vec!["id".into()],

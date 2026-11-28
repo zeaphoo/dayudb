@@ -1,4 +1,4 @@
-use dayudb_catalog::{ColumnType, ReferentialAction};
+use dayudb_catalog::{ColumnType, PolicyCommand, ReferentialAction};
 
 use crate::ast::*;
 use crate::lexer::{lex, Token, TokenKind};
@@ -474,6 +474,9 @@ impl Parser<'_> {
         if self.eat_word("user") {
             return self.parse_create_role(true);
         }
+        if self.eat_word("policy") {
+            return self.parse_create_policy();
+        }
         if self.eat_word("table") {
             return self.parse_create_table();
         }
@@ -624,6 +627,85 @@ impl Parser<'_> {
         }
         self.eat_word("restrict");
         false
+    }
+
+    fn parse_create_policy(&mut self) -> Result<Statement> {
+        let name = self.ident()?;
+        self.expect_word("on")?;
+        let table = self.ident()?;
+        let mut permissive = true;
+        let mut command = PolicyCommand::All;
+        let mut roles = Vec::new();
+        let mut using = None;
+        let mut check = None;
+        loop {
+            if self.eat_word("as") {
+                if self.eat_word("permissive") {
+                    permissive = true;
+                } else if self.eat_word("restrictive") {
+                    permissive = false;
+                } else {
+                    return Err(Error::at(
+                        "42601",
+                        "expected PERMISSIVE or RESTRICTIVE",
+                        self.pos(),
+                    ));
+                }
+                continue;
+            }
+            if self.eat_word("for") {
+                command = if self.eat_word("all") {
+                    PolicyCommand::All
+                } else if self.eat_word("select") {
+                    PolicyCommand::Select
+                } else if self.eat_word("insert") {
+                    PolicyCommand::Insert
+                } else if self.eat_word("update") {
+                    PolicyCommand::Update
+                } else if self.eat_word("delete") {
+                    PolicyCommand::Delete
+                } else {
+                    return Err(Error::at(
+                        "42601",
+                        "expected ALL, SELECT, INSERT, UPDATE or DELETE",
+                        self.pos(),
+                    ));
+                };
+                continue;
+            }
+            if self.eat_word("to") {
+                loop {
+                    if self.eat_word("public") {
+                        roles.push("public".to_string());
+                    } else {
+                        roles.push(self.ident()?);
+                    }
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if self.eat_word("using") {
+                using = Some(self.parse_parenthesized_expression_text()?);
+                continue;
+            }
+            if self.eat_word("with") {
+                self.expect_word("check")?;
+                check = Some(self.parse_parenthesized_expression_text()?);
+                continue;
+            }
+            break;
+        }
+        Ok(Statement::CreatePolicy {
+            name,
+            table,
+            command,
+            permissive,
+            roles,
+            using,
+            check,
+        })
     }
 
     fn parse_create_role(&mut self, user_alias: bool) -> Result<Statement> {
@@ -988,6 +1070,33 @@ impl Parser<'_> {
             let cascade = self.parse_drop_behavior();
             return Ok(AlterTableAction::DropColumn { name, cascade });
         }
+        if self.eat_word("enable") {
+            self.expect_word("row")?;
+            self.expect_word("level")?;
+            self.expect_word("security")?;
+            return Ok(AlterTableAction::RowSecurity { enable: true });
+        }
+        if self.eat_word("disable") {
+            self.expect_word("row")?;
+            self.expect_word("level")?;
+            self.expect_word("security")?;
+            return Ok(AlterTableAction::RowSecurity { enable: false });
+        }
+        if self.eat_word("force") {
+            self.expect_word("row")?;
+            self.expect_word("level")?;
+            self.expect_word("security")?;
+            return Ok(AlterTableAction::ForceRowSecurity { force: true });
+        }
+        if self.eat_word("no") {
+            if self.eat_word("force") {
+                self.expect_word("row")?;
+                self.expect_word("level")?;
+                self.expect_word("security")?;
+                return Ok(AlterTableAction::ForceRowSecurity { force: false });
+            }
+            return Err(Error::at("42601", "expected FORCE after NO", self.pos()));
+        }
         if self.eat_word("owner") {
             self.expect_word("to")?;
             let role = if self.eat_word("current_user") || self.eat_word("session_user") {
@@ -1311,6 +1420,16 @@ impl Parser<'_> {
     }
 
     fn parse_drop(&mut self) -> Result<Statement> {
+        if self.eat_word("policy") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.ident()?;
+            self.expect_word("on")?;
+            return Ok(Statement::DropPolicy {
+                name,
+                table: self.ident()?,
+                if_exists,
+            });
+        }
         if self.eat_word("role") || self.eat_word("user") {
             let if_exists = self.parse_if_exists()?;
             return Ok(Statement::DropRole {
