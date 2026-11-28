@@ -18,6 +18,7 @@ const GRANT_TYPE: u8 = 8;
 const FUNCTION_TYPE: u8 = 9;
 const TRIGGER_TYPE: u8 = 10;
 const MATERIALIZED_TYPE: u8 = 11;
+const CHANGE_TYPE: u8 = 12;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -653,6 +654,144 @@ pub fn materialized_key(name: &str) -> Vec<u8> {
 #[must_use]
 pub fn materialized_row_prefix(name: &str) -> Vec<u8> {
     format!("/ns/{NAMESPACE}/db/{DATABASE}/mv/{name}/r/").into_bytes()
+}
+
+pub const CHANGELOG_PREFIX: &str = "/ns/main/db/main/!chg/";
+pub const CSN_KEY: &[u8] = b"/ns/main/db/main/!cat/meta/csn";
+
+/// 一条变更日志：`key` 上的写入（`value = None` 表示删除）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeEntry {
+    pub csn: u64,
+    pub sequence: u16,
+    pub key: Vec<u8>,
+    pub value: Option<Vec<u8>>,
+}
+
+#[must_use]
+pub fn change_key(csn: u64, sequence: u16) -> Vec<u8> {
+    let mut key = CHANGELOG_PREFIX.as_bytes().to_vec();
+    key.extend_from_slice(&csn.to_be_bytes());
+    key.extend_from_slice(&sequence.to_be_bytes());
+    key
+}
+
+static NEXT_CSN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 分配一个单调递增的 CSN。首个调用从变更日志里恢复起点（进程内缓存）。
+pub fn allocate_csn(tx: &dyn ReadTransaction) -> u64 {
+    use std::sync::atomic::Ordering;
+    let mut current = NEXT_CSN.load(Ordering::Relaxed);
+    if current == 0 {
+        current = max_csn(tx);
+        NEXT_CSN.store(current, Ordering::Relaxed);
+    }
+    NEXT_CSN.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// 已提交的最大 CSN（扫描变更日志的最后一条）。
+#[must_use]
+pub fn max_csn(tx: &dyn ReadTransaction) -> u64 {
+    let mut max = 0u64;
+    if let Ok(items) = tx.scan_prefix(CHANGELOG_PREFIX.as_bytes()) {
+        for item in items.flatten() {
+            let key = item.0;
+            if key.len() == CHANGELOG_PREFIX.len() + 10 {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&key[CHANGELOG_PREFIX.len()..CHANGELOG_PREFIX.len() + 8]);
+                max = max.max(u64::from_be_bytes(raw));
+            }
+        }
+    }
+    max
+}
+
+/// 追加变更日志（CSN 由调用方先分配，保证与提交顺序一致）。
+pub fn append_changes(
+    tx: &mut dyn WriteTransaction,
+    writes: &std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    csn: u64,
+) -> Result<u64> {
+    let mut sequence = 0u16;
+    for (key, value) in writes {
+        if key.starts_with(CHANGELOG_PREFIX.as_bytes()) || key.as_slice() == CSN_KEY {
+            continue;
+        }
+        tx.set(&change_key(csn, sequence), &encode_change(key, value))?;
+        sequence = sequence.saturating_add(1);
+    }
+    Ok(csn)
+}
+
+#[must_use]
+pub fn read_csn(tx: &dyn ReadTransaction) -> u64 {
+    max_csn(tx)
+}
+
+pub fn list_changes(
+    tx: &dyn ReadTransaction,
+    since_csn: u64,
+    limit: usize,
+) -> Result<Vec<ChangeEntry>> {
+    let mut entries = Vec::new();
+    for pair in tx.scan_prefix(CHANGELOG_PREFIX.as_bytes())? {
+        let (key, value) = pair?;
+        if key.len() != CHANGELOG_PREFIX.len() + 10 {
+            continue;
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&key[CHANGELOG_PREFIX.len()..CHANGELOG_PREFIX.len() + 8]);
+        let csn = u64::from_be_bytes(raw);
+        if csn <= since_csn {
+            continue;
+        }
+        let sequence = u16::from_be_bytes([
+            key[CHANGELOG_PREFIX.len() + 8],
+            key[CHANGELOG_PREFIX.len() + 9],
+        ]);
+        let (key_bytes, value_opt) = decode_change(&value)?;
+        entries.push(ChangeEntry {
+            csn,
+            sequence,
+            key: key_bytes,
+            value: value_opt,
+        });
+        if entries.len() >= limit {
+            break;
+        }
+    }
+    Ok(entries)
+}
+
+fn encode_change(key: &[u8], value: &Option<Vec<u8>>) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(key.len() as u32).to_be_bytes());
+    payload.extend_from_slice(key);
+    match value {
+        Some(bytes) => {
+            payload.push(1);
+            payload.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            payload.extend_from_slice(bytes);
+        }
+        None => payload.push(0),
+    }
+    encode_revisioned(CHANGE_TYPE, 1, &payload)
+}
+
+fn decode_change(bytes: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let payload = decode_revisioned_version(bytes, CHANGE_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let key_len = cursor.u32()? as usize;
+    let key = cursor.bytes(key_len)?.to_vec();
+    let value = if cursor.u8()? == 0 {
+        None
+    } else {
+        let len = cursor.u32()? as usize;
+        Some(cursor.bytes(len)?.to_vec())
+    };
+    Ok((key, value))
 }
 
 #[must_use]

@@ -8,6 +8,9 @@ use dayudb_storage::{
 
 use crate::ast::Isolation;
 
+/// 串行化「分配 CSN + 追加日志 + 提交」的临界区。
+static COMMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 行级锁管理器：进程内共享，嵌入式与服务端共用。
 #[derive(Debug)]
 pub struct LockManager {
@@ -314,7 +317,18 @@ impl BufferedTxn {
                 None => apply.delete(key)?,
             }
         }
+        // 变更日志与数据同事务提交：数据可见 ⇔ 日志存在。
+        // CSN 分配与写入用同一把进程内锁串行化，保证日志顺序 == 提交顺序。
+        let commit_guard = COMMIT_LOCK.lock().expect("commit lock poisoned");
+        let csn = dayudb_catalog::allocate_csn(&*apply);
+        if let Err(error) = dayudb_catalog::append_changes(&mut *apply, &self.writes, csn) {
+            self.locks.release_all(self.tx_id);
+            return Err(Error::Corruption(format!(
+                "cannot write change log: {error}"
+            )));
+        }
         let result = apply.commit();
+        drop(commit_guard);
         self.locks.release_all(self.tx_id);
         result
     }

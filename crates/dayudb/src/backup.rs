@@ -469,3 +469,32 @@ fn split_statements(sql: &str) -> Vec<String> {
     }
     statements
 }
+
+/// 读取变更日志（CSN 大于 `since_csn` 的条目）。
+pub fn changes(
+    database: &Database,
+    since_csn: u64,
+    limit: usize,
+) -> BackupResult<Vec<catalog::ChangeEntry>> {
+    let read = database.engine.begin_read()?;
+    Ok(catalog::list_changes(&*read, since_csn, limit)?)
+}
+
+/// 当前已提交的最大 CSN；物理备份时记录它即可作为重放起点。
+pub fn current_csn(database: &Database) -> BackupResult<u64> {
+    let read = database.engine.begin_read()?;
+    Ok(catalog::read_csn(&*read))
+}
+
+/// 把变更日志按顺序重放到当前库（用于 PITR：物理基线 + 变更重放）。
+pub fn apply_changes(database: &Database, entries: &[catalog::ChangeEntry]) -> BackupResult<()> {
+    let mut write = database.engine.begin_write()?;
+    for entry in entries {
+        match &entry.value {
+            Some(value) => write.set(&entry.key, value)?,
+            None => write.delete(&entry.key)?,
+        }
+    }
+    write.commit()?;
+    Ok(())
+}

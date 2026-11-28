@@ -56,3 +56,26 @@ dayudb ./data --restore dump.sql    # 恢复（单事务，失败整体回滚）
 | `pg_settings` | 会话参数 |
 
 统计视图数据在进程内，重启后清空；这是「当前实例状态」而非持久化数据。
+
+## 变更日志与 PITR
+
+每个写事务在提交时把原始写追加到 `/ns/main/db/main/!chg/{csn}/{seq}`，与数据同事务提交。
+
+```bash
+dayudb ./data --csn                       # 当前最大 CSN
+dayudb ./data --changes --since 0 --limit 20   # 查看变更（CDC）
+```
+
+```rust
+let base_csn = dayudb::current_csn(&base_db)?;         // 记录物理基线对应的 CSN
+let entries = dayudb::changes(&source_db, base_csn, usize::MAX)?;
+dayudb::apply_changes(&target_db, &entries)?;           // 重放到基线之后
+```
+
+恢复到指定时间点：只重放 `csn <= target` 的条目。
+
+**边界**：
+
+- 基线必须是**物理一致**的目录拷贝（实例关闭或静默时复制）；逻辑 `--backup` 的 SQL 不能作为物理基线。
+- 日志暂无清理/归档策略，空间随写入增长。
+- 在线物理备份与 CLI 化的 PITR 编排仍属后续工作。

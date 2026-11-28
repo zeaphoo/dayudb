@@ -10,8 +10,8 @@ use std::sync::Arc;
 use dayudb_storage::{Durability, Engine, EngineOptions};
 use dayudb_storage_fjall::FjallEngine;
 
-pub use backup::{dump, restore, BackupError};
-pub use dayudb_catalog::ColumnType;
+pub use backup::{apply_changes, changes, current_csn, dump, restore, BackupError};
+pub use dayudb_catalog::{ChangeEntry, ColumnType};
 pub use dayudb_sql::value::{
     parse_bytea, parse_date, parse_interval, parse_numeric, parse_time, parse_timestamp,
 };

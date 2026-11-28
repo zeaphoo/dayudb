@@ -22,6 +22,22 @@ struct Cli {
     /// 逻辑恢复：从 SQL 文件还原
     #[arg(long = "restore", value_name = "FILE")]
     restore: Option<std::path::PathBuf>,
+
+    /// 打印变更日志（CDC）
+    #[arg(long = "changes")]
+    changes: bool,
+
+    /// 只看 CSN 大于该值的变更
+    #[arg(long = "since", default_value_t = 0)]
+    since: u64,
+
+    /// 最多打印多少条变更
+    #[arg(long = "limit", default_value_t = 100)]
+    limit: usize,
+
+    /// 打印当前已提交的最大 CSN
+    #[arg(long = "csn")]
+    csn: bool,
 }
 
 fn main() -> ExitCode {
@@ -33,6 +49,40 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if cli.csn {
+        return match dayudb::current_csn(&database) {
+            Ok(csn) => {
+                println!("{csn}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("ERROR: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if cli.changes {
+        return match dayudb::changes(&database, cli.since, cli.limit) {
+            Ok(entries) => {
+                println!("csn\tseq\tkey\tvalue_len");
+                for entry in entries {
+                    let key = String::from_utf8_lossy(&entry.key);
+                    let value_len = entry
+                        .value
+                        .as_ref()
+                        .map_or("-".to_string(), |v| v.len().to_string());
+                    println!("{}\t{}\t{}\t{}", entry.csn, entry.sequence, key, value_len);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("ERROR: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if let Some(file) = &cli.backup {
         return match dayudb::dump(&database).and_then(|sql| {

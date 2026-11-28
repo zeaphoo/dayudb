@@ -77,6 +77,9 @@ CSV/BINARY COPY、窗口函数/CTE 仍属后续里程碑；复制与分布式不
 dayudb ./data --backup dump.sql
 # 逻辑恢复（单事务，失败整体回滚）
 dayudb ./data --restore dump.sql
+# 变更日志（CDC）与当前 CSN
+dayudb ./data --csn
+dayudb ./data --changes --since 0 --limit 20
 ```
 
 ```sql
@@ -86,7 +89,9 @@ SELECT pid, usename, state, query FROM pg_catalog.pg_stat_activity;
 SELECT relname, n_live_tup FROM pg_catalog.pg_stat_user_tables;
 ```
 
-嵌入式 API：`dayudb::dump(&db)?` / `dayudb::restore(&db, &sql)?`。
+嵌入式 API：`dayudb::dump(&db)?` / `dayudb::restore(&db, &sql)?`；
+CDC/PITR：`dayudb::changes(&db, since, limit)?`、`dayudb::current_csn(&db)?`、
+`dayudb::apply_changes(&target, &entries)?`（物理基线 + 重放，见 `docs/operations.md`）。
 
 ## 构建与测试
 
