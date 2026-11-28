@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use bigdecimal::{BigDecimal, ToPrimitive, Zero};
 use dayudb_catalog::{
     self as catalog, CheckConstraint, ColumnType, ForeignKey, Grant, Index,
-    IndexColumn as CatalogIndexColumn, PolicyCommand, Privilege, ReferentialAction, Sequence,
-    Table, TriggerEvent, TriggerTiming, UniqueConstraint, View,
+    IndexColumn as CatalogIndexColumn, PartitionKind, PolicyCommand, Privilege, ReferentialAction,
+    Sequence, Table, TriggerEvent, TriggerTiming, UniqueConstraint, View,
 };
 use dayudb_encoding::{decode_revisioned, encode_key, encode_revisioned, encode_row, KeyPart};
 use dayudb_storage::{Engine, ReadTransaction, WriteTransaction};
@@ -14,8 +14,8 @@ use regex::Regex;
 
 use crate::ast::{
     AlterTableAction, BinOp, CheckDef, ColumnDef, Expr, ForeignDef, FromItem, IndexColumnDef,
-    JoinKind, MergeWhen, OnConflict, OrderBy, Query, QueryBody, Select, SelectItem, SetOp,
-    Statement, UnOp, UniqueDef,
+    JoinKind, MergeWhen, OnConflict, OrderBy, PartitionBounds, Query, QueryBody, Select,
+    SelectItem, SetOp, Statement, UnOp, UniqueDef,
 };
 use crate::value::{add_interval, coerce_numeric, parse_interval};
 use crate::{ColumnInfo, Error, QueryResult, Result, Value};
@@ -2062,10 +2062,21 @@ fn load_relation(
         }
         let mut rows = Vec::new();
         let mut keys = Vec::new();
-        for item in rt.scan_prefix(&catalog::row_prefix(name))? {
-            let (key, bytes) = item?;
-            rows.push(decode_stored_row(&table, &bytes)?);
-            keys.push(key);
+        if catalog::get_partition_key(rt, name)?.is_some() {
+            for child in catalog::list_partition_children(rt, name)? {
+                let Some(child_table) = catalog::get_table(rt, &child.child)? else {
+                    continue;
+                };
+                for (_, row) in scan_rows(rt, &child_table)? {
+                    rows.push(row);
+                }
+            }
+        } else {
+            for item in rt.scan_prefix(&catalog::row_prefix(name))? {
+                let (key, bytes) = item?;
+                rows.push(decode_stored_row(&table, &bytes)?);
+                keys.push(key);
+            }
         }
         if let Some(policy) = row_policy(rt, ctx, &table, PolicyCommand::Select, false)? {
             let mut visible_rows = Vec::with_capacity(rows.len());
@@ -2437,6 +2448,7 @@ pub(crate) fn execute_mutation(
             unique_constraints,
             checks,
             foreign_keys,
+            partition_by,
             if_not_exists,
         } => create_table(
             tx,
@@ -2447,8 +2459,15 @@ pub(crate) fn execute_mutation(
             unique_constraints,
             checks,
             foreign_keys,
+            partition_by,
             if_not_exists,
         ),
+        Statement::CreatePartition {
+            name,
+            parent,
+            bounds,
+            if_not_exists,
+        } => create_partition(tx, ctx, name, &parent, bounds, if_not_exists),
         Statement::DropTable {
             name,
             if_exists,
@@ -2684,6 +2703,7 @@ fn create_table(
     unique_defs: Vec<UniqueDef>,
     check_defs: Vec<CheckDef>,
     foreign_defs: Vec<ForeignDef>,
+    partition_by: Option<(String, PartitionKind)>,
     if_not_exists: bool,
 ) -> Result<QueryResult> {
     if catalog::get_table(tx.as_read(), &name)?.is_some()
@@ -2833,6 +2853,24 @@ fn create_table(
         policies: Vec::new(),
     };
     table.foreign_keys = build_foreign_keys(tx.as_read(), ctx, &table, foreign_defs)?;
+    if let Some((column, kind)) = partition_by {
+        if table.column(&column).is_none() {
+            return Err(Error::sql(
+                "42703",
+                format!("partition column \"{column}\" does not exist"),
+            ));
+        }
+        catalog::create_table(tx, &table)?;
+        catalog::put_partition_key(
+            tx,
+            &catalog::PartitionKey {
+                table: table.name.clone(),
+                column,
+                kind,
+            },
+        )?;
+        return Ok(QueryResult::empty());
+    }
     catalog::create_table(tx, &table)?;
     Ok(QueryResult::empty())
 }
@@ -3439,6 +3477,47 @@ fn insert(
                     continue;
                 }
             }
+        }
+        if let Some(partition_key) = catalog::get_partition_key(tx.as_read(), &table.name)? {
+            let target = route_partition(tx, ctx, &table, &partition_key, &values, params)?
+                .ok_or_else(|| {
+                    Error::sql(
+                        "23514",
+                        format!("no partition of relation \"{}\" found for row", table.name),
+                    )
+                })?;
+            let columns: Vec<String> = table
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect();
+            let literals: Vec<Expr> = values
+                .iter()
+                .map(|value| Expr::Literal(value.clone()))
+                .collect();
+            let inserted = insert(
+                tx,
+                ctx,
+                &target,
+                Some(columns.as_slice()),
+                &[literals],
+                None,
+                &[],
+                params,
+            )?;
+            if !returning.is_empty() {
+                push_returning(
+                    &mut result_rows,
+                    &mut result_columns,
+                    &table,
+                    returning,
+                    &values,
+                    ctx,
+                    params,
+                )?;
+            }
+            affected += inserted.affected;
+            continue;
         }
         if let Some(policy) = insert_policy.as_ref() {
             let columns = table_columns(&table);
@@ -5619,6 +5698,184 @@ fn fire_triggers(
 }
 
 // ---------------------------------------------------------------------------
+// 分区表
+// ---------------------------------------------------------------------------
+
+/// 把 `PARTITION OF` 的字面量文本求值成 `Value`。
+fn partition_bound_value(ctx: &mut ExecContext, text: &str, params: &[Value]) -> Result<Value> {
+    let expression = crate::parser::parse_expression(text)?;
+    let env = Env {
+        columns: &[],
+        row: &[],
+        outer: None,
+    };
+    eval(&expression, &env, ctx, params)
+}
+
+fn create_partition(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    name: String,
+    parent_name: &str,
+    bounds: PartitionBounds,
+    if_not_exists: bool,
+) -> Result<QueryResult> {
+    let parent = load_table(tx.as_read(), parent_name)?;
+    require_owner(tx.as_read(), ctx, &parent)?;
+    if catalog::get_table(tx.as_read(), &name)?.is_some() {
+        if if_not_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P07",
+            format!("relation \"{name}\" already exists"),
+        ));
+    }
+    let key = catalog::get_partition_key(tx.as_read(), parent_name)?.ok_or_else(|| {
+        Error::sql(
+            "42809",
+            format!("\"{parent_name}\" is not a partitioned table"),
+        )
+    })?;
+    if key.kind != bounds.kind {
+        return Err(Error::sql(
+            "42601",
+            format!(
+                "partition bound type {} does not match parent type {}",
+                bounds.kind.name(),
+                key.kind.name()
+            ),
+        ));
+    }
+    // 子分区沿用父表的列、主键、唯一约束与 CHECK。
+    let mut child = catalog::Table {
+        name: name.clone(),
+        columns: parent.columns.clone(),
+        primary_key: parent.primary_key.clone(),
+        unique_constraints: parent.unique_constraints.clone(),
+        checks: parent.checks.clone(),
+        foreign_keys: Vec::new(),
+        owner: ctx.user().to_string(),
+        row_security: false,
+        force_row_security: false,
+        policies: Vec::new(),
+    };
+    // 用 CHECK 把分区边界写死在子表上，直接写子表也会被拦下。
+    let bound_check = match bounds.kind {
+        PartitionKind::Range => {
+            let from = bounds
+                .from
+                .as_deref()
+                .ok_or_else(|| Error::sql("42601", "RANGE partition needs FROM"))?;
+            let to = bounds
+                .to
+                .as_deref()
+                .ok_or_else(|| Error::sql("42601", "RANGE partition needs TO"))?;
+            format!(
+                "{} >= ({from}) AND {} < ({to})",
+                quote_ident_text(&key.column),
+                quote_ident_text(&key.column)
+            )
+        }
+        PartitionKind::List => {
+            if bounds.values.is_empty() {
+                return Err(Error::sql(
+                    "42601",
+                    "LIST partition needs at least one value",
+                ));
+            }
+            format!(
+                "{} IN ({})",
+                quote_ident_text(&key.column),
+                bounds.values.join(", ")
+            )
+        }
+    };
+    child.checks.push(catalog::CheckConstraint {
+        name: format!("{name}_partition_bound"),
+        expression: bound_check,
+    });
+    catalog::create_table(tx, &child)?;
+    catalog::put_partition_child(
+        tx,
+        &catalog::PartitionChild {
+            child: name,
+            parent: parent_name.to_string(),
+            kind: bounds.kind,
+            from: bounds.from,
+            to: bounds.to,
+            values: bounds.values,
+        },
+    )?;
+    Ok(QueryResult::empty())
+}
+
+fn quote_ident_text(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// 子分区是否容纳该值。
+fn partition_contains(
+    ctx: &mut ExecContext,
+    child: &catalog::PartitionChild,
+    value: &Value,
+    params: &[Value],
+) -> Result<bool> {
+    if value.is_null() {
+        return Ok(false);
+    }
+    match child.kind {
+        PartitionKind::List => {
+            for text in &child.values {
+                let bound = partition_bound_value(ctx, text, params)?;
+                if value.compare(&bound) == Some(Ordering::Equal) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        PartitionKind::Range => {
+            if let Some(from) = &child.from {
+                let bound = partition_bound_value(ctx, from, params)?;
+                if value.compare(&bound) == Some(Ordering::Less) {
+                    return Ok(false);
+                }
+            }
+            if let Some(to) = &child.to {
+                let bound = partition_bound_value(ctx, to, params)?;
+                if value.compare(&bound) != Some(Ordering::Less) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// 按分区键为一行找到目标子表。
+fn route_partition(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    parent: &Table,
+    key: &catalog::PartitionKey,
+    values: &[Value],
+    params: &[Value],
+) -> Result<Option<String>> {
+    let (index, _) = parent.column(&key.column).ok_or_else(|| {
+        Error::sql(
+            "42703",
+            format!("partition column \"{}\" does not exist", key.column),
+        )
+    })?;
+    for child in catalog::list_partition_children(tx.as_read(), &parent.name)? {
+        if partition_contains(ctx, &child, &values[index], params)? {
+            return Ok(Some(child.child));
+        }
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
 // MERGE
 // ---------------------------------------------------------------------------
 
@@ -6273,7 +6530,18 @@ fn truncate(
     tables: &[String],
 ) -> Result<QueryResult> {
     let mut affected = 0;
+    let mut expanded: Vec<String> = Vec::new();
     for name in tables {
+        if !expanded.contains(name) {
+            expanded.push(name.clone());
+        }
+        for child in catalog::list_partition_children(tx.as_read(), name)? {
+            if !expanded.contains(&child.child) {
+                expanded.push(child.child);
+            }
+        }
+    }
+    for name in &expanded {
         let table = load_table(tx.as_read(), name)?;
         require_privilege(tx.as_read(), ctx, &table, Privilege::Truncate)?;
         tx.lock(&table_lock_key(name), true)?;
@@ -7139,6 +7407,21 @@ fn drop_table(
             format!("relation \"{name}\" does not exist"),
         ));
     }
+    let partitions = catalog::list_partition_children(tx.as_read(), name)?;
+    if !partitions.is_empty() {
+        if !cascade {
+            return Err(Error::sql(
+                "2BP01",
+                format!(
+                    "cannot drop table \"{name}\" because it has {} partitions; use DROP TABLE ... CASCADE",
+                    partitions.len()
+                ),
+            ));
+        }
+        for partition in partitions {
+            drop_table(tx, ctx, &partition.child, true, true)?;
+        }
+    }
     let inbound = inbound_foreign_keys(tx.as_read(), name)?
         .into_iter()
         .filter(|(child, _)| child.name != name)
@@ -7176,6 +7459,8 @@ fn drop_table(
     catalog::drop_table_triggers(tx, name)?;
     catalog::drop_table(tx, name)?;
     catalog::delete_table_grants(tx, name)?;
+    catalog::drop_partition_child(tx, name)?;
+    catalog::drop_partition_key(tx, name)?;
     Ok(QueryResult::empty())
 }
 

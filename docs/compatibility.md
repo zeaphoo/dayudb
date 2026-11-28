@@ -64,7 +64,9 @@ PostgreSQL 17 客户端工具与 dayudb `dayudb-server`。
   `jsonb_set`/`jsonb_insert`、`jsonpath`、GIN 路径索引。
 - `UUID`、`ENUM`、`DOMAIN` 已支持（域约束在 DDL 时折叠，不支持 `ALTER DOMAIN`/`ALTER TYPE`；
   枚举按文本排序而非标签声明顺序；不支持 `CAST(x AS <enum|domain>)`）。
-- 未实现 M5 的分区表与 `ARRAY`。
+- 分区表已支持 RANGE/LIST、插入路由与元数据；不支持分区裁剪、`ATTACH/DETACH PARTITION`、
+  `DEFAULT` 分区、HASH 分区与分区级索引自动创建。
+- 未实现 M5 的 `ARRAY`。
 - `RETURNING`、`ON CONFLICT DO NOTHING/DO UPDATE`、`MERGE` 已支持；不支持
   `ON CONFLICT ON CONSTRAINT`、`RETURNING OLD/NEW`、`WHEN MATCHED AND ...`、
   `WHEN NOT MATCHED BY SOURCE`。

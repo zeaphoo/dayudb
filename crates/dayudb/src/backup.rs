@@ -100,8 +100,44 @@ pub fn dump(database: &Database) -> BackupResult<String> {
     }
 
     let tables = catalog::list_tables(&*read)?;
+    let partition_children = catalog::list_all_partition_children(&*read)?;
+    let is_child = |name: &str| partition_children.iter().any(|child| child.child == name);
+    for table in tables.iter().filter(|table| !is_child(&table.name)) {
+        let mut statement = create_table_statement(table);
+        if let Some(key) = catalog::get_partition_key(&*read, &table.name)? {
+            let clause = match key.kind {
+                catalog::PartitionKind::Range => "RANGE",
+                catalog::PartitionKind::List => "LIST",
+            };
+            statement = statement.trim_end().trim_end_matches(';').to_string();
+            let _ = writeln!(
+                statement,
+                " PARTITION BY {clause} ({});",
+                quote_ident(&key.column)
+            );
+        }
+        out.push_str(&statement);
+    }
+    // 子分区在父表之后创建（父表必须先存在）。
+    for child in &partition_children {
+        let clause = match child.kind {
+            catalog::PartitionKind::Range => format!(
+                "FOR VALUES FROM ({}) TO ({})",
+                child.from.as_deref().unwrap_or("MINVALUE"),
+                child.to.as_deref().unwrap_or("MAXVALUE")
+            ),
+            catalog::PartitionKind::List => {
+                format!("FOR VALUES IN ({})", child.values.join(", "))
+            }
+        };
+        let _ = writeln!(
+            out,
+            "CREATE TABLE {} PARTITION OF {} {clause};",
+            quote_ident(&child.child),
+            quote_ident(&child.parent)
+        );
+    }
     for table in &tables {
-        out.push_str(&create_table_statement(table));
         if table.owner != catalog::BOOTSTRAP_USER {
             let _ = writeln!(
                 out,
@@ -131,7 +167,7 @@ pub fn dump(database: &Database) -> BackupResult<String> {
 
     // 数据：按主键顺序导出，保证同一份数据的 dump 稳定可比。
     let mut session = database.connect();
-    for table in &tables {
+    for table in tables.iter().filter(|table| !is_child(&table.name)) {
         let columns = table
             .columns
             .iter()

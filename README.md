@@ -17,6 +17,8 @@
 - 类型：`UUID`、`ENUM`（`CREATE TYPE ... AS ENUM`）、`DOMAIN`（`CREATE DOMAIN`）、`JSONB`（规范化文本、`->`/`->>`/`@>`/`?`、常用 json 函数）、`BIGINT`、`DOUBLE PRECISION`、`NUMERIC(p,s)`、`TEXT`、`BOOLEAN`、`DATE`、`TIME`、
   `TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL`、`BYTEA`、`NULL`；`CAST` 与三值逻辑。
 - `MERGE INTO ... USING ... ON ... WHEN MATCHED THEN UPDATE / WHEN NOT MATCHED THEN INSERT`。
+- 分区表：`PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES`、插入路由、父表并集读取、
+  `TRUNCATE`/`DROP TABLE` 连带处理，元数据见 `pg_class.relkind='p'` 与 `pg_inherits`。
 - 生成列：`GENERATED ALWAYS AS (expr) STORED`，写入时自动计算、显式写入返回 `428C9`。
 - 物化视图：`CREATE MATERIALIZED VIEW ... AS SELECT`、`REFRESH MATERIALIZED VIEW`、
   `DROP MATERIALIZED VIEW`；元数据见 `pg_matviews` 与 `pg_class.relkind='m'`。

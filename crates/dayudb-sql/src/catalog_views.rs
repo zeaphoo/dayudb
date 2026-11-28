@@ -103,7 +103,7 @@ pub(crate) fn relation(
         "pg_publication" => Some(empty_relation(alias, "pg_publication")),
         "pg_publication_namespace" => Some(empty_relation(alias, "pg_publication_namespace")),
         "pg_publication_rel" => Some(empty_relation(alias, "pg_publication_rel")),
-        "pg_inherits" => Some(pg_inherits(alias)),
+        "pg_inherits" => Some(pg_inherits(rt, alias)?),
         "pg_database" => Some(pg_database(alias)),
         "pg_proc" => Some(pg_proc(alias)),
         "pg_settings" => Some(pg_settings(alias)),
@@ -307,10 +307,11 @@ fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
         let has_indexes = !catalog::list_indexes(rt, Some(&table.name))?.is_empty()
             || !table.primary_key.is_empty()
             || !table.unique_constraints.is_empty();
-        rows.push(class_row(
+        let partitioned = catalog::get_partition_key(rt, &table.name)?.is_some();
+        let mut row = class_row(
             oid,
             table.name.clone(),
-            "r",
+            if partitioned { "p" } else { "r" },
             table.columns.len(),
             table.checks.len(),
             has_indexes,
@@ -318,7 +319,12 @@ fn pg_class(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
             role_oid(&table.owner),
             table.row_security,
             table.force_row_security,
-        ));
+        );
+        if let Some(child) = catalog::get_partition_child(rt, &table.name)? {
+            row[26] = boolean(true);
+            row[32] = text(partition_bound_text(&child));
+        }
+        rows.push(row);
     }
     for view in catalog::list_views(rt)? {
         rows.push(class_row(
@@ -1000,14 +1006,25 @@ fn pg_shdescription(alias: Option<&str>) -> Relation {
     relation_with(alias, "pg_shdescription", columns, Vec::new())
 }
 
-fn pg_inherits(alias: Option<&str>) -> Relation {
+fn pg_inherits(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
     let columns = &[
         ("inhrelid", ColumnType::BigInt),
         ("inhparent", ColumnType::BigInt),
         ("inhseqno", ColumnType::BigInt),
         ("inhdetachpending", ColumnType::Boolean),
     ];
-    relation_with(alias, "pg_inherits", columns, Vec::new())
+    let rows = catalog::list_all_partition_children(rt)?
+        .into_iter()
+        .map(|child| {
+            vec![
+                integer(table_oid(&child.child)),
+                integer(table_oid(&child.parent)),
+                integer(1),
+                boolean(false),
+            ]
+        })
+        .collect();
+    Ok(relation_with(alias, "pg_inherits", columns, rows))
 }
 
 fn empty_relation(alias: Option<&str>, name: &str) -> Relation {
@@ -1023,6 +1040,19 @@ fn empty_relation(alias: Option<&str>, name: &str) -> Relation {
         ("prattrs", ColumnType::Text),
     ];
     relation_with(alias, name, columns, Vec::new())
+}
+
+fn partition_bound_text(child: &catalog::PartitionChild) -> String {
+    match child.kind {
+        catalog::PartitionKind::Range => format!(
+            "FOR VALUES FROM ({}) TO ({})",
+            child.from.as_deref().unwrap_or("MINVALUE"),
+            child.to.as_deref().unwrap_or("MAXVALUE")
+        ),
+        catalog::PartitionKind::List => {
+            format!("FOR VALUES IN ({})", child.values.join(", "))
+        }
+    }
 }
 
 fn pg_matviews(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {

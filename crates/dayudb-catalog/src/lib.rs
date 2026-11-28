@@ -18,6 +18,8 @@ const GRANT_TYPE: u8 = 8;
 const FUNCTION_TYPE: u8 = 9;
 const ENUM_TYPE: u8 = 14;
 const DOMAIN_TYPE: u8 = 15;
+const PARTITION_KEY_TYPE: u8 = 16;
+const PARTITION_CHILD_TYPE: u8 = 17;
 const TRIGGER_TYPE: u8 = 10;
 const MATERIALIZED_TYPE: u8 = 11;
 const CHANGE_TYPE: u8 = 12;
@@ -486,6 +488,57 @@ impl Grant {
     pub fn grants(&self, privilege: Privilege) -> bool {
         self.privileges.contains(&privilege)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionKind {
+    Range,
+    List,
+}
+
+impl PartitionKind {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            PartitionKind::Range => "RANGE",
+            PartitionKind::List => "LIST",
+        }
+    }
+
+    fn tag(self) -> u8 {
+        match self {
+            PartitionKind::Range => 0,
+            PartitionKind::List => 1,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Result<Self> {
+        Ok(match tag {
+            0 => PartitionKind::Range,
+            1 => PartitionKind::List,
+            other => return Err(Error::Corrupted(format!("unknown partition kind {other}"))),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionKey {
+    pub table: String,
+    pub column: String,
+    pub kind: PartitionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionChild {
+    pub child: String,
+    pub parent: String,
+    pub kind: PartitionKind,
+    /// RANGE：下界（含）；LIST：`values` 非空。
+    pub from: Option<String>,
+    /// RANGE：上界（不含）。
+    pub to: Option<String>,
+    /// LIST 的取值（SQL 字面量文本）。
+    pub values: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1734,6 +1787,159 @@ fn decode_domain(bytes: &[u8]) -> Result<DomainType> {
         not_null,
         default,
         checks,
+    })
+}
+
+#[must_use]
+pub fn partition_key_key(table: &str) -> Vec<u8> {
+    let mut key = meta_prefix("pk");
+    key.extend_from_slice(table.as_bytes());
+    key
+}
+
+#[must_use]
+pub fn partition_child_key(child: &str) -> Vec<u8> {
+    let mut key = meta_prefix("pt");
+    key.extend_from_slice(child.as_bytes());
+    key
+}
+
+pub fn put_partition_key(tx: &mut dyn WriteTransaction, value: &PartitionKey) -> Result<()> {
+    tx.set(
+        &partition_key_key(&value.table),
+        &encode_partition_key(value),
+    )?;
+    Ok(())
+}
+
+pub fn get_partition_key(tx: &dyn ReadTransaction, table: &str) -> Result<Option<PartitionKey>> {
+    let Some(bytes) = tx.get(&partition_key_key(table))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_partition_key(&bytes)?))
+}
+
+pub fn put_partition_child(tx: &mut dyn WriteTransaction, value: &PartitionChild) -> Result<()> {
+    tx.set(
+        &partition_child_key(&value.child),
+        &encode_partition_child(value),
+    )?;
+    Ok(())
+}
+
+pub fn get_partition_child(
+    tx: &dyn ReadTransaction,
+    child: &str,
+) -> Result<Option<PartitionChild>> {
+    let Some(bytes) = tx.get(&partition_child_key(child))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_partition_child(&bytes)?))
+}
+
+pub fn list_partition_children(
+    tx: &dyn ReadTransaction,
+    parent: &str,
+) -> Result<Vec<PartitionChild>> {
+    let mut children = Vec::new();
+    for pair in tx.scan_prefix(&meta_prefix("pt"))? {
+        let (_, bytes) = pair?;
+        let child = decode_partition_child(&bytes)?;
+        if child.parent == parent {
+            children.push(child);
+        }
+    }
+    Ok(children)
+}
+
+pub fn list_all_partition_children(tx: &dyn ReadTransaction) -> Result<Vec<PartitionChild>> {
+    let mut children = Vec::new();
+    for pair in tx.scan_prefix(&meta_prefix("pt"))? {
+        let (_, bytes) = pair?;
+        children.push(decode_partition_child(&bytes)?);
+    }
+    Ok(children)
+}
+
+pub fn drop_partition_child(tx: &mut dyn WriteTransaction, child: &str) -> Result<()> {
+    tx.delete(&partition_child_key(child))?;
+    Ok(())
+}
+
+pub fn drop_partition_key(tx: &mut dyn WriteTransaction, table: &str) -> Result<()> {
+    tx.delete(&partition_key_key(table))?;
+    Ok(())
+}
+
+fn encode_partition_key(value: &PartitionKey) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &value.table);
+    push_str(&mut payload, &value.column);
+    payload.push(value.kind.tag());
+    encode_revisioned(PARTITION_KEY_TYPE, 1, &payload)
+}
+
+fn decode_partition_key(bytes: &[u8]) -> Result<PartitionKey> {
+    let payload = decode_revisioned_version(bytes, PARTITION_KEY_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    Ok(PartitionKey {
+        table: cursor.string()?,
+        column: cursor.string()?,
+        kind: PartitionKind::from_tag(cursor.u8()?)?,
+    })
+}
+
+fn encode_partition_child(value: &PartitionChild) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &value.child);
+    push_str(&mut payload, &value.parent);
+    payload.push(value.kind.tag());
+    for bound in [&value.from, &value.to] {
+        match bound {
+            Some(text) => {
+                payload.push(1);
+                push_str(&mut payload, text);
+            }
+            None => payload.push(0),
+        }
+    }
+    payload.extend_from_slice(&(value.values.len() as u16).to_be_bytes());
+    for item in &value.values {
+        push_str(&mut payload, item);
+    }
+    encode_revisioned(PARTITION_CHILD_TYPE, 1, &payload)
+}
+
+fn decode_partition_child(bytes: &[u8]) -> Result<PartitionChild> {
+    let payload = decode_revisioned_version(bytes, PARTITION_CHILD_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let child = cursor.string()?;
+    let parent = cursor.string()?;
+    let kind = PartitionKind::from_tag(cursor.u8()?)?;
+    let read_bound = |cursor: &mut Cursor<'_>| -> Result<Option<String>> {
+        if cursor.u8()? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(cursor.string()?))
+    };
+    let from = read_bound(&mut cursor)?;
+    let to = read_bound(&mut cursor)?;
+    let count = cursor.u16()? as usize;
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        values.push(cursor.string()?);
+    }
+    Ok(PartitionChild {
+        child,
+        parent,
+        kind,
+        from,
+        to,
+        values,
     })
 }
 

@@ -1,4 +1,6 @@
-use dayudb_catalog::{ColumnType, PolicyCommand, ReferentialAction, TriggerEvent, TriggerTiming};
+use dayudb_catalog::{
+    ColumnType, PartitionKind, PolicyCommand, ReferentialAction, TriggerEvent, TriggerTiming,
+};
 
 use crate::ast::*;
 use crate::lexer::{lex, Token, TokenKind};
@@ -581,6 +583,55 @@ impl Parser<'_> {
     fn parse_create_table(&mut self) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.ident()?;
+        if self.eat_word("partition") {
+            self.expect_word("of")?;
+            let parent = self.ident()?;
+            self.expect_word("for")?;
+            self.expect_word("values")?;
+            let bounds = if self.eat_word("from") {
+                self.expect_symbol("(")?;
+                let from = self.parse_expression_text()?;
+                self.expect_symbol(")")?;
+                self.expect_word("to")?;
+                self.expect_symbol("(")?;
+                let to = self.parse_expression_text()?;
+                self.expect_symbol(")")?;
+                PartitionBounds {
+                    kind: PartitionKind::Range,
+                    from: Some(from),
+                    to: Some(to),
+                    values: Vec::new(),
+                }
+            } else if self.eat_word("in") {
+                self.expect_symbol("(")?;
+                let mut values = Vec::new();
+                loop {
+                    values.push(self.parse_expression_text()?);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+                PartitionBounds {
+                    kind: PartitionKind::List,
+                    from: None,
+                    to: None,
+                    values,
+                }
+            } else {
+                return Err(Error::at(
+                    "42601",
+                    "expected FROM or IN after FOR VALUES",
+                    self.pos(),
+                ));
+            };
+            return Ok(Statement::CreatePartition {
+                name,
+                parent,
+                bounds,
+                if_not_exists,
+            });
+        }
         self.expect_symbol("(")?;
 
         let mut columns = Vec::new();
@@ -646,6 +697,26 @@ impl Parser<'_> {
             break;
         }
         self.expect_symbol(")")?;
+        let partition_by = if self.eat_word("partition") {
+            self.expect_word("by")?;
+            let kind = if self.eat_word("range") {
+                PartitionKind::Range
+            } else if self.eat_word("list") {
+                PartitionKind::List
+            } else {
+                return Err(Error::at(
+                    "0A000",
+                    "only PARTITION BY RANGE / LIST is supported",
+                    self.pos(),
+                ));
+            };
+            self.expect_symbol("(")?;
+            let column = self.ident()?;
+            self.expect_symbol(")")?;
+            Some((column, kind))
+        } else {
+            None
+        };
         Ok(Statement::CreateTable {
             name,
             columns,
@@ -653,6 +724,7 @@ impl Parser<'_> {
             unique_constraints,
             checks,
             foreign_keys,
+            partition_by,
             if_not_exists,
         })
     }

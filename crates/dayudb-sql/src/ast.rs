@@ -1,4 +1,6 @@
-use dayudb_catalog::{ColumnType, PolicyCommand, ReferentialAction, TriggerEvent, TriggerTiming};
+use dayudb_catalog::{
+    ColumnType, PartitionKind, PolicyCommand, ReferentialAction, TriggerEvent, TriggerTiming,
+};
 
 use crate::Value;
 
@@ -11,6 +13,13 @@ pub enum Statement {
         unique_constraints: Vec<UniqueDef>,
         checks: Vec<CheckDef>,
         foreign_keys: Vec<ForeignDef>,
+        partition_by: Option<(String, PartitionKind)>,
+        if_not_exists: bool,
+    },
+    CreatePartition {
+        name: String,
+        parent: String,
+        bounds: PartitionBounds,
         if_not_exists: bool,
     },
     DropTable {
@@ -359,6 +368,15 @@ pub enum Isolation {
 pub enum LockMode {
     Update,
     Share,
+}
+
+/// `PARTITION OF ... FOR VALUES ...`
+#[derive(Debug, Clone)]
+pub struct PartitionBounds {
+    pub kind: PartitionKind,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub values: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
