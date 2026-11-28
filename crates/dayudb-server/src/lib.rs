@@ -1711,13 +1711,14 @@ fn type_oid(ty: ColumnType) -> u32 {
         ColumnType::TimestampTz => 1184,
         ColumnType::Interval => 1186,
         ColumnType::Bytea => 17,
+        ColumnType::Jsonb => 3802,
     }
 }
 
 fn type_size(ty: ColumnType) -> i16 {
     match ty {
         ColumnType::BigInt | ColumnType::Double => 8,
-        ColumnType::Numeric { .. } | ColumnType::Text | ColumnType::Bytea => -1,
+        ColumnType::Numeric { .. } | ColumnType::Text | ColumnType::Bytea | ColumnType::Jsonb => -1,
         ColumnType::Boolean => 1,
         ColumnType::Date => 4,
         ColumnType::Time | ColumnType::Timestamp | ColumnType::TimestampTz => 8,
@@ -1848,6 +1849,10 @@ fn encode_binary(value: &Value, ty: ColumnType) -> io::Result<Vec<u8>> {
         ColumnType::Bytea => match value {
             Value::Bytea(data) => bytes.extend_from_slice(data),
             other => bytes.extend_from_slice(&parse_bytea(&other.format()).unwrap_or_default()),
+        },
+        ColumnType::Jsonb => match value {
+            Value::Jsonb(json) => bytes.extend_from_slice(json.to_canonical().as_bytes()),
+            other => bytes.extend_from_slice(other.format().as_bytes()),
         },
     }
     Ok(bytes)

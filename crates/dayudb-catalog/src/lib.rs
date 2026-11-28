@@ -71,6 +71,7 @@ pub enum ColumnType {
     TimestampTz,
     Interval,
     Bytea,
+    Jsonb,
 }
 
 impl ColumnType {
@@ -88,6 +89,7 @@ impl ColumnType {
             ColumnType::TimestampTz => "TIMESTAMPTZ".into(),
             ColumnType::Interval => "INTERVAL".into(),
             ColumnType::Bytea => "BYTEA".into(),
+            ColumnType::Jsonb => "JSONB".into(),
         }
     }
 
@@ -104,6 +106,7 @@ impl ColumnType {
             ColumnType::TimestampTz => 9,
             ColumnType::Interval => 10,
             ColumnType::Bytea => 11,
+            ColumnType::Jsonb => 12,
         }
     }
 
@@ -123,6 +126,7 @@ impl ColumnType {
             9 => Ok(ColumnType::TimestampTz),
             10 => Ok(ColumnType::Interval),
             11 => Ok(ColumnType::Bytea),
+            12 => Ok(ColumnType::Jsonb),
             other => Err(Error::Corrupted(format!("unknown column type {other}"))),
         }
     }

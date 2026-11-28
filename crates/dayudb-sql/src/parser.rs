@@ -1647,6 +1647,7 @@ impl Parser<'_> {
             "timestamptz" => Ok(ColumnType::TimestampTz),
             "interval" => Ok(ColumnType::Interval),
             "bytea" | "blob" => Ok(ColumnType::Bytea),
+            "jsonb" | "json" => Ok(ColumnType::Jsonb),
             other => Err(Error::at(
                 "0A000",
                 format!("type `{other}` is not supported"),
@@ -2359,6 +2360,10 @@ impl Parser<'_> {
         let left = self.parse_collate(left)?;
         let op = if self.eat_word("operator") {
             Some(self.parse_operator_name()?)
+        } else if self.eat_symbol("@>") {
+            Some(BinOp::Contains)
+        } else if self.eat_symbol("?") {
+            Some(BinOp::Exists)
         } else if self.eat_symbol("=") {
             Some(BinOp::Eq)
         } else if self.eat_symbol("<>") || self.eat_symbol("!=") {
@@ -2535,6 +2540,18 @@ impl Parser<'_> {
     fn parse_additive(&mut self) -> Result<Expr> {
         let mut left = self.parse_multiplicative()?;
         loop {
+            let json_op = if self.eat_symbol("->>") {
+                Some(BinOp::DoubleArrow)
+            } else if self.eat_symbol("->") {
+                Some(BinOp::Arrow)
+            } else {
+                None
+            };
+            if let Some(op) = json_op {
+                let right = self.parse_multiplicative()?;
+                left = Expr::Binary(op, Box::new(left), Box::new(right));
+                continue;
+            }
             let op = if self.eat_symbol("+") {
                 Some(BinOp::Add)
             } else if self.eat_symbol("-") {

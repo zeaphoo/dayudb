@@ -501,6 +501,10 @@ pub enum BinOp {
     Mod,
     Match,
     NotMatch,
+    Arrow,
+    DoubleArrow,
+    Contains,
+    Exists,
     Like,
     NotLike,
 }

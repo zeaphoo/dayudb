@@ -214,6 +214,7 @@ pub(crate) fn type_oid(ty: ColumnType) -> i64 {
         ColumnType::TimestampTz => 1184,
         ColumnType::Interval => 1186,
         ColumnType::Bytea => 17,
+        ColumnType::Jsonb => 3802,
     })
 }
 
@@ -230,13 +231,14 @@ pub(crate) fn type_name(ty: ColumnType) -> &'static str {
         ColumnType::TimestampTz => "timestamp with time zone",
         ColumnType::Interval => "interval",
         ColumnType::Bytea => "bytea",
+        ColumnType::Jsonb => "jsonb",
     }
 }
 
 pub(crate) fn type_size(ty: ColumnType) -> i64 {
     match ty {
         ColumnType::BigInt | ColumnType::Double => 8,
-        ColumnType::Numeric { .. } | ColumnType::Text | ColumnType::Bytea => -1,
+        ColumnType::Numeric { .. } | ColumnType::Text | ColumnType::Bytea | ColumnType::Jsonb => -1,
         ColumnType::Boolean => 1,
         ColumnType::Date => 4,
         ColumnType::Time | ColumnType::Timestamp | ColumnType::TimestampTz => 8,
@@ -1466,6 +1468,7 @@ fn udt_name(ty: ColumnType) -> &'static str {
         ColumnType::TimestampTz => "timestamptz",
         ColumnType::Interval => "interval",
         ColumnType::Bytea => "bytea",
+        ColumnType::Jsonb => "jsonb",
     }
 }
 

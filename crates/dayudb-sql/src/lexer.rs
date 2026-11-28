@@ -225,7 +225,26 @@ pub fn lex(sql: &str) -> Result<Vec<Token>> {
         }
 
         let next = chars.get(index + 1).map(|(_, c)| *c);
+        let third = chars.get(index + 2).map(|(_, c)| *c);
+        if ch == '-' && next == Some('>') {
+            if third == Some('>') {
+                tokens.push(Token {
+                    kind: TokenKind::Symbol("->>"),
+                    pos,
+                });
+                index += 3;
+            } else {
+                tokens.push(Token {
+                    kind: TokenKind::Symbol("->"),
+                    pos,
+                });
+                index += 2;
+            }
+            continue;
+        }
         let symbol: &'static str = match (ch, next) {
+            ('@', Some('>')) => "@>",
+            ('?', _) => "?",
             (':', Some(':')) => "::",
             ('<', Some('=')) => "<=",
             ('>', Some('=')) => ">=",
@@ -257,7 +276,10 @@ pub fn lex(sql: &str) -> Result<Vec<Token>> {
                 ))
             }
         };
-        index += if matches!(symbol, "<=" | ">=" | "<>" | "!=" | "!~" | "~*" | "::") {
+        index += if matches!(
+            symbol,
+            "<=" | ">=" | "<>" | "!=" | "!~" | "~*" | "::" | "@>" | "->"
+        ) {
             2
         } else {
             1

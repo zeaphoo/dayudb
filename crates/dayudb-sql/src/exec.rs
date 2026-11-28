@@ -913,6 +913,128 @@ fn eval_function(
         "version" => Ok(Value::Text(
             "PostgreSQL 16.0 (dayudb 0.1.0) on x86_64-pc-linux-gnu".into(),
         )),
+        "jsonb_typeof" => match args.first() {
+            Some(expr) => match eval(expr, env, ctx, params)? {
+                Value::Null => Ok(Value::Null),
+                Value::Jsonb(json) => Ok(Value::Text(json.type_name().to_string())),
+                other => Err(Error::sql(
+                    "42804",
+                    format!("jsonb_typeof requires JSONB, got {}", other.type_name()),
+                )),
+            },
+            None => Err(Error::sql("42883", "jsonb_typeof requires an argument")),
+        },
+        "jsonb_array_length" => match args.first() {
+            Some(expr) => match eval(expr, env, ctx, params)? {
+                Value::Null => Ok(Value::Null),
+                Value::Jsonb(crate::json::Json::Array(items)) => {
+                    Ok(Value::BigInt(items.len() as i64))
+                }
+                other => Err(Error::sql(
+                    "42804",
+                    format!(
+                        "jsonb_array_length requires a JSONB array, got {}",
+                        other.type_name()
+                    ),
+                )),
+            },
+            None => Err(Error::sql(
+                "42883",
+                "jsonb_array_length requires an argument",
+            )),
+        },
+        "jsonb_build_object" => {
+            if !args.len().is_multiple_of(2) {
+                return Err(Error::sql(
+                    "22023",
+                    "jsonb_build_object requires an even number of arguments",
+                ));
+            }
+            let mut entries = std::collections::BTreeMap::new();
+            let mut index = 0usize;
+            while index < args.len() {
+                let key = match eval(&args[index], env, ctx, params)? {
+                    Value::Null => return Ok(Value::Null),
+                    other => other.format(),
+                };
+                let value = crate::value::to_jsonb(&eval(&args[index + 1], env, ctx, params)?)?;
+                entries.insert(key, value);
+                index += 2;
+            }
+            Ok(Value::Jsonb(crate::json::Json::Object(entries)))
+        }
+        "to_jsonb" | "to_json" => match args.first() {
+            Some(expr) => {
+                let value = eval(expr, env, ctx, params)?;
+                Ok(Value::Jsonb(crate::value::to_jsonb(&value)?))
+            }
+            None => Err(Error::sql("42883", "to_jsonb requires an argument")),
+        },
+        "jsonb_extract_path" | "jsonb_extract_path_text" => {
+            let mut arguments = args.iter();
+            let Some(first) = arguments.next() else {
+                return Err(Error::sql("42883", "jsonb_extract_path requires arguments"));
+            };
+            let document = match eval(first, env, ctx, params)? {
+                Value::Jsonb(json) => json,
+                Value::Null => return Ok(Value::Null),
+                other => {
+                    return Err(Error::sql(
+                        "42804",
+                        format!(
+                            "jsonb_extract_path requires JSONB, got {}",
+                            other.type_name()
+                        ),
+                    ))
+                }
+            };
+            let mut path = Vec::new();
+            for argument in arguments {
+                match eval(argument, env, ctx, params)? {
+                    Value::Null => return Ok(Value::Null),
+                    value => path.push(value),
+                }
+            }
+            let mut current = &document;
+            let mut found = true;
+            for step in &path {
+                let next = match step {
+                    Value::Text(key) => current.get_key(key).or_else(|| {
+                        key.parse::<i64>()
+                            .ok()
+                            .and_then(|index| current.get_index(index))
+                    }),
+                    Value::BigInt(index) => current.get_index(*index),
+                    other => current.get_key(&other.format()),
+                };
+                match next {
+                    Some(value) => current = value,
+                    None => {
+                        found = false;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                return Ok(Value::Null);
+            }
+            Ok(if name.eq_ignore_ascii_case("jsonb_extract_path_text") {
+                match current {
+                    crate::json::Json::String(text) => Value::Text(text.clone()),
+                    crate::json::Json::Null => Value::Null,
+                    other => Value::Text(other.to_canonical()),
+                }
+            } else {
+                Value::Jsonb(current.clone())
+            })
+        }
+        "jsonb_pretty" | "jsonb_strip_nulls" => match args.first() {
+            Some(expr) => match eval(expr, env, ctx, params)? {
+                Value::Jsonb(json) => Ok(Value::Text(json.to_canonical())),
+                _ => Ok(Value::Null),
+            },
+            None => Err(Error::sql("42883", "jsonb_pretty requires an argument")),
+        },
         "current_user" | "session_user" | "user" | "current_role" => {
             Ok(Value::Text(ctx.user().to_string()))
         }
@@ -1132,6 +1254,7 @@ fn format_type_oid(oid: i64) -> &'static str {
         1184 => "timestamp with time zone",
         1186 => "interval",
         1700 => "numeric",
+        3802 => "jsonb",
         2205 => "regclass",
         _ => "unknown",
     }
@@ -1193,6 +1316,98 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value> {
         }
         BinOp::Match | BinOp::NotMatch => eval_regex(op, &left, &right),
         BinOp::Like | BinOp::NotLike => eval_like(op, &left, &right),
+        BinOp::Arrow | BinOp::DoubleArrow => eval_json_access(op, &left, &right),
+        BinOp::Contains => eval_json_contains(&left, &right),
+        BinOp::Exists => eval_json_exists(&left, &right),
+    }
+}
+
+/// `->` / `->>`：按对象键或数组下标取子元素。
+fn eval_json_access(op: BinOp, left: &Value, right: &Value) -> Result<Value> {
+    let Value::Jsonb(document) = left else {
+        if left.is_null() {
+            return Ok(Value::Null);
+        }
+        return Err(Error::sql(
+            "42804",
+            format!(
+                "operator {} requires a JSONB left operand, got {}",
+                if op == BinOp::Arrow { "->" } else { "->>" },
+                left.type_name()
+            ),
+        ));
+    };
+    if right.is_null() {
+        return Ok(Value::Null);
+    }
+    let found = match right {
+        Value::Jsonb(json) => match json {
+            crate::json::Json::String(key) => document.get_key(key),
+            crate::json::Json::Number(number) => {
+                document.get_index(number.to_string().parse().unwrap_or(0))
+            }
+            _ => None,
+        },
+        Value::Text(key) => document.get_key(key),
+        Value::BigInt(index) => document.get_index(*index),
+        other => {
+            return Err(Error::sql(
+                "42804",
+                format!(
+                    "operator {} requires a TEXT or BIGINT right operand, got {}",
+                    if op == BinOp::Arrow { "->" } else { "->>" },
+                    other.type_name()
+                ),
+            ))
+        }
+    };
+    Ok(match found {
+        None => Value::Null,
+        Some(crate::json::Json::String(text)) if op == BinOp::DoubleArrow => {
+            Value::Text(text.clone())
+        }
+        Some(crate::json::Json::Null) if op == BinOp::DoubleArrow => Value::Null,
+        Some(json) if op == BinOp::DoubleArrow => Value::Text(match json {
+            crate::json::Json::Number(number) => number.to_string(),
+            crate::json::Json::Bool(flag) => flag.to_string(),
+            other => other.to_canonical(),
+        }),
+        Some(json) => Value::Jsonb(json.clone()),
+    })
+}
+
+fn eval_json_contains(left: &Value, right: &Value) -> Result<Value> {
+    match (left, right) {
+        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (Value::Jsonb(document), Value::Jsonb(part)) => Ok(Value::Boolean(document.contains(part))),
+        (other, _) => Err(Error::sql(
+            "42804",
+            format!(
+                "operator @> requires JSONB operands, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+fn eval_json_exists(left: &Value, right: &Value) -> Result<Value> {
+    match (left, right) {
+        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (Value::Jsonb(document), Value::Text(key)) => Ok(Value::Boolean(match document {
+            crate::json::Json::Object(entries) => entries.contains_key(key),
+            crate::json::Json::Array(items) => items.iter().any(|item| {
+                matches!(item, crate::json::Json::String(text) if text == key)
+                    || item.to_canonical() == *key
+            }),
+            _ => false,
+        })),
+        (other, _) => Err(Error::sql(
+            "42804",
+            format!(
+                "operator ? requires a JSONB operand, got {}",
+                other.type_name()
+            ),
+        )),
     }
 }
 
@@ -1515,6 +1730,12 @@ fn cast(value: Value, ty: ColumnType) -> Result<Value> {
             Value::Text(v) => Value::Bytea(crate::value::parse_bytea(v)?),
             other => return Err(unsupported_cast(other, ty)),
         },
+        ColumnType::Jsonb => match &value {
+            Value::Jsonb(_) => value.clone(),
+            Value::Text(text) => Value::Jsonb(crate::json::Json::parse(text)?),
+            other if other.is_null() => Value::Null,
+            other => Value::Jsonb(crate::value::to_jsonb(other)?),
+        },
     };
     Ok(result)
 }
@@ -1547,6 +1768,7 @@ fn static_type(
             Value::TimestampTz(_) => ColumnType::TimestampTz,
             Value::Interval { .. } => ColumnType::Interval,
             Value::Bytea(_) => ColumnType::Bytea,
+            Value::Jsonb(_) => ColumnType::Jsonb,
             Value::Null | Value::Text(_) => ColumnType::Text,
         }),
         Expr::Param(index) => Ok(params
@@ -1610,6 +1832,13 @@ fn static_type(
             "pg_table_is_visible" | "pg_type_is_visible" | "pg_function_is_visible" => {
                 Ok(ColumnType::Boolean)
             }
+            "jsonb_typeof" | "jsonb_extract_path_text" | "jsonb_pretty" | "jsonb_strip_nulls" => {
+                Ok(ColumnType::Text)
+            }
+            "jsonb_array_length" => Ok(ColumnType::BigInt),
+            "jsonb_build_object" | "to_jsonb" | "to_json" | "jsonb_extract_path" => {
+                Ok(ColumnType::Jsonb)
+            }
             "array_to_string" => Ok(ColumnType::Text),
             "array_length" => Ok(ColumnType::BigInt),
             "pg_encoding_to_char"
@@ -1647,7 +1876,11 @@ fn static_type(
             | BinOp::Match
             | BinOp::NotMatch
             | BinOp::Like
-            | BinOp::NotLike => Ok(ColumnType::Boolean),
+            | BinOp::NotLike
+            | BinOp::Contains
+            | BinOp::Exists => Ok(ColumnType::Boolean),
+            BinOp::Arrow => Ok(ColumnType::Jsonb),
+            BinOp::DoubleArrow => Ok(ColumnType::Text),
             _ => {
                 let left = static_type(left, columns, params, tx)?;
                 let right = static_type(right, columns, params, tx)?;
@@ -2750,6 +2983,7 @@ fn key_part(value: &Value) -> Result<KeyPart<'_>> {
             micros,
         } => KeyPart::Interval(*months, *days, *micros),
         Value::Bytea(value) => KeyPart::Bytes(value),
+        Value::Jsonb(value) => KeyPart::OwnedText(value.to_canonical()),
         Value::Null => KeyPart::Null,
     })
 }
@@ -2836,6 +3070,10 @@ fn coerce(value: Value, ty: ColumnType, column: &str) -> Result<Value> {
             micros,
         },
         (Value::Bytea(value), ColumnType::Bytea) => Value::Bytea(value),
+        (Value::Jsonb(value), ColumnType::Jsonb) => Value::Jsonb(value),
+        (value @ Value::Text(_), ColumnType::Jsonb) => {
+            Value::Jsonb(crate::json::Json::parse(&value.format())?)
+        }
         (value, ty) => {
             return Err(Error::sql(
                 "42804",

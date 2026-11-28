@@ -4,6 +4,7 @@ pub mod activity;
 pub mod ast;
 mod catalog_views;
 mod exec;
+pub mod json;
 pub mod lexer;
 pub mod parser;
 mod txn;

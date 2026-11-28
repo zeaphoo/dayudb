@@ -75,12 +75,14 @@ fn encode_numeric(out: &mut Vec<u8>, value: &bigdecimal::BigDecimal) {
 }
 
 /// key 的一个组成部分。同一列在所有行上必须使用相同的变体。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum KeyPart<'a> {
     Null,
     Int(i64),
     Float(f64),
     Text(&'a str),
+    /// 运行期生成的文本（如 JSONB 的规范化输出），由编码器接管所有权。
+    OwnedText(String),
     Bool(bool),
     Bytes(&'a [u8]),
     Numeric(&'a bigdecimal::BigDecimal),
@@ -126,6 +128,10 @@ pub fn encode_key(parts: &[KeyPart<'_>]) -> Vec<u8> {
                 out.extend_from_slice(&encode_f64(*v));
             }
             KeyPart::Text(v) => {
+                out.push(TAG_TEXT);
+                push_escaped(&mut out, v.as_bytes());
+            }
+            KeyPart::OwnedText(v) => {
                 out.push(TAG_TEXT);
                 push_escaped(&mut out, v.as_bytes());
             }
@@ -317,6 +323,7 @@ impl fmt::Display for KeyPart<'_> {
             KeyPart::Int(v) => write!(f, "{v}"),
             KeyPart::Float(v) => write!(f, "{v}"),
             KeyPart::Text(v) => write!(f, "{v}"),
+            KeyPart::OwnedText(v) => write!(f, "{v}"),
             KeyPart::Bool(v) => write!(f, "{v}"),
             KeyPart::Bytes(v) => write!(f, "{v:?}"),
             KeyPart::Numeric(v) => write!(f, "{v}"),

@@ -6,6 +6,7 @@ use dayudb_catalog::ColumnType;
 use time::macros::format_description;
 use time::{Date, Month, Time};
 
+use crate::json::Json;
 use crate::{Error, Result};
 
 /// SQL 运行时值。
@@ -23,6 +24,7 @@ pub enum Value {
     TimestampTz(i64),
     Interval { months: i32, days: i32, micros: i64 },
     Bytea(Vec<u8>),
+    Jsonb(Json),
 }
 
 impl Value {
@@ -41,6 +43,7 @@ impl Value {
             Value::TimestampTz(_) => "TIMESTAMPTZ",
             Value::Interval { .. } => "INTERVAL",
             Value::Bytea(_) => "BYTEA",
+            Value::Jsonb(_) => "JSONB",
         }
     }
 
@@ -62,6 +65,7 @@ impl Value {
             Value::TimestampTz(_) => ColumnType::TimestampTz,
             Value::Interval { .. } => ColumnType::Interval,
             Value::Bytea(_) => ColumnType::Bytea,
+            Value::Jsonb(_) => ColumnType::Jsonb,
         }
     }
 
@@ -131,6 +135,10 @@ impl Value {
                 out.push(11);
                 out.extend_from_slice(value);
             }
+            Value::Jsonb(value) => {
+                out.push(12);
+                out.extend_from_slice(value.to_canonical().as_bytes());
+            }
         }
         Some(out)
     }
@@ -151,6 +159,7 @@ impl Value {
             ColumnType::TimestampTz => 9,
             ColumnType::Interval => 10,
             ColumnType::Bytea => 11,
+            ColumnType::Jsonb => 12,
         };
         if tag != expected {
             return Err(Error::internal(format!(
@@ -199,6 +208,11 @@ impl Value {
                 })
             }
             ColumnType::Bytea => Ok(Value::Bytea(payload.to_vec())),
+            ColumnType::Jsonb => {
+                let text = std::str::from_utf8(payload)
+                    .map_err(|_| Error::internal("jsonb cell is not valid UTF-8"))?;
+                Json::parse(text).map(Value::Jsonb)
+            }
             _ => Err(Error::internal(format!(
                 "row cell length mismatch for {}",
                 ty.name()
@@ -220,6 +234,7 @@ impl Value {
             (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
             (Value::TimestampTz(a), Value::TimestampTz(b)) => Some(a.cmp(b)),
             (Value::Bytea(a), Value::Bytea(b)) => Some(a.cmp(b)),
+            (Value::Jsonb(a), Value::Jsonb(b)) => Some(a.cmp(b)),
             (Value::Interval { .. }, Value::Interval { .. }) => None,
             _ => {
                 let (a, b) = (numeric_value(self)?, numeric_value(other)?);
@@ -263,8 +278,26 @@ impl Value {
                 micros,
             } => format_interval(*months, *days, *micros),
             Value::Bytea(bytes) => format_bytea(bytes),
+            Value::Jsonb(value) => value.to_canonical(),
         }
     }
+}
+
+/// `CAST(value AS JSONB)`：文本按 JSON 解析，其它类型转成对应的 JSON 标量。
+pub fn to_jsonb(value: &Value) -> Result<Json> {
+    Ok(match value {
+        Value::Null => Json::Null,
+        Value::Jsonb(json) => json.clone(),
+        Value::Boolean(flag) => Json::Bool(*flag),
+        Value::BigInt(number) => Json::Number(BigDecimal::from(*number)),
+        Value::Double(number) => Json::Number(
+            BigDecimal::from_str(&number.to_string())
+                .map_err(|_| Error::sql("22P02", "invalid double"))?,
+        ),
+        Value::Numeric(number) => Json::Number(number.clone()),
+        Value::Text(text) => Json::String(text.clone()),
+        other => Json::String(other.format()),
+    })
 }
 
 fn numeric_value(value: &Value) -> Option<BigDecimal> {

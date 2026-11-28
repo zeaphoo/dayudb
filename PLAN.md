@@ -25,7 +25,7 @@
 | M2 关系能力 | ✅ | join、子查询、聚合、集合运算、视图、序列 | — |
 | M3 优化器 | ◐ 部分 | `ANALYZE` 采样统计（null_frac/distinct/min/max/MCV/等深直方图）、代价模型、索引选择、`EXPLAIN`/`EXPLAIN ANALYZE`、计划缓存 | 连接重排、`MergeJoin`、位图/仅索引扫描、`EXPLAIN (BUFFERS)`、扩展统计 |
 | M4 服务端 | ✅ | pgwire v3 全量查询协议、SCRAM/TLS、`COPY`（文本）、游标、预处理语句、`LISTEN/NOTIFY`、取消、`pg_catalog`/`information_schema` | CSV/BINARY `COPY`、绝对意义上的查询中断 |
-| M5 企业特性 | ◐ 部分 | schema 演进（`TRUNCATE`/`ALTER TABLE`）、外键与引用完整性、角色与表级权限、RLS、`RETURNING`/`ON CONFLICT`、`MERGE`、用户函数与 PL/pgSQL 子集、行级触发器、生成列、物化视图 | 分区表、`JSONB` 运算符与路径索引、`UUID`/`ARRAY`/`ENUM`/`DOMAIN`、`DECLARE`/循环/异常 |
+| M5 企业特性 | ◐ 部分 | schema 演进（`TRUNCATE`/`ALTER TABLE`）、外键与引用完整性、角色与表级权限、RLS、`RETURNING`/`ON CONFLICT`、`MERGE`、用户函数与 PL/pgSQL 子集、行级触发器、生成列、物化视图、`JSONB`（运算符与常用函数） | 分区表、`JSONB` 路径索引（GIN）、`UUID`/`ARRAY`/`ENUM`/`DOMAIN`、`DECLARE`/循环/异常 |
 | M6 备份与运维 | ◐ 部分 | 逻辑备份/恢复（`dayudb --backup/--restore`）、`pg_stat_activity`、`pg_stat_user_tables`、变更日志 CDC（`--changes`/`--csn`）、PITR 重放 API（物理基线 + 按 CSN 截断） | 在线物理备份与 CLI 化 PITR、日志清理/归档、在线 DDL、审计日志、`pg_stat_statements` |
 | M7 性能 | ❌ | — | 向量化 `Batch` 执行、并行扫描/连接/聚合、`work_mem` 落盘 spill、列存、TPC-C/TPC-H 基准与门禁 |
 
