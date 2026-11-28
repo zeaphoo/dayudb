@@ -12,8 +12,8 @@ use dayudb_storage::{Engine, ReadTransaction, WriteTransaction};
 use regex::Regex;
 
 use crate::ast::{
-    BinOp, CheckDef, ColumnDef, Expr, FromItem, IndexColumnDef, JoinKind, OrderBy, Query,
-    QueryBody, Select, SelectItem, SetOp, Statement, UnOp, UniqueDef,
+    AlterTableAction, BinOp, CheckDef, ColumnDef, Expr, FromItem, IndexColumnDef, JoinKind,
+    OrderBy, Query, QueryBody, Select, SelectItem, SetOp, Statement, UnOp, UniqueDef,
 };
 use crate::value::{add_interval, coerce_numeric, parse_interval};
 use crate::{ColumnInfo, Error, QueryResult, Result, Value};
@@ -2064,6 +2064,8 @@ pub(crate) fn execute_mutation(
             if_not_exists,
         ),
         Statement::DropTable { name, if_exists } => drop_table(tx, &name, if_exists),
+        Statement::Truncate { tables } => truncate(tx, &tables),
+        Statement::AlterTable { table, action } => alter_table(tx, ctx, &table, action, params),
         Statement::CreateIndex {
             name,
             table,
@@ -2994,6 +2996,633 @@ fn drop_index(tx: &mut dyn WriteTransaction, name: &str, if_exists: bool) -> Res
     Ok(QueryResult::empty())
 }
 
+// ---------------------------------------------------------------------------
+// TRUNCATE 与 ALTER TABLE
+// ---------------------------------------------------------------------------
+
+fn truncate(tx: &mut dyn WriteTransaction, tables: &[String]) -> Result<QueryResult> {
+    let mut affected = 0;
+    for name in tables {
+        load_table(tx.as_read(), name)?;
+        tx.lock(&table_lock_key(name), true)?;
+        for index in catalog::list_indexes(tx.as_read(), Some(name))? {
+            delete_all_index_entries(tx, &index.name)?;
+        }
+        let keys: Vec<Vec<u8>> = tx
+            .scan_prefix(&catalog::row_prefix(name))?
+            .map(|item| item.map(|(key, _)| key))
+            .collect::<std::result::Result<_, _>>()?;
+        affected += keys.len() as u64;
+        for key in keys {
+            tx.delete(&key)?;
+        }
+    }
+    Ok(QueryResult {
+        affected,
+        ..QueryResult::default()
+    })
+}
+
+fn alter_table(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    name: &str,
+    action: AlterTableAction,
+    params: &[Value],
+) -> Result<QueryResult> {
+    let table = load_table(tx.as_read(), name)?;
+    tx.lock(&table_lock_key(name), true)?;
+    match action {
+        AlterTableAction::RenameTable(new_name) => rename_table(tx, table, new_name),
+        AlterTableAction::RenameColumn { old, new } => rename_column(tx, table, &old, &new),
+        AlterTableAction::AddColumn(def) => add_column(tx, ctx, table, def, params),
+        AlterTableAction::DropColumn { name, cascade } => drop_column(tx, table, &name, cascade),
+        AlterTableAction::SetDefault { column, default } => {
+            set_default(tx, table, &column, default)
+        }
+        AlterTableAction::SetNotNull { column, not_null } => {
+            set_not_null(tx, table, &column, not_null)
+        }
+        AlterTableAction::AddUnique { name, columns } => {
+            add_unique_constraint(tx, table, name, columns)
+        }
+        AlterTableAction::AddCheck { name, expression } => {
+            add_check_constraint(tx, ctx, table, name, expression, params)
+        }
+        AlterTableAction::DropConstraint {
+            name,
+            if_exists,
+            cascade: _,
+        } => drop_constraint(tx, table, &name, if_exists),
+    }
+}
+
+fn rename_table(
+    tx: &mut dyn WriteTransaction,
+    table: Table,
+    new_name: String,
+) -> Result<QueryResult> {
+    let old_name = table.name.clone();
+    if new_name == old_name {
+        return Ok(QueryResult::empty());
+    }
+    if catalog::get_table(tx.as_read(), &new_name)?.is_some()
+        || catalog::get_view(tx.as_read(), &new_name)?.is_some()
+    {
+        return Err(Error::sql(
+            "42P07",
+            format!("relation \"{new_name}\" already exists"),
+        ));
+    }
+
+    let old_prefix = catalog::row_prefix(&old_name);
+    let new_prefix = catalog::row_prefix(&new_name);
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = tx
+        .scan_prefix(&old_prefix)?
+        .collect::<std::result::Result<_, _>>()?;
+    for (key, value) in rows {
+        let suffix = key
+            .strip_prefix(old_prefix.as_slice())
+            .ok_or_else(|| Error::internal("row key does not match table prefix"))?;
+        let mut new_key = new_prefix.clone();
+        new_key.extend_from_slice(suffix);
+        tx.set(&new_key, &value)?;
+        tx.delete(&key)?;
+    }
+
+    for mut index in catalog::list_indexes(tx.as_read(), Some(&old_name))? {
+        index.table = new_name.clone();
+        catalog::put_index(tx, &index)?;
+    }
+
+    let mut renamed = table;
+    renamed.name = new_name.clone();
+    catalog::put_table(tx, &renamed)?;
+    catalog::drop_table(tx, &old_name)?;
+    catalog::delete_stats(tx, &old_name)?;
+    catalog::delete_stats(tx, &new_name)?;
+    Ok(QueryResult::empty())
+}
+
+fn rename_column(
+    tx: &mut dyn WriteTransaction,
+    mut table: Table,
+    old: &str,
+    new: &str,
+) -> Result<QueryResult> {
+    let (index, _) = table.column(old).ok_or_else(|| {
+        Error::sql(
+            "42703",
+            format!(
+                "column \"{old}\" of relation \"{}\" does not exist",
+                table.name
+            ),
+        )
+    })?;
+    if table.column(new).is_some() {
+        return Err(Error::sql(
+            "42701",
+            format!(
+                "column \"{new}\" of relation \"{}\" already exists",
+                table.name
+            ),
+        ));
+    }
+
+    table.columns[index].name = new.to_string();
+    if let Some(default) = table.columns[index].default.clone() {
+        table.columns[index].default = Some(rewrite_identifiers(&default, old, new)?);
+    }
+    for column in &mut table.primary_key {
+        if column == old {
+            *column = new.to_string();
+        }
+    }
+    for constraint in &mut table.unique_constraints {
+        for column in &mut constraint.columns {
+            if column == old {
+                *column = new.to_string();
+            }
+        }
+    }
+    for check in &mut table.checks {
+        check.expression = rewrite_identifiers(&check.expression, old, new)?;
+    }
+
+    for mut index in catalog::list_indexes(tx.as_read(), Some(&table.name))? {
+        let mut changed = false;
+        for column in &mut index.columns {
+            if column.name == old {
+                column.name = new.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            catalog::put_index(tx, &index)?;
+        }
+    }
+
+    catalog::put_table(tx, &table)?;
+    catalog::delete_stats(tx, &table.name)?;
+    Ok(QueryResult::empty())
+}
+
+fn add_column(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    mut table: Table,
+    def: ColumnDef,
+    params: &[Value],
+) -> Result<QueryResult> {
+    if table.column(&def.name).is_some() {
+        return Err(Error::sql(
+            "42701",
+            format!(
+                "column \"{}\" of relation \"{}\" already exists",
+                def.name, table.name
+            ),
+        ));
+    }
+    if def.primary || def.unique {
+        return Err(Error::sql(
+            "0A000",
+            "ADD COLUMN with PRIMARY KEY / UNIQUE is not supported; add the constraint after backfilling",
+        ));
+    }
+
+    let rows = scan_rows(tx.as_read(), &table)?;
+    if def.not_null && def.default.is_none() && !rows.is_empty() {
+        return Err(Error::sql(
+            "23502",
+            format!(
+                "column \"{}\" of relation \"{}\" contains null values",
+                def.name, table.name
+            ),
+        ));
+    }
+
+    let fill = match &def.default {
+        Some(text) => {
+            let expression = crate::parser::parse_expression(text)?;
+            let env = Env {
+                columns: &[],
+                row: &[],
+                outer: None,
+            };
+            Some(coerce(
+                eval(&expression, &env, ctx, params)?,
+                def.ty,
+                &def.name,
+            )?)
+        }
+        None => None,
+    };
+
+    let fill = fill.unwrap_or(Value::Null);
+    for (key, mut values) in rows {
+        values.push(fill.clone());
+        tx.set(&key, &encode_stored_row(&values))?;
+    }
+
+    table.columns.push(catalog::Column {
+        name: def.name,
+        ty: def.ty,
+        not_null: def.not_null,
+        default: def.default,
+    });
+    catalog::put_table(tx, &table)?;
+    catalog::delete_stats(tx, &table.name)?;
+    Ok(QueryResult::empty())
+}
+
+fn drop_column(
+    tx: &mut dyn WriteTransaction,
+    mut table: Table,
+    name: &str,
+    cascade: bool,
+) -> Result<QueryResult> {
+    let (index, _) = table.column(name).ok_or_else(|| {
+        Error::sql(
+            "42703",
+            format!(
+                "column \"{name}\" of relation \"{}\" does not exist",
+                table.name
+            ),
+        )
+    })?;
+    if table.primary_key.iter().any(|column| column == name) {
+        return Err(Error::sql(
+            "2BP01",
+            format!(
+                "cannot drop column \"{name}\" of relation \"{}\" because it is part of the primary key",
+                table.name
+            ),
+        ));
+    }
+    if table.columns.len() == 1 {
+        return Err(Error::sql(
+            "42601",
+            format!("cannot drop the only column of relation \"{}\"", table.name),
+        ));
+    }
+
+    let indexes = catalog::list_indexes(tx.as_read(), Some(&table.name))?;
+    let mut dependents: Vec<String> = Vec::new();
+    for constraint in &table.unique_constraints {
+        if constraint.columns.iter().any(|column| column == name) {
+            dependents.push(format!("constraint \"{}\"", constraint.name));
+        }
+    }
+    for idx in &indexes {
+        if idx.columns.iter().any(|column| column.name == name) {
+            dependents.push(format!("index \"{}\"", idx.name));
+        }
+    }
+    for check in &table.checks {
+        if expression_references(&check.expression, name)? {
+            dependents.push(format!("constraint \"{}\"", check.name));
+        }
+    }
+    if !dependents.is_empty() && !cascade {
+        return Err(Error::sql(
+            "2BP01",
+            format!(
+                "cannot drop column \"{name}\" of relation \"{}\" because other objects depend on it: {}; use DROP COLUMN ... CASCADE",
+                table.name,
+                dependents.join(", ")
+            ),
+        ));
+    }
+
+    if cascade {
+        for idx in indexes {
+            if idx.columns.iter().any(|column| column.name == name) {
+                delete_all_index_entries(tx, &idx.name)?;
+                catalog::drop_index(tx, &idx.name)?;
+            }
+        }
+        let mut kept = Vec::new();
+        for mut constraint in table.unique_constraints.drain(..) {
+            constraint.columns.retain(|column| column != name);
+            if !constraint.columns.is_empty() {
+                kept.push(constraint);
+            }
+        }
+        table.unique_constraints = kept;
+        let mut checks = Vec::new();
+        for check in table.checks.drain(..) {
+            if !expression_references(&check.expression, name)? {
+                checks.push(check);
+            }
+        }
+        table.checks = checks;
+    }
+
+    let rows = scan_rows(tx.as_read(), &table)?;
+    for (key, mut values) in rows {
+        values.remove(index);
+        tx.set(&key, &encode_stored_row(&values))?;
+    }
+
+    table.columns.remove(index);
+    catalog::put_table(tx, &table)?;
+    catalog::delete_stats(tx, &table.name)?;
+    Ok(QueryResult::empty())
+}
+
+fn set_default(
+    tx: &mut dyn WriteTransaction,
+    mut table: Table,
+    column: &str,
+    default: Option<String>,
+) -> Result<QueryResult> {
+    let (index, _) = table.column(column).ok_or_else(|| {
+        Error::sql(
+            "42703",
+            format!(
+                "column \"{column}\" of relation \"{}\" does not exist",
+                table.name
+            ),
+        )
+    })?;
+    if let Some(text) = &default {
+        crate::parser::parse_expression(text)?;
+    }
+    table.columns[index].default = default;
+    catalog::put_table(tx, &table)?;
+    Ok(QueryResult::empty())
+}
+
+fn set_not_null(
+    tx: &mut dyn WriteTransaction,
+    mut table: Table,
+    column: &str,
+    not_null: bool,
+) -> Result<QueryResult> {
+    let (index, _) = table.column(column).ok_or_else(|| {
+        Error::sql(
+            "42703",
+            format!(
+                "column \"{column}\" of relation \"{}\" does not exist",
+                table.name
+            ),
+        )
+    })?;
+    if not_null {
+        for (_, values) in scan_rows(tx.as_read(), &table)? {
+            if values[index].is_null() {
+                return Err(Error::sql(
+                    "23502",
+                    format!(
+                        "column \"{column}\" of relation \"{}\" contains null values",
+                        table.name
+                    ),
+                ));
+            }
+        }
+    }
+    table.columns[index].not_null = not_null;
+    catalog::put_table(tx, &table)?;
+    Ok(QueryResult::empty())
+}
+
+fn add_unique_constraint(
+    tx: &mut dyn WriteTransaction,
+    mut table: Table,
+    name: Option<String>,
+    columns: Vec<String>,
+) -> Result<QueryResult> {
+    let mut indices = Vec::with_capacity(columns.len());
+    for column in &columns {
+        let (index, _) = table.column(column).ok_or_else(|| {
+            Error::sql(
+                "42703",
+                format!(
+                    "column \"{column}\" of relation \"{}\" does not exist",
+                    table.name
+                ),
+            )
+        })?;
+        indices.push(index);
+    }
+    let constraint_name =
+        name.unwrap_or_else(|| format!("{}_{}_key", table.name, columns.join("_")));
+    if table
+        .unique_constraints
+        .iter()
+        .any(|constraint| constraint.name == constraint_name)
+    {
+        return Err(Error::sql(
+            "42710",
+            format!(
+                "constraint \"{constraint_name}\" of relation \"{}\" already exists",
+                table.name
+            ),
+        ));
+    }
+
+    let probe = Index {
+        name: String::new(),
+        table: table.name.clone(),
+        columns: columns
+            .iter()
+            .map(|name| CatalogIndexColumn {
+                name: name.clone(),
+                desc: false,
+            })
+            .collect(),
+        unique: true,
+    };
+    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    for (_, values) in scan_rows(tx.as_read(), &table)? {
+        if indices.iter().any(|index| values[*index].is_null()) {
+            continue;
+        }
+        let encoded = encode_index_values(&probe, &table, &values)?;
+        if !seen.insert(encoded) {
+            return Err(Error::sql(
+                "23505",
+                format!("duplicate key value violates unique constraint \"{constraint_name}\""),
+            ));
+        }
+    }
+
+    table.unique_constraints.push(UniqueConstraint {
+        name: constraint_name,
+        columns,
+    });
+    catalog::put_table(tx, &table)?;
+    Ok(QueryResult::empty())
+}
+
+fn add_check_constraint(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    mut table: Table,
+    name: Option<String>,
+    expression: String,
+    params: &[Value],
+) -> Result<QueryResult> {
+    let parsed = crate::parser::parse_expression(&expression)?;
+    let constraint_name =
+        name.unwrap_or_else(|| format!("{}_check{}", table.name, table.checks.len() + 1));
+    if table
+        .checks
+        .iter()
+        .any(|check| check.name == constraint_name)
+    {
+        return Err(Error::sql(
+            "42710",
+            format!(
+                "constraint \"{constraint_name}\" of relation \"{}\" already exists",
+                table.name
+            ),
+        ));
+    }
+    let columns: Vec<ColumnMeta> = table
+        .columns
+        .iter()
+        .map(|column| ColumnMeta {
+            qualifier: None,
+            name: column.name.clone(),
+            ty: column.ty,
+        })
+        .collect();
+    for (_, values) in scan_rows(tx.as_read(), &table)? {
+        let env = Env {
+            columns: &columns,
+            row: &values,
+            outer: None,
+        };
+        if eval(&parsed, &env, ctx, params)?.truth() == Some(false) {
+            return Err(Error::sql(
+                "23514",
+                format!("new row violates check constraint \"{constraint_name}\""),
+            ));
+        }
+    }
+    table.checks.push(CheckConstraint {
+        name: constraint_name,
+        expression,
+    });
+    catalog::put_table(tx, &table)?;
+    Ok(QueryResult::empty())
+}
+
+fn drop_constraint(
+    tx: &mut dyn WriteTransaction,
+    mut table: Table,
+    name: &str,
+    if_exists: bool,
+) -> Result<QueryResult> {
+    if table.primary_key_constraint_name() == name {
+        return Err(Error::sql(
+            "0A000",
+            "dropping the primary key of an existing table is not supported",
+        ));
+    }
+    if let Some(position) = table
+        .unique_constraints
+        .iter()
+        .position(|constraint| constraint.name == name)
+    {
+        table.unique_constraints.remove(position);
+        catalog::put_table(tx, &table)?;
+        return Ok(QueryResult::empty());
+    }
+    if let Some(position) = table.checks.iter().position(|check| check.name == name) {
+        table.checks.remove(position);
+        catalog::put_table(tx, &table)?;
+        return Ok(QueryResult::empty());
+    }
+    if if_exists {
+        return Ok(QueryResult::empty());
+    }
+    Err(Error::sql(
+        "42704",
+        format!(
+            "constraint \"{name}\" of relation \"{}\" does not exist",
+            table.name
+        ),
+    ))
+}
+
+/// 只重写与列名匹配的标识符 token，保留字符串字面量、注释与空白。
+fn rewrite_identifiers(sql: &str, old: &str, new: &str) -> Result<String> {
+    let tokens = crate::lexer::lex(sql)?;
+    let quoted = format!("\"{}\"", new.replace('"', "\"\""));
+    let replacement_text = if needs_quoting(new) {
+        quoted.as_str()
+    } else {
+        new
+    };
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    for token in &tokens {
+        let length = match &token.kind {
+            crate::lexer::TokenKind::Word(word) if word.eq_ignore_ascii_case(old) => word.len(),
+            crate::lexer::TokenKind::QuotedIdent(word) if word == old => {
+                quoted_ident_len(sql, token.pos)
+            }
+            _ => continue,
+        };
+        if token.pos < last || token.pos + length > sql.len() {
+            continue;
+        }
+        out.push_str(&sql[last..token.pos]);
+        out.push_str(replacement_text);
+        last = token.pos + length;
+    }
+    out.push_str(&sql[last..]);
+    Ok(out)
+}
+
+fn needs_quoting(ident: &str) -> bool {
+    if ident.is_empty() || ident.starts_with(|ch: char| ch.is_ascii_digit()) {
+        return true;
+    }
+    if !ident
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+    {
+        return true;
+    }
+    matches!(
+        ident,
+        "select" | "from" | "where" | "table" | "and" | "or" | "not" | "null"
+    )
+}
+
+fn quoted_ident_len(sql: &str, pos: usize) -> usize {
+    let bytes = sql.as_bytes();
+    let mut index = pos + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'"' {
+            if bytes.get(index + 1) == Some(&b'"') {
+                index += 2;
+                continue;
+            }
+            return index + 1 - pos;
+        }
+        index += 1;
+    }
+    sql.len() - pos
+}
+
+/// 判断表达式文本是否引用了某个列（按标识符 token 判断，不受字符串字面量影响）。
+fn expression_references(sql: &str, column: &str) -> Result<bool> {
+    for token in crate::lexer::lex(sql)? {
+        match &token.kind {
+            crate::lexer::TokenKind::Word(word) if word.eq_ignore_ascii_case(column) => {
+                return Ok(true)
+            }
+            crate::lexer::TokenKind::QuotedIdent(word) if word == column => return Ok(true),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 fn drop_table(tx: &mut dyn WriteTransaction, name: &str, if_exists: bool) -> Result<QueryResult> {
     if catalog::get_table(tx.as_read(), name)?.is_none() {
         if if_exists {
@@ -3037,6 +3666,8 @@ pub(crate) fn explain(
         Statement::Delete { table, .. } => lines.push(format!("Delete on {table}")),
         Statement::CreateTable { name, .. } => lines.push(format!("CreateTable {name}")),
         Statement::DropTable { name, .. } => lines.push(format!("DropTable {name}")),
+        Statement::Truncate { tables } => lines.push(format!("Truncate {}", tables.join(", "))),
+        Statement::AlterTable { table, .. } => lines.push(format!("AlterTable {table}")),
         Statement::CreateIndex { name, .. } => lines.push(format!("CreateIndex {name}")),
         Statement::DropIndex { name, .. } => lines.push(format!("DropIndex {name}")),
         Statement::CreateView { name, .. } => lines.push(format!("CreateView {name}")),

@@ -3,7 +3,8 @@
 纯 Rust 编写的单机关系型数据库。目标能力对标 PostgreSQL，部分企业特性参考 Oracle；
 提供**嵌入式库**与**独立服务端**两种形态，共用同一套内核。
 
-> 当前状态：M4 服务端已完成。包含 pgwire v3 简单/扩展查询、SCRAM、TLS、COPY、
+> 当前状态：M4 服务端已完成并归档，M5 企业特性进行中（首个 change：
+> schema 演进——`TRUNCATE` 与 `ALTER TABLE`）。M4 包含 pgwire v3 简单/扩展查询、SCRAM、TLS、COPY、
 > LISTEN/NOTIFY、SQL 游标、SQL 预处理语句、`pg_catalog`/`information_schema`
 > 只读兼容视图、取消请求与优雅关闭；psql/psycopg2/SQLAlchemy/JDBC 已冒烟验证，
 > `pg_regress` 适配子集通过（见 `docs/compatibility.md`）。
@@ -13,11 +14,15 @@
 - 存储：Fjall（纯 Rust LSM），revisioned 磁盘格式，目录独占锁，`kill -9` 后已提交事务可恢复。
 - 类型：`BIGINT`、`DOUBLE PRECISION`、`NUMERIC(p,s)`、`TEXT`、`BOOLEAN`、`DATE`、`TIME`、
   `TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL`、`BYTEA`、`NULL`；`CAST` 与三值逻辑。
-- SQL：`CREATE/DROP TABLE`、`CREATE/DROP [UNIQUE] INDEX`、`INSERT`、`SELECT`
+- SQL：`CREATE/DROP TABLE`、`TRUNCATE`、`CREATE/DROP [UNIQUE] INDEX`、`INSERT`、`SELECT`
   （`WHERE` / `ORDER BY` / `LIMIT` / `OFFSET` / `FOR UPDATE` / `FOR SHARE`）、`UPDATE`、`DELETE`、
   `BEGIN [ISOLATION LEVEL ...]`、`COMMIT`、`ROLLBACK`、`SAVEPOINT` / `ROLLBACK TO` / `RELEASE`、
   `EXPLAIN`、位置参数 `$1`。
 - 约束：主键（含复合）、`NOT NULL`、`UNIQUE`（含复合）、`CHECK`。
+- Schema 演进：`ALTER TABLE ... RENAME TO`、`RENAME [COLUMN]`、`ADD [COLUMN]`、
+  `DROP [COLUMN] [CASCADE]`、`ALTER COLUMN ... SET/DROP DEFAULT`、`SET/DROP NOT NULL`、
+  `ADD CONSTRAINT ... UNIQUE/CHECK`、`DROP CONSTRAINT`。改名会同步重写行 key、索引定义与
+  `CHECK`/`DEFAULT` 文本；`ADD COLUMN` 会回填默认值；结构变更整体在一个事务内，失败全回滚。
 - 关系查询：`INNER/LEFT/RIGHT/FULL/CROSS JOIN`、`ON/USING`、表别名、多表 FROM、
   `COUNT/SUM/AVG/MIN/MAX`、`GROUP BY`、`HAVING`、`DISTINCT`、标量/`IN`/`EXISTS`/相关子查询、派生表、
   `UNION/INTERSECT/EXCEPT [ALL]`。
@@ -36,8 +41,9 @@
   `PREPARE/EXECUTE/DEALLOCATE`、`SET/SHOW/RESET`、取消请求与优雅关闭。
 - 接口：Rust 嵌入式 API；`dayudb` CLI（REPL + `-c` 非交互）。
 
-M4 不承诺：CSV/BINARY COPY、复制、两阶段提交、完整 PostgreSQL 回归套件；
-窗口函数/CTE/外键/物化视图、权限/RLS 等属于后续里程碑；复制与分布式仍不做。
+M5 不承诺（本轮）：`ALTER COLUMN ... TYPE`、主键增删、外键与引用完整性、权限/RLS、
+存储过程/触发器、物化视图、分区、`JSONB`、`MERGE`；CSV/BINARY COPY、窗口函数/CTE
+仍属后续里程碑；复制与分布式不做。
 
 ## 构建与测试
 

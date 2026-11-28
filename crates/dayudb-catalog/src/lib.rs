@@ -159,6 +159,12 @@ impl Table {
             .collect()
     }
 
+    /// 主键约束的默认名称，与 PostgreSQL 一致（`{table}_pkey`）。
+    #[must_use]
+    pub fn primary_key_constraint_name(&self) -> String {
+        format!("{}_pkey", self.name)
+    }
+
     #[must_use]
     pub fn unique_column_groups(&self) -> Vec<(String, Vec<usize>)> {
         self.unique_constraints
@@ -273,6 +279,12 @@ pub fn get_stats(tx: &dyn ReadTransaction, table: &str) -> Result<Option<TableSt
     Ok(Some(decode_stats(&bytes)?))
 }
 
+/// 删除统计信息：结构变更后列顺序/表名不再匹配，保留会产生错误的估算。
+pub fn delete_stats(tx: &mut dyn WriteTransaction, table: &str) -> Result<()> {
+    tx.delete(&stats_key(table))?;
+    Ok(())
+}
+
 fn encode_stats(stats: &TableStats) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.extend_from_slice(&stats.row_count.to_bits().to_be_bytes());
@@ -378,6 +390,12 @@ pub fn create_table(tx: &mut dyn WriteTransaction, table: &Table) -> Result<()> 
     Ok(())
 }
 
+/// 覆盖写入表定义（存在则替换），供 `ALTER TABLE` 使用。
+pub fn put_table(tx: &mut dyn WriteTransaction, table: &Table) -> Result<()> {
+    tx.set(&table_key(&table.name), &encode_table(table))?;
+    Ok(())
+}
+
 pub fn drop_table(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
     if get_table(tx, name)?.is_none() {
         return Ok(false);
@@ -406,6 +424,12 @@ pub fn create_index(tx: &mut dyn WriteTransaction, index: &Index) -> Result<()> 
     if get_index(tx, &index.name)?.is_some() {
         return Err(Error::IndexExists(index.name.clone()));
     }
+    tx.set(&index_key(&index.name), &encode_index(index))?;
+    Ok(())
+}
+
+/// 覆盖写入索引定义（存在则替换）。
+pub fn put_index(tx: &mut dyn WriteTransaction, index: &Index) -> Result<()> {
     tx.set(&index_key(&index.name), &encode_index(index))?;
     Ok(())
 }

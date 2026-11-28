@@ -16,6 +16,13 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
+    Truncate {
+        tables: Vec<String>,
+    },
+    AlterTable {
+        table: String,
+        action: AlterTableAction,
+    },
     CreateIndex {
         name: String,
         table: String,
@@ -224,6 +231,41 @@ pub enum Isolation {
 pub enum LockMode {
     Update,
     Share,
+}
+
+#[derive(Debug, Clone)]
+pub enum AlterTableAction {
+    RenameTable(String),
+    RenameColumn {
+        old: String,
+        new: String,
+    },
+    AddColumn(ColumnDef),
+    DropColumn {
+        name: String,
+        cascade: bool,
+    },
+    SetDefault {
+        column: String,
+        default: Option<String>,
+    },
+    SetNotNull {
+        column: String,
+        not_null: bool,
+    },
+    AddUnique {
+        name: Option<String>,
+        columns: Vec<String>,
+    },
+    AddCheck {
+        name: Option<String>,
+        expression: String,
+    },
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+        cascade: bool,
+    },
 }
 
 #[derive(Debug, Clone)]

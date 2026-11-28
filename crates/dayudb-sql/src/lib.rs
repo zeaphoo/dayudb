@@ -645,6 +645,8 @@ fn is_schema_statement(statement: &ast::Statement) -> bool {
         statement,
         ast::Statement::CreateTable { .. }
             | ast::Statement::DropTable { .. }
+            | ast::Statement::Truncate { .. }
+            | ast::Statement::AlterTable { .. }
             | ast::Statement::CreateIndex { .. }
             | ast::Statement::DropIndex { .. }
             | ast::Statement::CreateView { .. }

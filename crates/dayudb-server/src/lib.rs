@@ -1751,6 +1751,10 @@ fn command_tag(sql: &str, result: &QueryResult) -> String {
         "SHOW" => "SHOW".into(),
         "RESET" => "RESET".into(),
         "ANALYZE" => "ANALYZE".into(),
+        "TRUNCATE" => "TRUNCATE TABLE".into(),
+        "LISTEN" => "LISTEN".into(),
+        "UNLISTEN" => "UNLISTEN".into(),
+        "NOTIFY" => "NOTIFY".into(),
         "EXPLAIN" => "EXPLAIN".into(),
         "PREPARE" => "PREPARE".into(),
         "EXECUTE" => "EXECUTE".into(),
@@ -2246,6 +2250,12 @@ mod tests {
             command_tag("CREATE TABLE t (id BIGINT)", &select),
             "CREATE TABLE"
         );
+        assert_eq!(command_tag("TRUNCATE TABLE t", &insert), "TRUNCATE TABLE");
+        assert_eq!(
+            command_tag("ALTER TABLE t ADD COLUMN c BIGINT", &select),
+            "ALTER TABLE"
+        );
+        assert_eq!(command_tag("NOTIFY chan, 'x'", &select), "NOTIFY");
     }
 }
 

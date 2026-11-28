@@ -146,6 +146,21 @@ impl Parser<'_> {
         if self.eat_word("drop") {
             return self.parse_drop();
         }
+        if self.eat_word("truncate") {
+            self.eat_word("table");
+            self.eat_word("only");
+            let mut tables = Vec::new();
+            loop {
+                tables.push(self.ident()?);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            return Ok(Statement::Truncate { tables });
+        }
+        if self.eat_word("alter") {
+            return self.parse_alter();
+        }
         if self.eat_word("insert") {
             return self.parse_insert();
         }
@@ -518,31 +533,7 @@ impl Parser<'_> {
                     expression,
                 });
             } else {
-                let column_name = self.ident()?;
-                let ty = self.parse_type()?;
-                let mut column = ColumnDef {
-                    name: column_name,
-                    ty,
-                    not_null: false,
-                    unique: false,
-                    primary: false,
-                    default: None,
-                };
-                loop {
-                    if self.eat_word("primary") {
-                        self.expect_word("key")?;
-                        column.primary = true;
-                    } else if self.eat_word("not") {
-                        self.expect_word("null")?;
-                        column.not_null = true;
-                    } else if self.eat_word("unique") {
-                        column.unique = true;
-                    } else if self.eat_word("default") {
-                        column.default = Some(self.parse_expression_text()?);
-                    } else {
-                        break;
-                    }
-                }
+                let column = self.parse_column_def()?;
                 if column.primary {
                     primary_key.push(column.name.clone());
                 }
@@ -562,6 +553,187 @@ impl Parser<'_> {
             checks,
             if_not_exists,
         })
+    }
+
+    fn parse_column_def(&mut self) -> Result<ColumnDef> {
+        let name = self.ident()?;
+        let ty = self.parse_type()?;
+        let mut column = ColumnDef {
+            name,
+            ty,
+            not_null: false,
+            unique: false,
+            primary: false,
+            default: None,
+        };
+        loop {
+            if self.eat_word("primary") {
+                self.expect_word("key")?;
+                column.primary = true;
+            } else if self.eat_word("not") {
+                self.expect_word("null")?;
+                column.not_null = true;
+            } else if self.eat_word("unique") {
+                column.unique = true;
+            } else if self.eat_word("default") {
+                column.default = Some(self.parse_expression_text()?);
+            } else if self.eat_word("constraint") {
+                // 列级命名约束（如 `CONSTRAINT c CHECK (...)`）在 `CREATE TABLE`
+                // 中才有关联的约束对象；`ALTER TABLE ADD COLUMN` 不支持，交给调用方拒绝。
+                return Err(Error::at(
+                    "0A000",
+                    "named column constraints are not supported",
+                    self.pos(),
+                ));
+            } else {
+                break;
+            }
+        }
+        Ok(column)
+    }
+
+    fn parse_drop_behavior(&mut self) -> bool {
+        if self.eat_word("cascade") {
+            return true;
+        }
+        self.eat_word("restrict");
+        false
+    }
+
+    fn parse_column_list(&mut self) -> Result<Vec<String>> {
+        self.expect_symbol("(")?;
+        let mut columns = Vec::new();
+        loop {
+            columns.push(self.ident()?);
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        self.expect_symbol(")")?;
+        Ok(columns)
+    }
+
+    fn parse_alter(&mut self) -> Result<Statement> {
+        if self.eat_word("table") {
+            self.eat_word("only");
+            let table = self.ident()?;
+            let action = self.parse_alter_table_action()?;
+            return Ok(Statement::AlterTable { table, action });
+        }
+        Err(Error::at("42601", "expected TABLE after ALTER", self.pos()))
+    }
+
+    fn parse_alter_table_action(&mut self) -> Result<AlterTableAction> {
+        if self.eat_word("rename") {
+            if self.eat_word("to") {
+                return Ok(AlterTableAction::RenameTable(self.ident()?));
+            }
+            self.eat_word("column");
+            let old = self.ident()?;
+            self.expect_word("to")?;
+            return Ok(AlterTableAction::RenameColumn {
+                old,
+                new: self.ident()?,
+            });
+        }
+        if self.eat_word("add") {
+            if self.eat_word("constraint") {
+                let name = Some(self.ident()?);
+                if self.eat_word("unique") {
+                    let columns = self.parse_column_list()?;
+                    return Ok(AlterTableAction::AddUnique { name, columns });
+                }
+                if self.eat_word("check") {
+                    let expression = self.parse_parenthesized_expression_text()?;
+                    return Ok(AlterTableAction::AddCheck { name, expression });
+                }
+                if self.eat_word("primary") {
+                    return Err(Error::at(
+                        "0A000",
+                        "adding a PRIMARY KEY to an existing table is not supported",
+                        self.pos(),
+                    ));
+                }
+                return Err(Error::at(
+                    "0A000",
+                    "only UNIQUE and CHECK constraints can be added to an existing table",
+                    self.pos(),
+                ));
+            }
+            self.eat_word("column");
+            return Ok(AlterTableAction::AddColumn(self.parse_column_def()?));
+        }
+        if self.eat_word("drop") {
+            if self.eat_word("constraint") {
+                let if_exists = self.parse_if_exists()?;
+                let name = self.ident()?;
+                let cascade = self.parse_drop_behavior();
+                return Ok(AlterTableAction::DropConstraint {
+                    name,
+                    if_exists,
+                    cascade,
+                });
+            }
+            self.eat_word("column");
+            let name = self.ident()?;
+            let cascade = self.parse_drop_behavior();
+            return Ok(AlterTableAction::DropColumn { name, cascade });
+        }
+        if self.eat_word("alter") {
+            self.eat_word("column");
+            let column = self.ident()?;
+            if self.eat_word("set") {
+                if self.eat_word("default") {
+                    let default = self.parse_expression_text()?;
+                    return Ok(AlterTableAction::SetDefault {
+                        column,
+                        default: Some(default),
+                    });
+                }
+                if self.eat_word("not") {
+                    self.expect_word("null")?;
+                    return Ok(AlterTableAction::SetNotNull {
+                        column,
+                        not_null: true,
+                    });
+                }
+                return Err(Error::at(
+                    "0A000",
+                    "changing a column type is not supported",
+                    self.pos(),
+                ));
+            }
+            if self.eat_word("drop") {
+                if self.eat_word("default") {
+                    return Ok(AlterTableAction::SetDefault {
+                        column,
+                        default: None,
+                    });
+                }
+                if self.eat_word("not") {
+                    self.expect_word("null")?;
+                    return Ok(AlterTableAction::SetNotNull {
+                        column,
+                        not_null: false,
+                    });
+                }
+                return Err(Error::at(
+                    "42601",
+                    "expected DEFAULT or NOT NULL after ALTER COLUMN ... DROP",
+                    self.pos(),
+                ));
+            }
+            return Err(Error::at(
+                "42601",
+                "expected SET or DROP after ALTER COLUMN",
+                self.pos(),
+            ));
+        }
+        Err(Error::at(
+            "42601",
+            "expected RENAME, ADD, DROP or ALTER after ALTER TABLE",
+            self.pos(),
+        ))
     }
 
     fn parse_parenthesized_expression_text(&mut self) -> Result<String> {
