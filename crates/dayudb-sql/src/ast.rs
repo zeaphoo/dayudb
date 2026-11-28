@@ -1,4 +1,4 @@
-use dayudb_catalog::{ColumnType, PolicyCommand, ReferentialAction};
+use dayudb_catalog::{ColumnType, PolicyCommand, ReferentialAction, TriggerEvent, TriggerTiming};
 
 use crate::Value;
 
@@ -43,6 +43,32 @@ pub enum Statement {
         privileges: Vec<String>,
         tables: Vec<String>,
         grantees: Vec<String>,
+    },
+    CreateFunction {
+        name: String,
+        args: Vec<(String, ColumnType)>,
+        returns: Option<ColumnType>,
+        returns_trigger: bool,
+        language: String,
+        body: String,
+        or_replace: bool,
+    },
+    DropFunction {
+        name: String,
+        if_exists: bool,
+    },
+    CreateTrigger {
+        name: String,
+        table: String,
+        timing: TriggerTiming,
+        events: Vec<TriggerEvent>,
+        when: Option<String>,
+        function: String,
+    },
+    DropTrigger {
+        name: String,
+        table: String,
+        if_exists: bool,
     },
     Merge {
         target: String,

@@ -75,6 +75,8 @@ impl Error {
             Error::Catalog(CatalogError::SequenceNotFound(_)) => "42P01",
             Error::Catalog(CatalogError::RoleExists(_)) => "42710",
             Error::Catalog(CatalogError::RoleNotFound(_)) => "42704",
+            Error::Catalog(CatalogError::FunctionExists(_)) => "42723",
+            Error::Catalog(CatalogError::TriggerExists(_)) => "42710",
             Error::Catalog(CatalogError::Corrupted(_)) => "XX000",
             Error::Catalog(CatalogError::Storage(error)) => storage_sqlstate(error),
             Error::Catalog(CatalogError::Encoding(_)) => "XX000",

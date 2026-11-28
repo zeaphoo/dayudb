@@ -6,7 +6,7 @@ use bigdecimal::{BigDecimal, ToPrimitive, Zero};
 use dayudb_catalog::{
     self as catalog, CheckConstraint, ColumnType, ForeignKey, Grant, Index,
     IndexColumn as CatalogIndexColumn, PolicyCommand, Privilege, ReferentialAction, Sequence,
-    Table, UniqueConstraint, View,
+    Table, TriggerEvent, TriggerTiming, UniqueConstraint, View,
 };
 use dayudb_encoding::{decode_revisioned, encode_key, encode_revisioned, encode_row, KeyPart};
 use dayudb_storage::{Engine, ReadTransaction, WriteTransaction};
@@ -43,6 +43,7 @@ pub struct ExecContext {
     pub currval: HashMap<String, i64>,
     view_stack: Vec<String>,
     user: String,
+    trigger_depth: usize,
 }
 
 impl ExecContext {
@@ -54,6 +55,7 @@ impl ExecContext {
             currval: HashMap::new(),
             view_stack: Vec::new(),
             user: catalog::BOOTSTRAP_USER.to_string(),
+            trigger_depth: 0,
         }
     }
 
@@ -269,7 +271,9 @@ fn execute_values(
         let ty = rows
             .first()
             .and_then(|row| row.get(index))
-            .map_or(Ok(ColumnType::Text), |expr| static_type(expr, &[], params))?;
+            .map_or(Ok(ColumnType::Text), |expr| {
+                static_type(expr, &[], params, None)
+            })?;
         columns.push(ColumnMeta {
             qualifier: None,
             name: format!("column{}", index + 1),
@@ -366,7 +370,7 @@ fn execute_select(
         }
 
         for item in &select.items {
-            output_columns.push(output_meta(item, &from.columns, params)?);
+            output_columns.push(output_meta(item, &from.columns, params, Some(rt))?);
         }
 
         for (_key, group_rows) in &groups {
@@ -422,7 +426,7 @@ fn execute_select(
                     output_columns.push(ColumnMeta {
                         qualifier: None,
                         name,
-                        ty: static_type(expr, &from.columns, params)?,
+                        ty: static_type(expr, &from.columns, params, Some(rt))?,
                     });
                 }
             }
@@ -512,7 +516,12 @@ fn item_expr(item: &SelectItem) -> &Expr {
     }
 }
 
-fn output_meta(item: &SelectItem, columns: &[ColumnMeta], params: &[Value]) -> Result<ColumnMeta> {
+fn output_meta(
+    item: &SelectItem,
+    columns: &[ColumnMeta],
+    params: &[Value],
+    tx: Option<&dyn ReadTransaction>,
+) -> Result<ColumnMeta> {
     match item {
         SelectItem::Star => Err(Error::internal("star cannot appear here")),
         SelectItem::Expr(expr, alias) => {
@@ -523,7 +532,7 @@ fn output_meta(item: &SelectItem, columns: &[ColumnMeta], params: &[Value]) -> R
             Ok(ColumnMeta {
                 qualifier: None,
                 name,
-                ty: static_type(expr, columns, params)?,
+                ty: static_type(expr, columns, params, tx)?,
             })
         }
     }
@@ -1056,10 +1065,30 @@ fn eval_function(
             "42803",
             "aggregate function is not allowed here",
         )),
-        other => Err(Error::sql(
-            "0A000",
-            format!("function {other} is not supported"),
-        )),
+        other => {
+            // 内置函数优先；未命中时查用户定义函数。
+            let read = ctx.engine.begin_read()?;
+            if let Some(function) = catalog::get_function(&*read, other)? {
+                if function.args.len() != args.len() {
+                    return Err(Error::sql(
+                        "42883",
+                        format!(
+                            "function {}(...) does not match the number of arguments",
+                            function.name
+                        ),
+                    ));
+                }
+                let mut values = Vec::with_capacity(args.len());
+                for argument in args {
+                    values.push(eval(argument, env, ctx, params)?);
+                }
+                return call_user_function(&function, values, ctx);
+            }
+            Err(Error::sql(
+                "42883",
+                format!("function {other} does not exist"),
+            ))
+        }
     }
 }
 
@@ -1497,7 +1526,12 @@ fn unsupported_cast(value: &Value, ty: ColumnType) -> Error {
     )
 }
 
-fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<ColumnType> {
+fn static_type(
+    expr: &Expr,
+    columns: &[ColumnMeta],
+    params: &[Value],
+    tx: Option<&dyn ReadTransaction>,
+) -> Result<ColumnType> {
     match expr {
         Expr::Literal(value) => Ok(match value {
             Value::BigInt(_) => ColumnType::BigInt,
@@ -1524,13 +1558,13 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
             ..
         } => {
             for (_, value) in branches {
-                let ty = static_type(value, columns, params)?;
+                let ty = static_type(value, columns, params, tx)?;
                 if ty != ColumnType::Text {
                     return Ok(ty);
                 }
             }
             match else_expr {
-                Some(expr) => static_type(expr, columns, params),
+                Some(expr) => static_type(expr, columns, params, tx),
                 None => Ok(ColumnType::Text),
             }
         }
@@ -1547,7 +1581,7 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
             Ok(ColumnType::Boolean)
         }
         Expr::Unary(UnOp::Not, _) => Ok(ColumnType::Boolean),
-        Expr::Unary(UnOp::Neg, inner) => static_type(inner, columns, params),
+        Expr::Unary(UnOp::Neg, inner) => static_type(inner, columns, params, tx),
         Expr::Func { name, args, .. } => match name.as_str() {
             "count" => Ok(ColumnType::BigInt),
             "sum" | "avg" => Ok(ColumnType::Numeric {
@@ -1555,7 +1589,7 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
                 scale: 9,
             }),
             "min" | "max" => args.first().map_or(Ok(ColumnType::Text), |arg| {
-                static_type(arg, columns, params)
+                static_type(arg, columns, params, tx)
             }),
             "nextval" | "currval" | "setval" | "pg_backend_pid" | "row_number" | "rank"
             | "dense_rank" | "_pg_expandarray" => Ok(ColumnType::BigInt),
@@ -1588,12 +1622,16 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
             | "jsonb_agg" => Ok(ColumnType::Text),
             "any" => Ok(ColumnType::Boolean),
             "nullif" => args.first().map_or(Ok(ColumnType::Text), |arg| {
-                static_type(arg, columns, params)
+                static_type(arg, columns, params, tx)
             }),
-            _ => Err(Error::sql(
-                "0A000",
-                format!("function {name} is not supported"),
-            )),
+            _ => {
+                if let Some(tx) = tx {
+                    if let Some(function) = catalog::get_function(tx, name)? {
+                        return Ok(function.returns.unwrap_or(ColumnType::Text));
+                    }
+                }
+                Ok(ColumnType::Text)
+            }
         },
         Expr::Subquery(_) => Ok(ColumnType::Text),
         Expr::Default => Ok(ColumnType::Text),
@@ -1611,8 +1649,8 @@ fn static_type(expr: &Expr, columns: &[ColumnMeta], params: &[Value]) -> Result<
             | BinOp::Like
             | BinOp::NotLike => Ok(ColumnType::Boolean),
             _ => {
-                let left = static_type(left, columns, params)?;
-                let right = static_type(right, columns, params)?;
+                let left = static_type(left, columns, params, tx)?;
+                let right = static_type(right, columns, params, tx)?;
                 if matches!(left, ColumnType::Double) || matches!(right, ColumnType::Double) {
                     Ok(ColumnType::Double)
                 } else if matches!(left, ColumnType::Numeric { .. })
@@ -2237,6 +2275,39 @@ pub(crate) fn execute_mutation(
             filter,
             returning,
         } => delete(tx, ctx, &table, filter.as_ref(), &returning, params),
+        Statement::CreateFunction {
+            name,
+            args,
+            returns,
+            returns_trigger,
+            language,
+            body,
+            or_replace,
+        } => create_function(
+            tx,
+            ctx,
+            name,
+            args,
+            returns,
+            returns_trigger,
+            language,
+            body,
+            or_replace,
+        ),
+        Statement::DropFunction { name, if_exists } => drop_function(tx, &name, if_exists),
+        Statement::CreateTrigger {
+            name,
+            table,
+            timing,
+            events,
+            when,
+            function,
+        } => create_trigger(tx, ctx, name, &table, timing, events, when, &function),
+        Statement::DropTrigger {
+            name,
+            table,
+            if_exists,
+        } => drop_trigger(tx, ctx, &name, &table, if_exists),
         Statement::Merge {
             target,
             target_alias,
@@ -2940,11 +3011,33 @@ fn insert(
                 return Err(policy_violation(&table.name, "INSERT"));
             }
         }
+        if !fire_triggers(
+            tx,
+            ctx,
+            &table,
+            TriggerTiming::Before,
+            TriggerEvent::Insert,
+            Some(&values),
+            None,
+            params,
+        )? {
+            continue;
+        }
         check_unique_constraints(tx.as_read(), &table, &values, None)?;
         check_unique_indexes(tx.as_read(), &indexes, &table, &values, None)?;
         check_outgoing_foreign_keys(tx.as_read(), &table, &values)?;
         tx.set(&key, &encode_stored_row(&values))?;
         write_index_entries(tx, &indexes, &table, &values, &extract_pk(&table, &key)?)?;
+        fire_triggers(
+            tx,
+            ctx,
+            &table,
+            TriggerTiming::After,
+            TriggerEvent::Insert,
+            Some(&values),
+            None,
+            params,
+        )?;
         if !returning.is_empty() {
             push_returning(
                 &mut result_rows,
@@ -3037,6 +3130,18 @@ fn update(
             let (index, column) = table.column(name).expect("validated above");
             values[index] = coerce(eval(expression, &env, ctx, params)?, column.ty, name)?;
         }
+        if !fire_triggers(
+            tx,
+            ctx,
+            &table,
+            TriggerTiming::Before,
+            TriggerEvent::Update,
+            Some(&values),
+            Some(&row),
+            params,
+        )? {
+            continue;
+        }
         validate_row(&table, &values)?;
         evaluate_checks(&table, &checks, &values, ctx, params)?;
         if let Some(policy) = check_policy.as_ref() {
@@ -3084,6 +3189,16 @@ fn update(
                 new: &values,
             },
             0,
+            params,
+        )?;
+        fire_triggers(
+            tx,
+            ctx,
+            &table,
+            TriggerTiming::After,
+            TriggerEvent::Update,
+            Some(&values),
+            Some(&row),
             params,
         )?;
         if !returning.is_empty() {
@@ -3148,11 +3263,33 @@ fn delete(
                 continue;
             }
         }
+        if !fire_triggers(
+            tx,
+            ctx,
+            &table,
+            TriggerTiming::Before,
+            TriggerEvent::Delete,
+            None,
+            Some(&row),
+            params,
+        )? {
+            continue;
+        }
         tx.lock(&key, true)?;
         enforce_parent_change(tx, ctx, &table, &row, &ParentChange::Delete, 0, params)?;
         let pk = extract_pk(&table, &key)?;
         delete_index_entries(tx, &indexes, &table, &row, &pk)?;
         tx.delete(&key)?;
+        fire_triggers(
+            tx,
+            ctx,
+            &table,
+            TriggerTiming::After,
+            TriggerEvent::Delete,
+            None,
+            Some(&row),
+            params,
+        )?;
         if !returning.is_empty() {
             push_returning(
                 &mut result_rows,
@@ -3177,6 +3314,7 @@ fn returning_columns(
     table: &Table,
     items: &[SelectItem],
     params: &[Value],
+    tx: Option<&dyn ReadTransaction>,
 ) -> Result<Vec<ColumnInfo>> {
     let columns = table_columns(table);
     let mut result = Vec::new();
@@ -3197,7 +3335,7 @@ fn returning_columns(
                 });
                 result.push(ColumnInfo {
                     name,
-                    ty: static_type(expression, &columns, params)?,
+                    ty: static_type(expression, &columns, params, tx)?,
                 });
             }
         }
@@ -3215,7 +3353,8 @@ fn push_returning(
     params: &[Value],
 ) -> Result<()> {
     if columns.is_empty() {
-        *columns = returning_columns(table, items, params)?;
+        let read = ctx.engine.begin_read()?;
+        *columns = returning_columns(table, items, params, Some(&*read))?;
     }
     let meta = table_columns(table);
     let env = Env {
@@ -3478,6 +3617,19 @@ fn drop_index(
 // ---------------------------------------------------------------------------
 // 角色与权限
 // ---------------------------------------------------------------------------
+
+/// 把值渲染成 SQL 字面量，用于触发器内部语句改写。
+fn sql_literal(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_string(),
+        Value::Boolean(value) => if *value { "TRUE" } else { "FALSE" }.to_string(),
+        Value::BigInt(value) => value.to_string(),
+        Value::Double(value) => format!("{value:?}"),
+        Value::Numeric(value) => value.to_string(),
+        Value::Text(value) => format!("'{}'", value.replace('\'', "''")),
+        other => format!("'{}'", other.format().replace('\'', "''")),
+    }
+}
 
 fn require_privilege(
     tx: &dyn ReadTransaction,
@@ -3860,6 +4012,828 @@ fn drop_policy(
     table.policies.remove(position);
     catalog::put_table(tx, &table)?;
     Ok(QueryResult::empty())
+}
+
+// ---------------------------------------------------------------------------
+// 用户定义函数与 PL/pgSQL 子集
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn create_function(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: String,
+    args: Vec<(String, ColumnType)>,
+    returns: Option<ColumnType>,
+    returns_trigger: bool,
+    language: String,
+    body: String,
+    or_replace: bool,
+) -> Result<QueryResult> {
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to create function"));
+    }
+    if returns.is_none() && !returns_trigger {
+        return Err(Error::sql("42601", "function must declare a return type"));
+    }
+    let function = catalog::Function {
+        name: name.clone(),
+        args,
+        returns,
+        returns_trigger,
+        language: language.clone(),
+        body: body.clone(),
+    };
+    // 建函数时就把语法错误拒掉，而不是等到调用时。
+    if language == "sql" {
+        let statement = crate::parser::parse(&body)?;
+        if !matches!(statement, Statement::Select(_)) {
+            return Err(Error::sql(
+                "0A000",
+                "SQL function body must be a SELECT statement",
+            ));
+        }
+    } else {
+        let mut parser = PlParser::new(&body);
+        parser.parse_body()?;
+    }
+    if catalog::get_function(tx.as_read(), &name)?.is_some() {
+        if !or_replace {
+            return Err(Error::sql(
+                "42723",
+                format!("function \"{name}\" already exists"),
+            ));
+        }
+        catalog::put_function(tx, &function)?;
+        return Ok(QueryResult::empty());
+    }
+    catalog::create_function(tx, &function)?;
+    Ok(QueryResult::empty())
+}
+
+fn drop_function(
+    tx: &mut dyn WriteTransaction,
+    name: &str,
+    if_exists: bool,
+) -> Result<QueryResult> {
+    if !catalog::drop_function(tx, name)? && !if_exists {
+        return Err(Error::sql(
+            "42883",
+            format!("function \"{name}\" does not exist"),
+        ));
+    }
+    Ok(QueryResult::empty())
+}
+
+/// 函数体里可以返回的东西；触发器用 `New`/`Old` 表示整行。
+#[derive(Debug, Clone)]
+enum PlValue {
+    Value(Value),
+    New,
+    Old,
+}
+
+/// PL/pgSQL 子集的语句树：`RETURN`、`IF/ELSIF/ELSE`、`NULL`。
+enum PlStmt {
+    Return(String),
+    Sql(String),
+    If {
+        branches: Vec<(String, Vec<PlStmt>)>,
+        otherwise: Vec<PlStmt>,
+    },
+    Null,
+}
+
+/// `IF` 的分支结构：`(条件, 语句块)` 列表 + `ELSE` 块。
+type PlIf = (Vec<(String, Vec<PlStmt>)>, Vec<PlStmt>);
+
+struct PlParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl PlParser {
+    fn new(body: &str) -> Self {
+        Self {
+            chars: body.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        loop {
+            while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+                self.pos += 1;
+            }
+            if self.pos + 1 < self.chars.len()
+                && self.chars[self.pos] == '-'
+                && self.chars[self.pos + 1] == '-'
+            {
+                while self.pos < self.chars.len() && self.chars[self.pos] != '\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn peek_word(&mut self) -> Option<String> {
+        self.skip_ws();
+        let start = self.pos;
+        let mut end = start;
+        while end < self.chars.len()
+            && (self.chars[end].is_alphanumeric() || self.chars[end] == '_')
+        {
+            end += 1;
+        }
+        if start == end {
+            return None;
+        }
+        Some(
+            self.chars[start..end]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase(),
+        )
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        let Some(found) = self.peek_word() else {
+            return false;
+        };
+        if found != word {
+            return false;
+        }
+        self.pos += found.chars().count();
+        true
+    }
+
+    fn expect_word(&mut self, word: &str) -> Result<()> {
+        if self.eat_word(word) {
+            Ok(())
+        } else {
+            Err(Error::sql(
+                "42601",
+                format!("expected {}", word.to_uppercase()),
+            ))
+        }
+    }
+
+    /// 读到 stop 关键字（不消费），返回中间文本。
+    fn take_until(&mut self, stops: &[&str]) -> Result<String> {
+        let start = self.pos;
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        while self.pos < self.chars.len() {
+            let current = self.chars[self.pos];
+            if let Some(q) = quote {
+                if current == q {
+                    quote = None;
+                }
+                self.pos += 1;
+                continue;
+            }
+            match current {
+                '\'' | '"' => {
+                    quote = Some(current);
+                    self.pos += 1;
+                    continue;
+                }
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 && (current.is_alphabetic() || current == '_') {
+                let saved = self.pos;
+                if let Some(word) = self.peek_word() {
+                    if stops.contains(&word.as_str()) {
+                        self.pos = saved;
+                        return Ok(self.chars[start..saved]
+                            .iter()
+                            .collect::<String>()
+                            .trim()
+                            .to_string());
+                    }
+                }
+                self.pos = saved;
+            }
+            self.pos += 1;
+        }
+        Ok(self.chars[start..]
+            .iter()
+            .collect::<String>()
+            .trim()
+            .to_string())
+    }
+
+    fn take_statement(&mut self) -> Result<String> {
+        let start = self.pos;
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        while self.pos < self.chars.len() {
+            let current = self.chars[self.pos];
+            if let Some(q) = quote {
+                if current == q {
+                    quote = None;
+                }
+                self.pos += 1;
+                continue;
+            }
+            match current {
+                '\'' | '"' => {
+                    quote = Some(current);
+                    self.pos += 1;
+                }
+                '(' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                ')' => {
+                    depth -= 1;
+                    self.pos += 1;
+                }
+                ';' if depth == 0 => {
+                    let text: String = self.chars[start..self.pos].iter().collect();
+                    self.pos += 1;
+                    return Ok(text.trim().to_string());
+                }
+                _ => self.pos += 1,
+            }
+        }
+        Err(Error::sql("42601", "unterminated PL/pgSQL statement"))
+    }
+
+    fn eat_semicolon(&mut self) -> Result<()> {
+        self.skip_ws();
+        if self.pos < self.chars.len() && self.chars[self.pos] == ';' {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(Error::sql("42601", "expected `;` after statement"))
+        }
+    }
+
+    /// 解析整个函数体（可带 `BEGIN ... END` 包裹）。
+    fn parse_body(&mut self) -> Result<Vec<PlStmt>> {
+        self.skip_ws();
+        if self.eat_word("begin") {
+            let body = self.parse_block()?;
+            self.expect_word("end")?;
+            let _ = self.eat_semicolon();
+            self.skip_ws();
+            if self.pos < self.chars.len() {
+                return Err(Error::sql("42601", "unexpected text after END"));
+            }
+            return Ok(body);
+        }
+        if self.eat_word("declare") {
+            return Err(Error::sql("0A000", "DECLARE sections are not supported"));
+        }
+        self.parse_block()
+    }
+
+    fn parse_block(&mut self) -> Result<Vec<PlStmt>> {
+        let mut statements = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.pos >= self.chars.len() {
+                return Ok(statements);
+            }
+            match self.peek_word().as_deref() {
+                Some("end") | Some("else") | Some("elsif") => return Ok(statements),
+                Some("if") => {
+                    self.eat_word("if");
+                    let condition = self.take_until(&["then"])?;
+                    if condition.is_empty() {
+                        return Err(Error::sql("42601", "IF requires a condition"));
+                    }
+                    self.expect_word("then")?;
+                    let (branches, otherwise) = self.parse_if_tail(condition)?;
+                    statements.push(PlStmt::If {
+                        branches,
+                        otherwise,
+                    });
+                }
+                Some("return") => {
+                    self.eat_word("return");
+                    let text = self.take_statement()?;
+                    if text.is_empty() {
+                        return Err(Error::sql("42601", "RETURN requires an expression"));
+                    }
+                    statements.push(PlStmt::Return(text));
+                }
+                Some("null") => {
+                    self.eat_word("null");
+                    self.eat_semicolon()?;
+                    statements.push(PlStmt::Null);
+                }
+                Some(word @ ("insert" | "update" | "delete" | "select")) => {
+                    let _ = word;
+                    let text = self.take_statement()?;
+                    statements.push(PlStmt::Sql(text));
+                }
+                Some("begin") => {
+                    self.eat_word("begin");
+                    let body = self.parse_block()?;
+                    self.expect_word("end")?;
+                    let _ = self.eat_semicolon();
+                    statements.extend(body);
+                }
+                Some(word) => {
+                    return Err(Error::sql(
+                        "0A000",
+                        format!("unsupported PL/pgSQL statement: {word}"),
+                    ))
+                }
+                None => return Err(Error::sql("42601", "unexpected character in function body")),
+            }
+        }
+    }
+
+    fn parse_if_tail(&mut self, first: String) -> Result<PlIf> {
+        let mut branches = Vec::new();
+        let mut condition = first;
+        loop {
+            let body = self.parse_block()?;
+            branches.push((condition, body));
+            if self.eat_word("elsif") {
+                condition = self.take_until(&["then"])?;
+                self.expect_word("then")?;
+                continue;
+            }
+            if self.eat_word("else") {
+                let otherwise = self.parse_block()?;
+                self.expect_word("end")?;
+                self.expect_word("if")?;
+                let _ = self.eat_semicolon();
+                return Ok((branches, otherwise));
+            }
+            self.expect_word("end")?;
+            self.expect_word("if")?;
+            let _ = self.eat_semicolon();
+            return Ok((branches, Vec::new()));
+        }
+    }
+}
+
+/// 函数/触发器执行期的变量绑定。
+struct PlRuntime<'a> {
+    function: &'a catalog::Function,
+    args: Vec<Value>,
+    /// 触发器上下文：表列 + NEW/OLD 行。
+    table_columns: Option<&'a [ColumnMeta]>,
+    new_row: Option<Vec<Value>>,
+    old_row: Option<Vec<Value>>,
+}
+
+impl PlRuntime<'_> {
+    fn env_columns(&self) -> Vec<ColumnMeta> {
+        let mut columns: Vec<ColumnMeta> = self
+            .function
+            .args
+            .iter()
+            .map(|(name, ty)| ColumnMeta {
+                qualifier: None,
+                name: name.clone(),
+                ty: *ty,
+            })
+            .collect();
+        if let Some(table_columns) = self.table_columns {
+            for (qualifier, present) in [
+                ("new", self.new_row.is_some()),
+                ("old", self.old_row.is_some()),
+            ] {
+                if !present {
+                    continue;
+                }
+                for column in table_columns {
+                    columns.push(ColumnMeta {
+                        qualifier: Some(qualifier.to_string()),
+                        name: column.name.clone(),
+                        ty: column.ty,
+                    });
+                }
+            }
+        }
+        columns
+    }
+
+    fn env_row(&self) -> Vec<Value> {
+        let mut row = self.args.clone();
+        if let Some(values) = &self.new_row {
+            row.extend(values.clone());
+        }
+        if let Some(values) = &self.old_row {
+            row.extend(values.clone());
+        }
+        row
+    }
+
+    fn evaluate(&self, text: &str, ctx: &mut ExecContext) -> Result<Value> {
+        let expression = crate::parser::parse_expression(text)?;
+        let columns = self.env_columns();
+        let row = self.env_row();
+        let env = Env {
+            columns: &columns,
+            row: &row,
+            outer: None,
+        };
+        eval(&expression, &env, ctx, &self.args)
+    }
+
+    fn evaluate_bool(&self, text: &str, ctx: &mut ExecContext) -> Result<bool> {
+        Ok(self.evaluate(text, ctx)?.truth() == Some(true))
+    }
+
+    /// 把 PL 体里的 `NEW.col` / `OLD.col` 替换成字面量，便于在嵌套 DML 中复用普通执行路径。
+    fn substitute_trigger_rows(&self, text: &str) -> Result<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut index = 0usize;
+        while index < chars.len() {
+            let mut replaced = false;
+            for (prefix, is_new) in [("new.", true), ("old.", false)] {
+                let prefix_chars: Vec<char> = prefix.chars().collect();
+                if index + prefix_chars.len() > chars.len() {
+                    continue;
+                }
+                let candidate: String = chars[index..index + prefix_chars.len()]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                let before_ok =
+                    index == 0 || !(chars[index - 1].is_alphanumeric() || chars[index - 1] == '_');
+                if candidate != prefix || !before_ok {
+                    continue;
+                }
+                let mut end = index + prefix_chars.len();
+                while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+                    end += 1;
+                }
+                if end == index + prefix_chars.len() {
+                    continue;
+                }
+                let column: String = chars[index + prefix_chars.len()..end].iter().collect();
+                let Some(table_columns) = self.table_columns else {
+                    return Err(Error::sql("42601", "NEW/OLD can only be used in a trigger"));
+                };
+                let Some(position) = table_columns
+                    .iter()
+                    .position(|meta| meta.name.eq_ignore_ascii_case(&column))
+                else {
+                    return Err(Error::sql(
+                        "42703",
+                        format!("column \"{column}\" does not exist"),
+                    ));
+                };
+                let row = if is_new {
+                    self.new_row.as_ref()
+                } else {
+                    self.old_row.as_ref()
+                };
+                let Some(values) = row else {
+                    return Err(Error::sql(
+                        "42601",
+                        if is_new {
+                            "NEW is not available in this trigger"
+                        } else {
+                            "OLD is not available in this trigger"
+                        },
+                    ));
+                };
+                out.push_str(&sql_literal(&values[position]));
+                index = end;
+                replaced = true;
+                break;
+            }
+            if !replaced {
+                out.push(chars[index]);
+                index += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    fn evaluate_return(&self, text: &str, ctx: &mut ExecContext) -> Result<PlValue> {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("new") {
+            return Ok(PlValue::New);
+        }
+        if trimmed.eq_ignore_ascii_case("old") {
+            return Ok(PlValue::Old);
+        }
+        if trimmed.eq_ignore_ascii_case("null") {
+            return Ok(PlValue::Value(Value::Null));
+        }
+        Ok(PlValue::Value(self.evaluate(trimmed, ctx)?))
+    }
+}
+
+fn eval_pl_statements(
+    statements: &[PlStmt],
+    runtime: &PlRuntime<'_>,
+    ctx: &mut ExecContext,
+    tx: &mut Option<&mut dyn WriteTransaction>,
+) -> Result<Option<PlValue>> {
+    for statement in statements {
+        match statement {
+            PlStmt::Null => {}
+            PlStmt::Sql(text) => {
+                let Some(transaction) = tx.as_deref_mut() else {
+                    return Err(Error::sql(
+                        "0A000",
+                        "DML inside a function requires a trigger context",
+                    ));
+                };
+                let rewritten = runtime.substitute_trigger_rows(text)?;
+                let parsed = crate::parser::parse(&rewritten)?;
+                execute_mutation(transaction, ctx, parsed, &runtime.args)?;
+            }
+            PlStmt::Return(text) => return Ok(Some(runtime.evaluate_return(text, ctx)?)),
+            PlStmt::If {
+                branches,
+                otherwise,
+            } => {
+                let mut taken = false;
+                for (condition, body) in branches {
+                    if runtime.evaluate_bool(condition, ctx)? {
+                        taken = true;
+                        if let Some(value) = eval_pl_statements(body, runtime, ctx, tx)? {
+                            return Ok(Some(value));
+                        }
+                        break;
+                    }
+                }
+                if !taken {
+                    if let Some(value) = eval_pl_statements(otherwise, runtime, ctx, tx)? {
+                        return Ok(Some(value));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// 调用用户定义函数：`sql` 语言执行 SELECT 体，`plpgsql` 走子集解释器。
+fn call_user_function(
+    function: &catalog::Function,
+    args: Vec<Value>,
+    ctx: &mut ExecContext,
+) -> Result<Value> {
+    if function.language == "sql" {
+        let statement = crate::parser::parse(&function.body)?;
+        let Statement::Select(query) = statement else {
+            return Err(Error::sql(
+                "0A000",
+                "SQL function body must be a SELECT statement",
+            ));
+        };
+        // 参数名在 SQL 体里当列名解析：通过 outer 环境绑定。
+        let columns: Vec<ColumnMeta> = function
+            .args
+            .iter()
+            .map(|(name, ty)| ColumnMeta {
+                qualifier: None,
+                name: name.clone(),
+                ty: *ty,
+            })
+            .collect();
+        let env = Env {
+            columns: &columns,
+            row: &args,
+            outer: None,
+        };
+        let read = ctx.engine.begin_read()?;
+        let relation = execute_query_inner(&*read, ctx, &query, &args, Some(&env))?;
+        if relation.columns.len() != 1 {
+            return Err(Error::sql(
+                "42804",
+                format!(
+                    "function \"{}\" returns {} columns, expected 1",
+                    function.name,
+                    relation.columns.len()
+                ),
+            ));
+        }
+        if relation.rows.len() > 1 {
+            return Err(Error::sql(
+                "21000",
+                format!("function \"{}\" returned more than one row", function.name),
+            ));
+        }
+        return Ok(relation
+            .rows
+            .first()
+            .map(|row| row[0].clone())
+            .unwrap_or(Value::Null));
+    }
+
+    let mut parser = PlParser::new(&function.body);
+    let statements = parser.parse_body()?;
+    let runtime = PlRuntime {
+        function,
+        args,
+        table_columns: None,
+        new_row: None,
+        old_row: None,
+    };
+    let mut transaction: Option<&mut dyn WriteTransaction> = None;
+    let value = eval_pl_statements(&statements, &runtime, ctx, &mut transaction)?;
+    match value {
+        Some(PlValue::Value(value)) => Ok(value),
+        Some(PlValue::New | PlValue::Old) => Err(Error::sql(
+            "42601",
+            "NEW/OLD can only be used in a trigger function",
+        )),
+        None => Err(Error::sql(
+            "42601",
+            format!(
+                "control reached end of function \"{}\" without RETURN",
+                function.name
+            ),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 触发器
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn create_trigger(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: String,
+    table_name: &str,
+    timing: TriggerTiming,
+    events: Vec<TriggerEvent>,
+    when: Option<String>,
+    function_name: &str,
+) -> Result<QueryResult> {
+    let table = load_table(tx.as_read(), table_name)?;
+    require_owner(tx.as_read(), ctx, &table)?;
+    let function = catalog::get_function(tx.as_read(), function_name)?.ok_or_else(|| {
+        Error::sql(
+            "42883",
+            format!("function \"{function_name}\" does not exist"),
+        )
+    })?;
+    if !function.returns_trigger || function.language != "plpgsql" {
+        return Err(Error::sql(
+            "42809",
+            format!("\"{function_name}\" is not a trigger function"),
+        ));
+    }
+    if let Some(condition) = &when {
+        crate::parser::parse_expression(condition)?;
+    }
+    catalog::create_trigger(
+        tx,
+        &catalog::Trigger {
+            name,
+            table: table_name.to_string(),
+            timing,
+            events,
+            when,
+            function: function_name.to_string(),
+        },
+    )?;
+    Ok(QueryResult::empty())
+}
+
+fn drop_trigger(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    table_name: &str,
+    if_exists: bool,
+) -> Result<QueryResult> {
+    let table = load_table(tx.as_read(), table_name)?;
+    require_owner(tx.as_read(), ctx, &table)?;
+    if !catalog::drop_trigger(tx, table_name, name)? && !if_exists {
+        return Err(Error::sql(
+            "42704",
+            format!("trigger \"{name}\" for table \"{table_name}\" does not exist"),
+        ));
+    }
+    Ok(QueryResult::empty())
+}
+
+/// 运行单个触发器函数；`NEW`/`OLD` 通过 `PlRuntime` 绑定。
+fn run_trigger_function(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    table: &Table,
+    function_name: &str,
+    new_row: Option<Vec<Value>>,
+    old_row: Option<Vec<Value>>,
+) -> Result<PlValue> {
+    let function = catalog::get_function(tx.as_read(), function_name)?.ok_or_else(|| {
+        Error::sql(
+            "42883",
+            format!("function \"{function_name}\" does not exist"),
+        )
+    })?;
+    let mut parser = PlParser::new(&function.body);
+    let statements = parser.parse_body()?;
+    let columns = table_columns(table);
+    let runtime = PlRuntime {
+        function: &function,
+        args: Vec::new(),
+        table_columns: Some(&columns),
+        new_row,
+        old_row,
+    };
+    let mut transaction: Option<&mut dyn WriteTransaction> = Some(tx);
+    let value = eval_pl_statements(&statements, &runtime, ctx, &mut transaction)?;
+    Ok(value.unwrap_or(PlValue::Value(Value::Null)))
+}
+
+/// 触发行级触发器，返回 `false` 表示该行应被跳过（`RETURN NULL`）。
+#[allow(clippy::too_many_arguments)]
+fn fire_triggers(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    table: &Table,
+    timing: TriggerTiming,
+    event: TriggerEvent,
+    new_row: Option<&[Value]>,
+    old_row: Option<&[Value]>,
+    params: &[Value],
+) -> Result<bool> {
+    let triggers = catalog::list_triggers(tx.as_read(), Some(&table.name))?;
+    for trigger in triggers {
+        if trigger.timing != timing || !trigger.events.contains(&event) {
+            continue;
+        }
+        if let Some(condition) = &trigger.when {
+            let mut columns = Vec::new();
+            let mut row = Vec::new();
+            if let Some(values) = new_row {
+                for column in table_columns(table) {
+                    columns.push(ColumnMeta {
+                        qualifier: Some("new".into()),
+                        name: column.name.clone(),
+                        ty: column.ty,
+                    });
+                }
+                row.extend(values.to_vec());
+            }
+            if let Some(values) = old_row {
+                for column in table_columns(table) {
+                    columns.push(ColumnMeta {
+                        qualifier: Some("old".into()),
+                        name: column.name.clone(),
+                        ty: column.ty,
+                    });
+                }
+                row.extend(values.to_vec());
+            }
+            let env = Env {
+                columns: &columns,
+                row: &row,
+                outer: None,
+            };
+            let expression = crate::parser::parse_expression(condition)?;
+            if eval(&expression, &env, ctx, params)?.truth() != Some(true) {
+                continue;
+            }
+        }
+        if ctx.trigger_depth >= 16 {
+            return Err(Error::sql("54001", "trigger recursion depth exceeded"));
+        }
+        ctx.trigger_depth += 1;
+        let result = run_trigger_function(
+            tx,
+            ctx,
+            table,
+            &trigger.function,
+            new_row.map(<[Value]>::to_vec),
+            old_row.map(<[Value]>::to_vec),
+        );
+        ctx.trigger_depth -= 1;
+        match result? {
+            PlValue::New | PlValue::Old => {}
+            PlValue::Value(Value::Null) => {
+                if timing == TriggerTiming::Before {
+                    return Ok(false);
+                }
+            }
+            PlValue::Value(other) => {
+                return Err(Error::sql(
+                    "42804",
+                    format!(
+                        "trigger function \"{}\" must return NEW, OLD or NULL, not {}",
+                        trigger.function,
+                        other.type_name()
+                    ),
+                ))
+            }
+        }
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -5397,6 +6371,7 @@ fn drop_table(
     for key in keys {
         tx.delete(&key)?;
     }
+    catalog::drop_table_triggers(tx, name)?;
     catalog::drop_table(tx, name)?;
     catalog::delete_table_grants(tx, name)?;
     Ok(QueryResult::empty())

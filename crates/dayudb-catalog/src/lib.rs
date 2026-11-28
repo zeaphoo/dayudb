@@ -15,6 +15,8 @@ const SEQUENCE_TYPE: u8 = 5;
 const STATS_TYPE: u8 = 6;
 const ROLE_TYPE: u8 = 7;
 const GRANT_TYPE: u8 = 8;
+const FUNCTION_TYPE: u8 = 9;
+const TRIGGER_TYPE: u8 = 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -38,6 +40,10 @@ pub enum Error {
     RoleExists(String),
     #[error("role not found: {0}")]
     RoleNotFound(String),
+    #[error("function already exists: {0}")]
+    FunctionExists(String),
+    #[error("trigger already exists: {0}")]
+    TriggerExists(String),
     #[error("corrupted catalog entry: {0}")]
     Corrupted(String),
     #[error(transparent)]
@@ -438,6 +444,54 @@ impl Grant {
     }
 }
 
+/// 用户定义函数（SQL 或 PL/pgSQL 子集）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    pub name: String,
+    /// 参数名与类型，按位置绑定到 `$1..$n`。
+    pub args: Vec<(String, ColumnType)>,
+    /// 返回类型；`RETURNS trigger` 时为 `None`。
+    pub returns: Option<ColumnType>,
+    pub returns_trigger: bool,
+    /// `sql` 或 `plpgsql`。
+    pub language: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+    Before,
+    After,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl TriggerEvent {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            TriggerEvent::Insert => "INSERT",
+            TriggerEvent::Update => "UPDATE",
+            TriggerEvent::Delete => "DELETE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trigger {
+    pub name: String,
+    pub table: String,
+    pub timing: TriggerTiming,
+    pub events: Vec<TriggerEvent>,
+    pub when: Option<String>,
+    pub function: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexColumn {
     pub name: String,
@@ -536,6 +590,28 @@ pub fn grant_prefix(table: &str) -> Vec<u8> {
 pub fn grant_key(table: &str, grantee: &str) -> Vec<u8> {
     let mut key = grant_prefix(table);
     key.extend_from_slice(grantee.as_bytes());
+    key
+}
+
+#[must_use]
+pub fn function_key(name: &str) -> Vec<u8> {
+    let mut key = meta_prefix("fn");
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+#[must_use]
+pub fn trigger_prefix(table: &str) -> Vec<u8> {
+    let mut key = meta_prefix("tg");
+    key.extend_from_slice(table.as_bytes());
+    key.push(b'/');
+    key
+}
+
+#[must_use]
+pub fn trigger_key(table: &str, name: &str) -> Vec<u8> {
+    let mut key = trigger_prefix(table);
+    key.extend_from_slice(name.as_bytes());
     key
 }
 
@@ -984,6 +1060,235 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
         row_security,
         force_row_security,
         policies,
+    })
+}
+
+pub fn create_function(tx: &mut dyn WriteTransaction, function: &Function) -> Result<()> {
+    if get_function(tx, &function.name)?.is_some() {
+        return Err(Error::FunctionExists(function.name.clone()));
+    }
+    tx.set(&function_key(&function.name), &encode_function(function))?;
+    Ok(())
+}
+
+pub fn put_function(tx: &mut dyn WriteTransaction, function: &Function) -> Result<()> {
+    tx.set(&function_key(&function.name), &encode_function(function))?;
+    Ok(())
+}
+
+pub fn get_function(tx: &dyn ReadTransaction, name: &str) -> Result<Option<Function>> {
+    let Some(bytes) = tx.get(&function_key(name))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_function(&bytes)?))
+}
+
+pub fn drop_function(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
+    if get_function(tx, name)?.is_none() {
+        return Ok(false);
+    }
+    tx.delete(&function_key(name))?;
+    Ok(true)
+}
+
+pub fn list_functions(tx: &dyn ReadTransaction) -> Result<Vec<Function>> {
+    let mut functions = Vec::new();
+    for pair in tx.scan_prefix(&meta_prefix("fn"))? {
+        let (_, value) = pair?;
+        functions.push(decode_function(&value)?);
+    }
+    Ok(functions)
+}
+
+fn encode_function(function: &Function) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &function.name);
+    payload.push(u8::from(function.returns_trigger));
+    match function.returns {
+        Some(ty) => {
+            payload.push(1);
+            payload.push(ty.tag());
+            if let ColumnType::Numeric { precision, scale } = ty {
+                payload.push(precision);
+                payload.push(scale);
+            }
+        }
+        None => payload.push(0),
+    }
+    payload.extend_from_slice(&(function.args.len() as u16).to_be_bytes());
+    for (name, ty) in &function.args {
+        push_str(&mut payload, name);
+        payload.push(ty.tag());
+        if let ColumnType::Numeric { precision, scale } = ty {
+            payload.push(*precision);
+            payload.push(*scale);
+        }
+    }
+    push_str(&mut payload, &function.language);
+    push_str(&mut payload, &function.body);
+    encode_revisioned(FUNCTION_TYPE, 1, &payload)
+}
+
+fn decode_function(bytes: &[u8]) -> Result<Function> {
+    let payload = decode_revisioned_version(bytes, FUNCTION_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let name = cursor.string()?;
+    let returns_trigger = cursor.u8()? != 0;
+    let returns = if cursor.u8()? == 0 {
+        None
+    } else {
+        match ColumnType::from_tag(cursor.u8()?)? {
+            ColumnType::Numeric { .. } => Some(ColumnType::Numeric {
+                precision: cursor.u8()?,
+                scale: cursor.u8()?,
+            }),
+            other => Some(other),
+        }
+    };
+    let count = cursor.u16()? as usize;
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        let arg_name = cursor.string()?;
+        let ty = match ColumnType::from_tag(cursor.u8()?)? {
+            ColumnType::Numeric { .. } => ColumnType::Numeric {
+                precision: cursor.u8()?,
+                scale: cursor.u8()?,
+            },
+            other => other,
+        };
+        args.push((arg_name, ty));
+    }
+    let language = cursor.string()?;
+    let body = cursor.string()?;
+    Ok(Function {
+        name,
+        args,
+        returns,
+        returns_trigger,
+        language,
+        body,
+    })
+}
+
+pub fn create_trigger(tx: &mut dyn WriteTransaction, trigger: &Trigger) -> Result<()> {
+    if get_trigger(tx, &trigger.table, &trigger.name)?.is_some() {
+        return Err(Error::TriggerExists(trigger.name.clone()));
+    }
+    tx.set(
+        &trigger_key(&trigger.table, &trigger.name),
+        &encode_trigger(trigger),
+    )?;
+    Ok(())
+}
+
+pub fn get_trigger(tx: &dyn ReadTransaction, table: &str, name: &str) -> Result<Option<Trigger>> {
+    let Some(bytes) = tx.get(&trigger_key(table, name))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_trigger(&bytes)?))
+}
+
+pub fn list_triggers(tx: &dyn ReadTransaction, table: Option<&str>) -> Result<Vec<Trigger>> {
+    let mut triggers = Vec::new();
+    let prefix = match table {
+        Some(table) => trigger_prefix(table),
+        None => meta_prefix("tg"),
+    };
+    for pair in tx.scan_prefix(&prefix)? {
+        let (_, value) = pair?;
+        let trigger = decode_trigger(&value)?;
+        if table.is_none_or(|name| name == trigger.table) {
+            triggers.push(trigger);
+        }
+    }
+    triggers.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(triggers)
+}
+
+pub fn drop_trigger(tx: &mut dyn WriteTransaction, table: &str, name: &str) -> Result<bool> {
+    if get_trigger(tx, table, name)?.is_none() {
+        return Ok(false);
+    }
+    tx.delete(&trigger_key(table, name))?;
+    Ok(true)
+}
+
+/// 删除某张表的全部触发器（`DROP TABLE` 时调用）。
+pub fn drop_table_triggers(tx: &mut dyn WriteTransaction, table: &str) -> Result<()> {
+    let keys: Vec<Vec<u8>> = tx
+        .scan_prefix(&trigger_prefix(table))?
+        .map(|item| item.map(|(key, _)| key))
+        .collect::<StorageResult<Vec<_>>>()?;
+    for key in keys {
+        tx.delete(&key)?;
+    }
+    Ok(())
+}
+
+fn encode_trigger(trigger: &Trigger) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &trigger.name);
+    push_str(&mut payload, &trigger.table);
+    payload.push(match trigger.timing {
+        TriggerTiming::Before => 0,
+        TriggerTiming::After => 1,
+    });
+    payload.extend_from_slice(&(trigger.events.len() as u16).to_be_bytes());
+    for event in &trigger.events {
+        payload.push(match event {
+            TriggerEvent::Insert => 0,
+            TriggerEvent::Update => 1,
+            TriggerEvent::Delete => 2,
+        });
+    }
+    match &trigger.when {
+        Some(expression) => {
+            payload.push(1);
+            push_str(&mut payload, expression);
+        }
+        None => payload.push(0),
+    }
+    push_str(&mut payload, &trigger.function);
+    encode_revisioned(TRIGGER_TYPE, 1, &payload)
+}
+
+fn decode_trigger(bytes: &[u8]) -> Result<Trigger> {
+    let payload = decode_revisioned_version(bytes, TRIGGER_TYPE, 1)
+        .map_err(|error| Error::Corrupted(error.to_string()))?
+        .1;
+    let mut cursor = Cursor::new(payload);
+    let name = cursor.string()?;
+    let table = cursor.string()?;
+    let timing = match cursor.u8()? {
+        0 => TriggerTiming::Before,
+        1 => TriggerTiming::After,
+        other => return Err(Error::Corrupted(format!("unknown trigger timing {other}"))),
+    };
+    let count = cursor.u16()? as usize;
+    let mut events = Vec::with_capacity(count);
+    for _ in 0..count {
+        events.push(match cursor.u8()? {
+            0 => TriggerEvent::Insert,
+            1 => TriggerEvent::Update,
+            2 => TriggerEvent::Delete,
+            other => return Err(Error::Corrupted(format!("unknown trigger event {other}"))),
+        });
+    }
+    let when = if cursor.u8()? == 0 {
+        None
+    } else {
+        Some(cursor.string()?)
+    };
+    let function = cursor.string()?;
+    Ok(Trigger {
+        name,
+        table,
+        timing,
+        events,
+        when,
+        function,
     })
 }
 

@@ -114,6 +114,37 @@ pub fn lex(sql: &str) -> Result<Vec<Token>> {
             continue;
         }
         if ch == '$' {
+            // 先尝试美元引号（`$$body$$` 或 `$tag$body$tag$`）。
+            let mut tag_end = index + 1;
+            while tag_end < chars.len()
+                && (chars[tag_end].1.is_ascii_alphanumeric() || chars[tag_end].1 == '_')
+            {
+                tag_end += 1;
+            }
+            if chars.get(tag_end).map(|(_, c)| *c) == Some('$') {
+                let tag: String = chars[index..=tag_end].iter().map(|(_, c)| *c).collect();
+                let body_start = tag_end + 1;
+                let body: Vec<char> = chars[body_start..].iter().map(|(_, c)| *c).collect();
+                let tag_chars: Vec<char> = tag.chars().collect();
+                let mut at = 0usize;
+                let mut found = None;
+                while at + tag_chars.len() <= body.len() {
+                    if body[at..at + tag_chars.len()] == tag_chars[..] {
+                        found = Some(at);
+                        break;
+                    }
+                    at += 1;
+                }
+                let Some(at) = found else {
+                    return Err(Error::at("42601", "unterminated dollar-quoted string", pos));
+                };
+                tokens.push(Token {
+                    kind: TokenKind::String(body[..at].iter().collect()),
+                    pos,
+                });
+                index = body_start + at + tag_chars.len();
+                continue;
+            }
             let mut end = index + 1;
             while end < chars.len() && chars[end].1.is_ascii_digit() {
                 end += 1;

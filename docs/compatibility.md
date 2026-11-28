@@ -55,7 +55,10 @@ PostgreSQL 17 客户端工具与 dayudb `dayudb-server`。
 - RLS 已支持开关、PERMISSIVE/RESTRICTIVE 策略、`TO role`、`USING`/`WITH CHECK`；
   不支持 `ALTER POLICY`、`leakproof`、安全屏障视图。外键级联等完整性维护路径不施加策略
   （与 PostgreSQL 的 RI 触发器行为一致）。
-- 未实现 M5 的触发器、存储过程、物化视图、分区等。
+- 函数/触发器已支持 SQL 与 PL/pgSQL 子集（`BEGIN/END`、`RETURN`、`IF/ELSIF/ELSE`、触发器内 DML）；
+  不支持 `DECLARE` 变量、循环、异常、`RAISE`、`SECURITY DEFINER`、`INSTEAD OF`、
+  `FOR EACH STATEMENT` 触发器；`DROP FUNCTION` 不检查触发器依赖。
+- 未实现 M5 的物化视图、分区、生成列、`JSONB` 运算符与新类型。
 - `RETURNING`、`ON CONFLICT DO NOTHING/DO UPDATE`、`MERGE` 已支持；不支持
   `ON CONFLICT ON CONSTRAINT`、`RETURNING OLD/NEW`、`WHEN MATCHED AND ...`、
   `WHEN NOT MATCHED BY SOURCE`。

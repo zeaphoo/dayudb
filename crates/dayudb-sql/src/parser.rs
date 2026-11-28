@@ -1,4 +1,4 @@
-use dayudb_catalog::{ColumnType, PolicyCommand, ReferentialAction};
+use dayudb_catalog::{ColumnType, PolicyCommand, ReferentialAction, TriggerEvent, TriggerTiming};
 
 use crate::ast::*;
 use crate::lexer::{lex, Token, TokenKind};
@@ -477,6 +477,20 @@ impl Parser<'_> {
         if self.eat_word("user") {
             return self.parse_create_role(true);
         }
+        if self.eat_word("trigger") {
+            return self.parse_create_trigger();
+        }
+        if self.eat_word("function") {
+            return self.parse_create_function(false);
+        }
+        if self.eat_word("or") {
+            self.expect_word("replace")?;
+            if self.eat_word("function") {
+                return self.parse_create_function(true);
+            }
+            self.expect_word("view")?;
+            return self.parse_create_view(true);
+        }
         if self.eat_word("policy") {
             return self.parse_create_policy();
         }
@@ -630,6 +644,188 @@ impl Parser<'_> {
         }
         self.eat_word("restrict");
         false
+    }
+
+    fn parse_create_trigger(&mut self) -> Result<Statement> {
+        let name = self.ident()?;
+        let timing = if self.eat_word("before") {
+            TriggerTiming::Before
+        } else if self.eat_word("after") {
+            TriggerTiming::After
+        } else if self.eat_word("instead") {
+            self.expect_word("of")?;
+            return Err(Error::at(
+                "0A000",
+                "INSTEAD OF triggers are not supported",
+                self.pos(),
+            ));
+        } else {
+            return Err(Error::at("42601", "expected BEFORE or AFTER", self.pos()));
+        };
+        let mut events = Vec::new();
+        loop {
+            if self.eat_word("insert") {
+                events.push(TriggerEvent::Insert);
+            } else if self.eat_word("update") {
+                events.push(TriggerEvent::Update);
+            } else if self.eat_word("delete") {
+                events.push(TriggerEvent::Delete);
+            } else {
+                return Err(Error::at(
+                    "42601",
+                    "expected INSERT, UPDATE or DELETE",
+                    self.pos(),
+                ));
+            }
+            if !self.eat_word("or") {
+                break;
+            }
+        }
+        self.expect_word("on")?;
+        let table = self.ident()?;
+        if self.eat_word("for") {
+            self.expect_word("each")?;
+            if !self.eat_word("row") {
+                return Err(Error::at(
+                    "0A000",
+                    "only FOR EACH ROW triggers are supported",
+                    self.pos(),
+                ));
+            }
+        }
+        let when = if self.eat_word("when") {
+            Some(self.parse_parenthesized_expression_text()?)
+        } else {
+            None
+        };
+        self.expect_word("execute")?;
+        self.eat_word("procedure");
+        self.eat_word("function");
+        let function = self.ident()?;
+        self.expect_symbol("(")?;
+        self.expect_symbol(")")?;
+        Ok(Statement::CreateTrigger {
+            name,
+            table,
+            timing,
+            events,
+            when,
+            function,
+        })
+    }
+
+    fn parse_create_function(&mut self, or_replace: bool) -> Result<Statement> {
+        let name = self.ident()?;
+        self.expect_symbol("(")?;
+        let mut args = Vec::new();
+        if !self.eat_symbol(")") {
+            loop {
+                // 参数名可选：`CREATE FUNCTION f(a BIGINT)` 与 `f(BIGINT)` 都接受。
+                let first = self.ident()?;
+                let (arg_name, ty) = match self.peek() {
+                    TokenKind::Symbol(",") | TokenKind::Symbol(")") => (
+                        format!("${}", args.len() + 1),
+                        self.parse_type_from_word(&first)?,
+                    ),
+                    _ => (first, self.parse_type()?),
+                };
+                args.push((arg_name, ty));
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+        }
+        self.expect_word("returns")?;
+        let mut returns_trigger = false;
+        let returns = if self.eat_word("trigger") {
+            returns_trigger = true;
+            None
+        } else {
+            self.eat_word("setof");
+            Some(self.parse_type()?)
+        };
+        let mut language = "sql".to_string();
+        let mut body = None;
+        loop {
+            if self.eat_word("language") {
+                language = self.ident()?;
+            } else if self.eat_word("as") {
+                let pos = self.pos();
+                match self.next() {
+                    TokenKind::String(value) => body = Some(value),
+                    _ => return Err(Error::at("42601", "expected a function body", pos)),
+                }
+            } else if self.eat_word("immutable")
+                || self.eat_word("stable")
+                || self.eat_word("volatile")
+            {
+                // 波动性声明不影响语义，接受即可。
+            } else if self.eat_word("strict") || self.eat_word("called") {
+                if self.tokens[self.pos - 1].is_word("called") {
+                    let _ = self.eat_word("on");
+                    let _ = self.eat_word("null");
+                    let _ = self.eat_word("input");
+                }
+            } else {
+                break;
+            }
+        }
+        let Some(body) = body else {
+            return Err(Error::at(
+                "42601",
+                "function body is required (AS '...')",
+                self.pos(),
+            ));
+        };
+        if !matches!(language.as_str(), "sql" | "plpgsql") {
+            return Err(Error::at(
+                "0A000",
+                format!("language \"{language}\" is not supported"),
+                self.pos(),
+            ));
+        }
+        Ok(Statement::CreateFunction {
+            name,
+            args,
+            returns,
+            returns_trigger,
+            language,
+            body,
+            or_replace,
+        })
+    }
+
+    /// 当参数只有类型没有名字时，把已经读到的标识符当作类型继续解析。
+    fn parse_type_from_word(&mut self, word: &str) -> Result<ColumnType> {
+        let mut sql = String::from(word);
+        if self.eat_symbol("(") {
+            sql.push('(');
+            let precision = self.parse_u8_literal()?;
+            sql.push_str(&precision.to_string());
+            if self.eat_symbol(",") {
+                let scale = self.parse_u8_literal()?;
+                sql.push(',');
+                sql.push_str(&scale.to_string());
+            }
+            self.expect_symbol(")")?;
+            sql.push(')');
+        }
+        if self.eat_word("precision") {
+            sql.push_str(" precision");
+        }
+        self.parse_type_text(&sql)
+    }
+
+    fn parse_type_text(&mut self, text: &str) -> Result<ColumnType> {
+        // 复用类型解析：构造一个只有类型的子解析器。
+        let tokens = crate::lexer::lex(text)?;
+        let mut parser = Parser {
+            sql: text,
+            tokens,
+            pos: 0,
+        };
+        parser.parse_type()
     }
 
     fn parse_create_policy(&mut self) -> Result<Statement> {
@@ -1426,6 +1622,31 @@ impl Parser<'_> {
     }
 
     fn parse_drop(&mut self) -> Result<Statement> {
+        if self.eat_word("function") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.ident()?;
+            // 可选的参数类型列表，仅用于兼容写法。
+            if self.eat_symbol("(") && !self.eat_symbol(")") {
+                loop {
+                    let _ = self.parse_type()?;
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+            }
+            return Ok(Statement::DropFunction { name, if_exists });
+        }
+        if self.eat_word("trigger") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.ident()?;
+            self.expect_word("on")?;
+            return Ok(Statement::DropTrigger {
+                name,
+                table: self.ident()?,
+                if_exists,
+            });
+        }
         if self.eat_word("policy") {
             let if_exists = self.parse_if_exists()?;
             let name = self.ident()?;
