@@ -8,6 +8,9 @@ cargo fmt --all -- --check
 echo "==> scripts/check-deps"
 ./scripts/check-deps
 
+echo "==> scripts/check-silent"
+./scripts/check-silent
+
 echo "==> cargo clippy"
 cargo clippy --workspace --all-targets -- -D warnings
 

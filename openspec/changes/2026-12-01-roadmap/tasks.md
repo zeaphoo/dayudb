@@ -83,7 +83,7 @@
   - spec：`pgwire-protocol`
   - DoD：主要错误不再只有 message
 
-- [ ] 1.6 「静默无操作」回归矩阵（`silent-noop-matrix`）
+- [x] 1.6 「静默无操作」回归矩阵（`silent-noop-matrix` → `2026-12-02-silent-noop-matrix`，已归档）
   - 依赖：1.1–1.5
   - 范围：把“接受了但没效果”的入口列成矩阵：`SET` 参数、DDL 选项（`IF NOT EXISTS`、
     `CASCADE`、索引方法、`NULLS FIRST/LAST` 等）、schema 限定符、协议参数、`ALTER` 子句；

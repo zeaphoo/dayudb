@@ -1261,3 +1261,35 @@ fn syntax_error_position_is_character_based() {
     assert_eq!(error_field(&error.1, b'C'), "42601");
     assert_eq!(error_field(&error.1, b'P'), "16");
 }
+
+#[test]
+fn unsupported_startup_parameters_are_rejected() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&196608u32.to_be_bytes());
+    payload.extend_from_slice(b"user\0test\0replication\0database\0\0");
+    stream
+        .write_all(&((payload.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(&payload).unwrap();
+    let (kind, body) = read_message(&mut stream);
+    assert_eq!(kind, b'E');
+    assert_eq!(error_field(&body, b'C'), "0A000");
+}
+
+#[test]
+fn non_utf8_client_encoding_is_rejected() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&196608u32.to_be_bytes());
+    payload.extend_from_slice(b"user\0test\0client_encoding\0LATIN1\0\0");
+    stream
+        .write_all(&((payload.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(&payload).unwrap();
+    let (kind, body) = read_message(&mut stream);
+    assert_eq!(kind, b'E');
+    assert_eq!(error_field(&body, b'C'), "0A000");
+}

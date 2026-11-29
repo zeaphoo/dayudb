@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# 静态检查：解析器不得丢弃有语义的选项（见 docs/compatibility.md 8.8）。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+patterns=(
+  'self\.eat_word\("concurrently"\);'
+  'self\.eat_word\("binary"\);'
+  'self\.eat_word\("verbose"\);'
+  'let _ = self\.parse_type\(\)\?;'
+  'let _ = self\.parse_isolation_level\(\)\?;'
+)
+
+failed=0
+for pattern in "${patterns[@]}"; do
+  if grep -REn "$pattern" crates/dayudb-sql/src | grep -v "silent-ok"; then
+    failed=1
+  fi
+done
+if [ "$failed" -ne 0 ]; then
+  echo "ERROR: 发现被丢弃的语法选项；必须实现或返回 0A000/42601（docs/compatibility.md 8.8）" >&2
+  exit 1
+fi
+echo "静默无操作静态检查通过"

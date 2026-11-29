@@ -226,7 +226,13 @@ impl Parser<'_> {
         if self.eat_word("refresh") {
             self.expect_word("materialized")?;
             self.expect_word("view")?;
-            self.eat_word("concurrently");
+            if self.eat_word("concurrently") {
+                return Err(Error::at(
+                    "0A000",
+                    "REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported",
+                    self.pos(),
+                ));
+            }
             return Ok(Statement::RefreshMaterializedView {
                 name: self.ident()?,
             });
@@ -263,7 +269,13 @@ impl Parser<'_> {
                 ));
             }
             let analyze = self.eat_word("analyze");
-            self.eat_word("verbose");
+            if self.eat_word("verbose") {
+                return Err(Error::at(
+                    "0A000",
+                    "EXPLAIN VERBOSE is not supported",
+                    self.pos(),
+                ));
+            }
             let inner = self.parse_statement()?;
             return Ok(Statement::Explain {
                 analyze,
@@ -271,7 +283,13 @@ impl Parser<'_> {
             });
         }
         if self.eat_word("analyze") {
-            self.eat_word("verbose");
+            if self.eat_word("verbose") {
+                return Err(Error::at(
+                    "0A000",
+                    "ANALYZE VERBOSE is not supported",
+                    self.pos(),
+                ));
+            }
             let table =
                 if matches!(self.peek(), TokenKind::Eof) || self.tokens[self.pos].is_symbol(";") {
                     None
@@ -333,13 +351,11 @@ impl Parser<'_> {
         if self.eat_word("prepare") {
             let name = self.ident()?;
             if self.eat_symbol("(") && !self.eat_symbol(")") {
-                loop {
-                    let _ = self.parse_type()?;
-                    if !self.eat_symbol(",") {
-                        break;
-                    }
-                }
-                self.expect_symbol(")")?;
+                return Err(Error::at(
+                    "0A000",
+                    "PREPARE with a parameter type list is not supported; use $n inference",
+                    self.pos(),
+                ));
             }
             self.expect_word("as")?;
             let statement = self.parse_statement()?;
@@ -373,7 +389,13 @@ impl Parser<'_> {
         }
         if self.eat_word("declare") {
             let name = self.ident()?;
-            self.eat_word("binary");
+            if self.eat_word("binary") {
+                return Err(Error::at(
+                    "0A000",
+                    "BINARY cursors are not supported",
+                    self.pos(),
+                ));
+            }
             self.eat_word("no");
             self.eat_word("scroll");
             self.expect_word("cursor")?;
@@ -595,7 +617,9 @@ impl Parser<'_> {
                     default = Some(self.parse_expression_text()?);
                 } else if self.eat_word("check") {
                     checks.push(self.parse_parenthesized_expression_text()?);
-                } else if self.eat_word("collate") || self.eat_word("constraint") {
+                } else if self.eat_word("collate") {
+                    self.parse_collation_name()?;
+                } else if self.eat_word("constraint") {
                     let _ = self.ident()?;
                 } else {
                     break;
@@ -1291,17 +1315,6 @@ impl Parser<'_> {
     }
 
     fn parse_revoke(&mut self) -> Result<Statement> {
-        if self.eat_word("refresh") {
-            self.expect_word("materialized")?;
-            self.expect_word("view")?;
-            self.eat_word("concurrently");
-            return Ok(Statement::RefreshMaterializedView {
-                name: self.ident()?,
-            });
-        }
-        if self.eat_word("merge") {
-            return self.parse_merge();
-        }
         if self.eat_word("grant") {
             self.expect_word("option")?;
             self.expect_word("for")?;
@@ -1715,7 +1728,11 @@ impl Parser<'_> {
         let mut cycle = false;
         loop {
             if self.eat_word("as") {
-                let _ = self.parse_type()?;
+                return Err(Error::at(
+                    "0A000",
+                    "CREATE SEQUENCE AS <type> is not supported",
+                    self.pos(),
+                ));
             } else if self.eat_word("start") {
                 self.eat_word("with");
                 start = self.parse_i64_literal()?;
@@ -2019,10 +2036,10 @@ impl Parser<'_> {
         if self.eat_word("function") {
             let if_exists = self.parse_if_exists()?;
             let name = self.ident()?;
-            // 可选的参数类型列表，仅用于兼容写法。
+            // 可选的参数类型列表；dayudb 不支持函数重载，名字即可唯一确定。
             if self.eat_symbol("(") && !self.eat_symbol(")") {
                 loop {
-                    let _ = self.parse_type()?;
+                    let _ = self.parse_type()?; // silent-ok: 无重载，签名不参与解析。
                     if !self.eat_symbol(",") {
                         break;
                     }
@@ -2064,7 +2081,9 @@ impl Parser<'_> {
                     default = Some(self.parse_expression_text()?);
                 } else if self.eat_word("check") {
                     checks.push(self.parse_parenthesized_expression_text()?);
-                } else if self.eat_word("collate") || self.eat_word("constraint") {
+                } else if self.eat_word("collate") {
+                    self.parse_collation_name()?;
+                } else if self.eat_word("constraint") {
                     let _ = self.ident()?;
                 } else {
                     break;
@@ -2889,12 +2908,30 @@ impl Parser<'_> {
 
     fn parse_collate(&mut self, expr: Expr) -> Result<Expr> {
         if self.eat_word("collate") {
-            let _ = self.ident()?;
-            while self.eat_symbol(".") {
-                let _ = self.ident()?;
-            }
+            self.parse_collation_name()?;
         }
         Ok(expr)
+    }
+
+    /// 只接受与 dayudb 行为一致的排序规则（字节序）：`default`、`C`、`POSIX`。
+    fn parse_collation_name(&mut self) -> Result<()> {
+        let pos = self.pos();
+        let mut parts = vec![self.ident()?];
+        while self.eat_symbol(".") {
+            parts.push(self.ident()?);
+        }
+        let name = parts.join(".").to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "default" | "c" | "posix" | "pg_catalog.default"
+        ) {
+            return Ok(());
+        }
+        Err(Error::at(
+            "0A000",
+            format!("collation \"{name}\" is not supported"),
+            pos,
+        ))
     }
 
     fn parse_operator_name(&mut self) -> Result<BinOp> {

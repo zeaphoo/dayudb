@@ -2274,6 +2274,33 @@ fn startup_handshake<S: Read + Write>(
         .cloned()
         .filter(|user| !user.is_empty())
         .unwrap_or_else(|| auth.user.clone());
+    // 不支持的启动参数必须报错，不能静默忽略（例如逻辑复制、`options=-c ...`）。
+    for key in ["options", "replication"] {
+        if let Some(value) = params.get(key) {
+            let harmless = key == "replication" && matches!(value.as_str(), "false" | "0" | "");
+            if !harmless {
+                write_error_raw(
+                    stream,
+                    "0A000",
+                    &format!("startup parameter \"{key}\" is not supported"),
+                    None,
+                )?;
+                return Ok((false, None, user));
+            }
+        }
+    }
+    if let Some(encoding) = params.get("client_encoding") {
+        let encoding = encoding.trim().to_ascii_uppercase();
+        if !matches!(encoding.as_str(), "UTF8" | "UTF-8" | "UNICODE") {
+            write_error_raw(
+                stream,
+                "0A000",
+                &format!("client_encoding \"{encoding}\" is not supported (UTF8 only)"),
+                None,
+            )?;
+            return Ok((false, None, user));
+        }
+    }
     if auth.password.is_some() && !sasl_authenticate(stream, auth, &user)? {
         return Ok((false, None, user));
     }

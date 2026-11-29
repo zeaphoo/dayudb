@@ -256,6 +256,25 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 已知偏离：`CHAR(n)` 不补空格，比较按文本语义（PG 补齐并忽略尾随空格）。
 
+### 8.8 静默无操作矩阵
+
+每个“能被解析但无效果”的入口都必须是**报错**或**已实现**，并由
+`crates/dayudb/tests/silent_noop.rs` 与 `scripts/check-silent` 守护。
+
+| 入口 | 状态 |
+| --- | --- |
+| `SET` 未知/未实现/只读参数、`SET LOCAL` 事务外 | 报错（`42704`/`0A000`/`55P02`/`25P01`） |
+| schema 限定符 `other.t`、目录 schema 写入 | 报错（`3F000`/`42501`） |
+| `synchronous_commit`、`statement_timeout` | 已实现 |
+| `search_path`、`application_name` 等白名单参数 | 已存储并可 `SHOW` |
+| `REFRESH ... CONCURRENTLY`、`DECLARE ... BINARY CURSOR`、非默认 `COLLATE`、`EXPLAIN VERBOSE`、`ANALYZE VERBOSE`、`CREATE SEQUENCE ... AS <type>`、`PREPARE (types)` | 报错（`0A000`） |
+| 启动包 `options`、`replication`、非 UTF8 `client_encoding` | 握手报错（`0A000`） |
+| `CREATE TABLE ... WITH (...)`、`UNLOGGED`、`TRUNCATE ... RESTART IDENTITY`、`FOR UPDATE NOWAIT`、`SET TRANSACTION READ ONLY` | 报错（`42601`） |
+| `DROP FUNCTION f(types)` 的签名列表 | 接受（无函数重载，名字唯一） |
+
+维护规则：新增语法选项时，实现或报错 → 加矩阵测试 → 更新本表；解析器里被丢弃的
+`eat_word` 会被 `scripts/check-silent` 拦截（`// silent-ok:` 可豁免）。
+
 ## 9. 复现与验证
 
 ```bash
