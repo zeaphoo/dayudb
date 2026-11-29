@@ -4,6 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+
+/// 序列分配必须全局串行：`nextval` 自身是独立事务，不能与本会话的锁串行化。
+static SEQUENCE_LOCK: Mutex<()> = Mutex::new(());
 use std::time::Instant;
 
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
@@ -79,7 +82,6 @@ pub(crate) struct Relation {
 /// 执行期共享状态：引擎、序列锁、会话 currval、视图展开栈。
 pub struct ExecContext {
     engine: Arc<dyn Engine>,
-    sequence_lock: Arc<Mutex<()>>,
     pub currval: HashMap<String, i64>,
     view_stack: Vec<String>,
     user: String,
@@ -97,7 +99,6 @@ impl ExecContext {
     pub fn new(engine: Arc<dyn Engine>) -> Self {
         Self {
             engine,
-            sequence_lock: Arc::new(Mutex::new(())),
             currval: HashMap::new(),
             view_stack: Vec::new(),
             user: catalog::BOOTSTRAP_USER.to_string(),
@@ -126,7 +127,7 @@ impl ExecContext {
     }
 
     fn nextval(&mut self, name: &str) -> Result<i64> {
-        let _guard = self.sequence_lock.lock().expect("sequence lock poisoned");
+        let _guard = SEQUENCE_LOCK.lock().expect("sequence lock poisoned");
         let mut tx = self.engine.begin_write()?;
         let mut sequence = catalog::get_sequence(&*tx, name)?
             .ok_or_else(|| Error::sql("42P01", format!("sequence \"{name}\" does not exist")))?;
@@ -163,7 +164,7 @@ impl ExecContext {
     }
 
     fn setval(&mut self, name: &str, value: i64) -> Result<i64> {
-        let _guard = self.sequence_lock.lock().expect("sequence lock poisoned");
+        let _guard = SEQUENCE_LOCK.lock().expect("sequence lock poisoned");
         let mut tx = self.engine.begin_write()?;
         let mut sequence = catalog::get_sequence(&*tx, name)?
             .ok_or_else(|| Error::sql("42P01", format!("sequence \"{name}\" does not exist")))?;
@@ -440,6 +441,7 @@ fn execute_select(
                         &table,
                         &index,
                         alias.as_deref().unwrap_or(name),
+                        select.filter.as_ref(),
                         params,
                     )?
                 } else {
@@ -5551,7 +5553,13 @@ fn insert(
     require_privilege(tx.as_read(), ctx, &table, Privilege::Insert)?;
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
     let checks = load_checks(&table)?;
-    tx.lock(&table_lock_key(table_name), false)?;
+    // 有跨行唯一约束时串行化写事务，否则并发插入会同时通过唯一性检查。
+    let needs_serialization =
+        !table.unique_constraints.is_empty() || indexes.iter().any(|index| index.unique);
+    tx.lock(&table_lock_key(table_name), needs_serialization)?;
+    if needs_serialization {
+        tx.refresh_snapshot()?;
+    }
 
     let insert_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Insert, true)?;
     let generated: Vec<(usize, Expr)> = table
@@ -5938,7 +5946,12 @@ fn update(
     require_privilege(tx.as_read(), ctx, &table, Privilege::Update)?;
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
     let checks = load_checks(&table)?;
-    tx.lock(&table_lock_key(table_name), false)?;
+    let needs_serialization =
+        !table.unique_constraints.is_empty() || indexes.iter().any(|index| index.unique);
+    tx.lock(&table_lock_key(table_name), needs_serialization)?;
+    if needs_serialization {
+        tx.refresh_snapshot()?;
+    }
 
     let mut seen = std::collections::HashSet::new();
     for (name, expression) in assignments {
@@ -10646,12 +10659,45 @@ fn numeric_triplet(min: &Value, max: &Value, value: &Value) -> Option<(f64, f64,
     Some((to_f64(min)?, to_f64(max)?, to_f64(value)?))
 }
 
+/// 首列等值条件对应的索引前缀；用于把索引扫描裁剪到单个前缀。
+fn index_equality_prefix(
+    index: &Index,
+    filter: Option<&Expr>,
+    params: &[Value],
+) -> Option<Vec<u8>> {
+    let first = index.columns.first()?;
+    let filter = filter?;
+    for expr in conjuncts(filter) {
+        let Expr::Binary(BinOp::Eq, left, right) = expr else {
+            continue;
+        };
+        let (column, value_expr) = match (column_name(left), column_name(right)) {
+            (Some(name), _) if name == first.name => (name, right),
+            (_, Some(name)) if name == first.name => (name, left),
+            _ => continue,
+        };
+        let _ = column;
+        if let Some(value) = const_value(value_expr, params) {
+            let mut encoded = encode_key(&[key_part(&value).ok()?]);
+            if first.desc {
+                for byte in &mut encoded {
+                    *byte ^= 0xFF;
+                }
+            }
+            return Some(catalog::index_values_prefix(&index.name, &encoded));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_table_index(
     rt: &dyn ReadTransaction,
     ctx: &mut ExecContext,
     table: &Table,
     index: &Index,
     alias: &str,
+    filter: Option<&Expr>,
     params: &[Value],
 ) -> Result<Relation> {
     let columns = table
@@ -10667,8 +10713,13 @@ fn scan_table_index(
     let policy = row_policy(rt, ctx, table, PolicyCommand::Select, false)?;
     let mut rows = Vec::new();
     let mut keys = Vec::new();
-    for item in rt.scan_prefix(&catalog::index_data_prefix(&index.name))? {
+    let range = match index_equality_prefix(index, filter, params) {
+        Some(prefix) => KeyRange::prefix(&prefix),
+        None => KeyRange::prefix(&catalog::index_data_prefix(&index.name)),
+    };
+    for item in rt.scan(range)? {
         let (_, pk) = item?;
+        ctx.scanned_rows = ctx.scanned_rows.saturating_add(1);
         let key = catalog::row_key(&table.name, &pk);
         if let Some(bytes) = rt.get(&key)? {
             let row = decode_stored_row(table, &bytes)?;

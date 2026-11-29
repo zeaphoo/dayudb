@@ -47,7 +47,8 @@ pub type Result<T> = std::result::Result<T, OpenError>;
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
     pub durability: Durability,
-    /// 长事务上限；超过后下一条语句返回 `25P03` 并回滚，释放存储快照。
+    /// 长事务上限（默认 300 秒）；超过后下一条语句返回 `25P03` 并回滚，释放存储快照。
+    /// `None` 或零值表示不限制。
     pub max_txn_age: Option<std::time::Duration>,
     /// 审计模式；默认关闭。
     pub audit: AuditMode,
@@ -57,7 +58,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             durability: Durability::Sync,
-            max_txn_age: None,
+            max_txn_age: Some(std::time::Duration::from_secs(300)),
             audit: AuditMode::Off,
         }
     }

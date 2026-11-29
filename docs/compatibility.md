@@ -181,6 +181,9 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 这两份文件由实测产生，改动 SQL 能力时**必须同步更新**，否则视为文档缺陷。
 
+并发写：跨行唯一约束存在时写事务串行化（锁后刷新快照），序列分配全局串行；
+无跨行唯一约束时仍保留行级并发（死锁检测不变）。默认 `max_txn_age = 300s`。
+
 `ALTER TABLE ... ALTER COLUMN ... TYPE` 已支持（重写行 + 重建索引；主键列与 `USING` → `0A000`，
 生成列不重算、统计信息不自动重建）。
 

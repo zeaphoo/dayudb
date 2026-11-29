@@ -37,7 +37,7 @@ struct Cli {
     tls_key: Option<PathBuf>,
 
     /// 长事务上限（秒）；超限事务在下一条语句前被回滚，0 表示不限制
-    #[arg(long = "max-txn-age", default_value_t = 0)]
+    #[arg(long = "max-txn-age", default_value_t = 300)]
     max_txn_age: u64,
 
     /// 持久化强度：sync（默认）或 buffered（性能优先，掉电可能丢失最近提交）

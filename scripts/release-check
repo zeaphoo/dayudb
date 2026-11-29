@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# 发布门禁：fmt/clippy/test、全量 compat、性能基线、崩溃套件、openspec。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+echo "==> 1/5 格式、依赖方向、clippy、测试"
+cargo fmt --all -- --check
+./scripts/check-deps
+./scripts/check-silent
+./scripts/check-docs
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+echo "==> 2/5 全量客户端兼容"
+./scripts/compat --full
+
+echo "==> 3/5 性能基线"
+./scripts/check-perf
+
+echo "==> 4/5 崩溃/恢复套件"
+cargo test -p dayudb --test crash_suite -- --nocapture
+
+echo "==> 5/5 OpenSpec"
+openspec validate --changes --strict
+openspec validate --specs --strict
+
+echo "release-check: PASS"

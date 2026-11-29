@@ -244,7 +244,7 @@
 
 ## 3. 阶段 1：可靠性（支柱 D）
 
-- [ ] 3.1 崩溃/模糊测试套件（`crash-suite`）
+- [x] 3.1 崩溃/模糊测试套件（`reliability` → `tests/crash_suite.rs`，已归档）
   - 依赖：无
   - 范围：随机点 `kill -9`、截断 journal、只读文件系统、ENOSPC、部分写；恢复后校验
     元数据/索引/约束/审计哈希链一致；与 `--durability sync|buffered` 交叉。
@@ -253,13 +253,13 @@
   - spec：`storage-engine`
   - DoD：连续 100 次随机崩溃无数据损坏、无不可恢复状态
 
-- [ ] 3.2 `scripts/release-check`（`release-check`）
+- [x] 3.2 `scripts/release-check`（`reliability` → 已归档）
   - 依赖：3.1
   - 范围：五项门禁——`fmt`+`clippy -D warnings`+`test`、全量 compat、`bench --check`、
     崩溃套件、`openspec validate --strict`；输出可粘贴的通过摘要。
   - DoD：一条命令给出发布结论
 
-- [ ] 3.3 `max_txn_age` 默认开启（`max-txn-age-default`）
+- [x] 3.3 `max_txn_age` 默认开启（`reliability` → 默认 300s，已归档）
   - 依赖：无（注册表与 `25P03` 已实现）
   - 范围：默认值（如 5 分钟）写入 `Options`；超时强制回滚并记录审计事件 + 服务端日志；
     `SET max_txn_age` 可覆盖（进 1.1 白名单）；文档说明“长事务会被杀”。
@@ -269,7 +269,7 @@
   - spec：`transaction-isolation`、`server-runtime`
   - DoD：默认配置下不再出现无限期挂起事务
 
-- [ ] 3.4 并发正确性套件（`concurrency-suite`）
+- [x] 3.4 并发正确性套件（`reliability` → `tests/concurrency.rs`，已归档）
   - 依赖：2.7、2.8
   - 范围：并发唯一约束、序列（无重复/无大跳）、`SKIP LOCKED`、`LOCK TABLE`、
     锁等待超时与死锁行为（`40P01`/`55P03` 的触发条件明确）、`max_txn_age` 与用户事务交互；
@@ -281,7 +281,7 @@
 
 ## 4. 阶段 1 收尾
 
-- [ ] 4.1 索引前缀裁剪（`index-prefix-pruning`）
+- [x] 4.1 索引前缀裁剪（`index-prefix` → `2026-12-02-index-prefix`，已归档）
   - 依赖：无
   - 范围：`scan_table_index` 当前扫全索引前缀再过滤，改为按编码前缀 `seek` + 提前终止；
     覆盖点查与范围；保持 RLS/可见性/排序语义不变；给出前后基准对比。
@@ -290,7 +290,7 @@
   - spec：`query-optimizer`、`secondary-indexes`
   - DoD：前缀条件下扫描行数随前缀缩小，`bench --check` 不退
 
-- [ ] 4.2 阶段 1 退出评审
+- [x] 4.2 阶段 1 退出评审（`index-prefix` → `docs/roadmap/phase-1-review.md`）
   - 依赖：1.x、2.x、3.x、4.1
   - 范围：逐条核对 design §5 退出标准——示例应用迁移跑通、静默矩阵全绿、
     崩溃套件绿、全量 compat 进 CI、性能护栏无未解释回退；未达标项转为阶段 2 输入。

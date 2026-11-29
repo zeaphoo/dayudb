@@ -154,7 +154,7 @@ fn main() -> ExitCode {
         &cli.path,
         Options {
             durability,
-            max_txn_age: None,
+            max_txn_age: Some(std::time::Duration::from_secs(300)),
             audit,
         },
     ) {

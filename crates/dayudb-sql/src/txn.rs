@@ -487,6 +487,10 @@ impl WriteTransaction for BufferedTxn {
         self.locks.try_acquire(self.tx_id, key, exclusive)
     }
 
+    fn refresh_snapshot(&mut self) -> Result<()> {
+        BufferedTxn::refresh_snapshot(self)
+    }
+
     fn commit(self: Box<Self>) -> Result<()> {
         self.commit_inner()
     }

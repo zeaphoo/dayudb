@@ -109,6 +109,11 @@ pub trait WriteTransaction: ReadTransaction {
         Ok(true)
     }
 
+    /// 语句级快照刷新（READ COMMITTED）；默认 no-op。
+    fn refresh_snapshot(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// 覆盖本事务提交时的持久化强度；默认沿用引擎配置。
     fn set_durability(&mut self, _durability: Durability) {}
 

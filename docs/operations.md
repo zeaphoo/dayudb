@@ -7,8 +7,8 @@ dayudb-server --data ./data --listen 127.0.0.1:7890
 ```
 
 - `--data` 不存在时自动创建；同一目录只允许一个进程打开。
-- `--max-txn-age SECS`：长事务上限，超限事务在下一条语句前被回滚（`25P03`）；
-  `0`（默认）表示不限制。见「长事务与组提交」。
+- `--max-txn-age SECS`：长事务上限，默认 300 秒；超限事务在下一条语句前被回滚（`25P03`）；
+  `0` 表示不限制。见「长事务与组提交」。
 - `--durability sync|buffered`：提交后是否 `fsync`（默认 `sync`）。`buffered` 性能优先，
   掉电可能丢失最近提交；只建议在可重建数据或压测时使用。会话可用
   `SET synchronous_commit = off` 临时降级（只影响该会话，`off` 的语义同上）。
@@ -209,3 +209,11 @@ dayudb::apply_changes(&target_db, &entries)?;           // 重放到基线之后
 - 基线必须是**物理一致**的目录拷贝（实例关闭或静默时复制）；逻辑 `--backup` 的 SQL 不能作为物理基线。
 - 日志通过 `--prune-changes --before N` 手工清理；没有自动清理与外部归档。
 - 在线物理备份已由 `BACKUP SNAPSHOT TO` / `--physical-backup` 覆盖（KV 级，非文件拷贝）。
+
+## 崩渍与并发门禁
+
+- `cargo test -p dayudb --test crash_suite`：子进程在提交后中止，重开校验（10 轮）。
+- `cargo test -p dayudb --test concurrency`：并发插入、唯一约束竞争、序列唯一。
+- `./scripts/release-check`：发布前一把梭（fmt/clippy/测试、全量 compat、基准、崩溃套件、openspec）。
+
+## 9. 复现与验证
