@@ -17,6 +17,19 @@ SQL 面扩张的驱动力。
 
 ---
 
+## 目标分解（“能当 SQL 数据库用”的三级）
+
+| 级别 | 含义 | 当前状态 |
+| --- | --- | --- |
+| **L1 能跑 SQL** | DDL/DML/查询/事务/约束/索引/视图/触发器 | 已达成（30 个 capability 基线） |
+| **L2 能承接真实应用** | 现有 PG 客户端/ORM 的 SQL 与迁移脚本可直接跑 | 阶段 1 补齐（`SET`、限定符、类型约束、声明 OID、`SERIAL`、`INSERT ... SELECT`、CTE、高频语法、部分索引、`SKIP LOCKED`、`ALTER COLUMN TYPE`） |
+| **L3 能生产运维** | 崩溃可恢复、可观测、可备份、可升级 | 部分（备份/审计/PITR 已有；缺崩溃套件、默认护栏、监控、升级 fixture） |
+
+阶段 1 的退出条件就是 **L2 全绿 + L3 的崩溃/门禁项**；每个工作项的落点、难度与风险见
+`openspec/changes/2026-12-01-roadmap/design.md` §10，任务与验收字段见同目录 `tasks.md`。
+
+---
+
 ## 四支柱
 
 | 支柱 | 目标 | 关键工作 |
@@ -44,7 +57,7 @@ SQL 面扩张的驱动力。
 
 | 文件 | 内容 |
 | --- | --- |
-| `openspec/changes/2026-12-01-roadmap/` | **本阶段路线图**：目标、差距分析、支柱、阶段、工作项 |
+| `openspec/changes/2026-12-01-roadmap/` | **本阶段路线图**：目标分解（L1/L2/L3）、可行性评估、差距分析、支柱、阶段、工作项与验收字段 |
 | `openspec/specs/` | 已部署行为基线（30 个 capability） |
 | `docs/architecture.md` | crate 分层、请求路径、执行器形态、与 PG 的架构差异 |
 | `docs/compatibility.md` | 五层兼容契约、客户端分级、已知缺口、不承诺清单 |
