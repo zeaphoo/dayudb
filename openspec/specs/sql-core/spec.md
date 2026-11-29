@@ -289,3 +289,197 @@ M0 SHALL 支持 `BIGINT`、`DOUBLE PRECISION`、`TEXT`、`BOOLEAN` 与 NULL；
 
 - **WHEN** 执行 `EXPLAIN (FORMAT JSON) SELECT 1`
 - **THEN** 返回 SQLSTATE `0A000`
+
+### Requirement: 输出列位置序号
+
+`GROUP BY` 与 `ORDER BY` 中的整数常量 MUST 按输出列位置解析（从 1 开始）；
+位置超出输出列数 MUST 返回 `42P10`；`GROUP BY` 引用聚合表达式 MUST 返回 `42803`。
+
+#### Scenario: GROUP BY 序号
+
+- **WHEN** 表中有 `alice` 两行、`bob` 一行，执行 `SELECT name, count(*) FROM t GROUP BY 1`
+- **THEN** 返回两组：`alice` 计数 `2`、`bob` 计数 `1`
+
+#### Scenario: ORDER BY 序号
+
+- **WHEN** 执行 `SELECT name, id FROM t ORDER BY 2 DESC`
+- **THEN** 结果按第二列 `id` 降序排列
+
+#### Scenario: 序号越界
+
+- **WHEN** 执行 `SELECT id FROM t ORDER BY 2`
+- **THEN** 返回 `42P10`
+
+#### Scenario: GROUP BY 聚合表达式
+
+- **WHEN** 执行 `SELECT count(*) FROM t GROUP BY count(*)`
+- **THEN** 返回 `42803`
+
+### Requirement: 未支持的 SQL 构造必须报错
+
+尚未实现的 SQL 构造 MUST 返回错误：不支持的功能 `0A000`，无法解析的语法 `42601`，
+未知函数 `42883`。服务器 MUST NOT 静默忽略子句或返回近似结果。
+
+#### Scenario: 窗口函数
+
+- **WHEN** 执行 `SELECT row_number() OVER (ORDER BY id) FROM t`
+- **THEN** 返回 `0A000`，不返回恒为 `1` 的列
+
+#### Scenario: 无 OVER 的窗口函数
+
+- **WHEN** 执行 `SELECT row_number() FROM t`
+- **THEN** 返回 `0A000`
+
+#### Scenario: 未支持的语法
+
+- **WHEN** 执行 `SELECT id FROM t ORDER BY id LIMIT ALL`
+- **THEN** 返回 `42601`
+
+### Requirement: 事务内错误与中止
+
+显式事务内任一条非事务控制语句失败后，事务 MUST 进入 aborted 状态；后续语句 MUST 返回
+`25P02`，只有 `ROLLBACK` 与 `ROLLBACK TO` 可以继续。隐式事务内的错误 MUST 由服务端整体回滚，
+MUST NOT 让会话停留在 aborted。
+
+#### Scenario: 显式事务内查询失败
+
+- **WHEN** 执行 `BEGIN` 后执行 `SELECT * FROM missing`，再执行 `SELECT 1`
+- **THEN** 第二条查询返回 `25P02`，直到 `ROLLBACK`
+
+#### Scenario: 隐式事务失败不污染会话
+
+- **WHEN** Simple Query 串内一条语句失败，随后客户端发送新的查询
+- **THEN** 新查询正常执行，`ReadyForQuery` 为 `I`
+
+### Requirement: 字面量按目标类型解析
+
+字符串字面量（`'...'`）在赋值与比较位置 MUST 按另一侧的目标类型解析，覆盖
+`DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ`、`BOOLEAN`、`UUID`、`JSONB`；
+无法解析时 MUST 返回 PostgreSQL 对应错误：日期时间为 `22007`，布尔为 `22P02`。
+
+#### Scenario: 插入日期字面量
+
+- **WHEN** 向 `DATE` 列执行 `INSERT INTO t (d) VALUES ('2020-01-01')`
+- **THEN** 插入成功，`d` 为 `2020-01-01`
+
+#### Scenario: 比较日期字面量
+
+- **WHEN** 执行 `SELECT id FROM t WHERE d = '2020-01-01'`
+- **THEN** 返回 `d` 等于该日期的行，不返回 `42804`
+
+#### Scenario: 非法字面量
+
+- **WHEN** 向 `DATE` 列插入 `'2020-13-01'`
+- **THEN** 返回 `22007`
+
+### Requirement: 声明类型与修饰符
+
+`CREATE TABLE` 与 `ALTER TABLE ADD COLUMN` MUST 保留 PostgreSQL 声明类型与 `typmod`：
+`SMALLINT`/`INTEGER`/`INT`/`INT4` 等整数别名映射到 `int2`/`int4`/`int8`，
+`REAL`/`DOUBLE PRECISION`/`FLOAT(p)` 映射到 `float4`/`float8`，
+`VARCHAR(n)`/`CHARACTER VARYING(n)` 映射到 `varchar` 且 `typmod = n + 4`，
+`CHAR(n)`/`CHARACTER(n)` 映射到 `bpchar` 且 `typmod = n + 4`（省略长度时按 `character(1)`），
+`NUMERIC(p,s)` 的 `typmod = ((p << 16) | s) + 4`，`TIMESTAMP(p)`/`TIME(p)` 的 `typmod = p`。
+存储 MUST 继续使用规范类型，MUST NOT 因声明类型改变行编码或键编码。
+
+#### Scenario: 长度修饰符被接受
+
+- **WHEN** 执行 `CREATE TABLE t (a VARCHAR(20), b CHAR(5), c NUMERIC(10,2))`
+- **THEN** 建表成功，三列分别记录 `varchar`/`bpchar`/`numeric` 与对应 typmod
+
+#### Scenario: 省略长度
+
+- **WHEN** 执行 `CREATE TABLE t (a VARCHAR, b CHAR)`
+- **THEN** `a` 的 typmod 为 `-1`，`b` 按 `character(1)` 记录 typmod `5`
+
+#### Scenario: 存储不受影响
+
+- **WHEN** 向 `INTEGER` 列写入 `9223372036854775807`
+- **THEN** 写入成功（存储仍是 8 字节规范类型），元数据仍显示 `integer`
+
+### Requirement: 常用标量函数
+
+服务器 SHALL 提供条件函数 `coalesce`/`greatest`/`least`、字符串函数（`length`、`octet_length`、
+`upper`、`lower`、`substr`、`replace`、`trim` 系列、`concat`、`left`、`right`、`strpos`、
+`repeat`、`reverse`、`lpad`、`rpad`）、数学函数（`abs`、`mod`、`sqrt`、`power`、`round`、
+`floor`、`ceil`、`trunc`）、时间函数（`now`、`current_timestamp`、`current_date`、
+`current_time`、`localtimestamp`）以及 `extract(field from value)`。
+字符串函数在 `NULL` 输入时 MUST 返回 `NULL`（`concat` MUST 跳过 `NULL`）；
+非文本参数 MUST 返回 `42804`；`sqrt` 负数 MUST 返回 `2201F`；除零 MUST 返回 `22012`。
+
+#### Scenario: COALESCE 与 NULL
+
+- **WHEN** 执行 `SELECT coalesce(NULL, NULL, 7)`
+- **THEN** 返回 `7`
+
+#### Scenario: 字符串与长度
+
+- **WHEN** 执行 `SELECT length('héllo'), octet_length('héllo')`
+- **THEN** 返回 `5` 与 `6`
+
+#### Scenario: 数值舍入
+
+- **WHEN** 执行 `SELECT round(2.5), round(-2.5), round(12.345, 2)`
+- **THEN** 返回 `3`、`-3`、`12.35`
+
+#### Scenario: extract
+
+- **WHEN** 执行 `SELECT extract(year from CAST('2021-03-04 05:06:07' AS TIMESTAMP))`
+- **THEN** 返回 `2021`
+
+#### Scenario: 错误码
+
+- **WHEN** 执行 `SELECT length(1)` 或 `SELECT sqrt(-1)`
+- **THEN** 分别返回 `42804` 与 `2201F`
+
+### Requirement: 运行期数组与集合返回函数
+
+服务器 SHALL 支持 `array[...]` 构造器与运行期数组类型（元素为 text/bigint/boolean），
+数组 MUST 以 PostgreSQL 文本格式（`{...}`）输出，且 MUST NOT 可存储为列类型。
+
+`unnest(array)` 与 `generate_subscripts(array, 1)` 出现在 `SELECT` 列表时 MUST 展开为多行；
+同一行有多个 SRF 时 MUST 按位置 zip，缺位补 `NULL`；输入空数组 MUST 产生 0 行；
+其他非 SRF 表达式 MUST 在每一条展开行上重复。
+
+#### Scenario: 展开数组
+
+- **WHEN** 执行 `SELECT unnest(ARRAY[1, 2, 3])`
+- **THEN** 返回三行 `1`、`2`、`3`
+
+#### Scenario: 与其他列组合
+
+- **WHEN** 执行 `SELECT id, unnest(ARRAY['x', 'y']) FROM t WHERE id = 1`
+- **THEN** 返回两行，`id` 都为 `1`
+
+#### Scenario: 空数组
+
+- **WHEN** 执行 `SELECT unnest(ARRAY[])`
+- **THEN** 返回 0 行
+
+#### Scenario: 数组类型
+
+- **WHEN** 对 `SELECT array_agg(name)` 执行 `Describe`
+- **THEN** 列类型为 `text[]`（OID `1009`）
+
+### Requirement: 数组聚合与量化比较
+
+`array_agg(expr [ORDER BY key [DESC]])` SHALL 返回数组并 MUST 忽略 `NULL` 元素，排序 MUST 在
+聚合内生效；`bool_and`/`bool_or` SHALL 忽略 `NULL`，全为 `NULL` 时返回 `NULL`。
+
+`expr op ANY (array)` 与 `expr op ALL (array)` MUST 按三值逻辑求值：任一为真（ANY）或任一为假
+（ALL）即可确定结果；否则若存在 `NULL` 元素返回 `NULL`，否则返回 `FALSE`/`TRUE`。
+
+#### Scenario: 聚合排序
+
+- **WHEN** 执行 `SELECT array_agg(name ORDER BY name DESC) FROM t`
+- **THEN** 返回按名称降序的数组字面量
+
+#### Scenario: ANY
+
+- **WHEN** 执行 `SELECT id FROM t WHERE id = ANY (ARRAY[1, 3])`
+- **THEN** 返回 `id` 为 1 或 3 的行
+
+#### Scenario: 布尔聚合
+
+- **WHEN** 执行 `SELECT bool_and(flag), bool_or(flag) FROM t`
+- **THEN** 分别返回所有值都为真、任一值为真
