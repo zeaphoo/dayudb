@@ -1191,3 +1191,73 @@ fn describe_reports_declared_types_without_executing() {
     send_sync(&mut stream);
     expect_kind(&mut stream, b'Z');
 }
+
+#[test]
+fn error_response_includes_detail_and_hint() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT); INSERT INTO t VALUES (1, 0)",
+    );
+    read_until_ready(&mut stream);
+
+    send_query(&mut stream, "INSERT INTO t VALUES (1, 5)");
+    let messages = read_until_ready(&mut stream);
+    let error = messages.iter().find(|(kind, _)| *kind == b'E').unwrap();
+    assert_eq!(error_field(&error.1, b'C'), "23505");
+    assert_eq!(error_field(&error.1, b'D'), "Key (id)=(1) already exists.");
+
+    send_query(&mut stream, "INSERT INTO t VALUES (2, TRUE)");
+    let messages = read_until_ready(&mut stream);
+    let error = messages.iter().find(|(kind, _)| *kind == b'E').unwrap();
+    assert_eq!(error_field(&error.1, b'C'), "42804");
+    assert_eq!(
+        error_field(&error.1, b'H'),
+        "You will need to rewrite or cast the expression."
+    );
+
+    send_query(&mut stream, "SET no_such_param = 1");
+    let messages = read_until_ready(&mut stream);
+    let error = messages.iter().find(|(kind, _)| *kind == b'E').unwrap();
+    assert_eq!(error_field(&error.1, b'C'), "42704");
+    assert!(error_field(&error.1, b'D').is_empty());
+    assert!(error_field(&error.1, b'H').is_empty());
+}
+
+#[test]
+fn foreign_key_violation_has_detail() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE parent (id BIGINT PRIMARY KEY); \
+         CREATE TABLE child (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES parent(id))",
+    );
+    read_until_ready(&mut stream);
+
+    send_query(&mut stream, "INSERT INTO child VALUES (1, 99)");
+    let messages = read_until_ready(&mut stream);
+    let error = messages.iter().find(|(kind, _)| *kind == b'E').unwrap();
+    assert_eq!(error_field(&error.1, b'C'), "23503");
+    let detail = error_field(&error.1, b'D');
+    assert!(detail.contains("Key (pid)=(99)"), "detail: {detail}");
+    assert!(detail.contains("parent"), "detail: {detail}");
+}
+
+#[test]
+fn syntax_error_position_is_character_based() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(&mut stream, "SELECT '中' FROM");
+    let messages = read_until_ready(&mut stream);
+    let error = messages.iter().find(|(kind, _)| *kind == b'E').unwrap();
+    assert_eq!(error_field(&error.1, b'C'), "42601");
+    assert_eq!(error_field(&error.1, b'P'), "16");
+}

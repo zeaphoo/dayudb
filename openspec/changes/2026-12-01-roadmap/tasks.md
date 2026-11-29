@@ -71,7 +71,7 @@
   - spec：`pgwire-protocol`、`catalog-compat`
   - DoD：驱动按声明类型构造参数/读取结果不再需要猜测
 
-- [ ] 1.5 协议错误字段（`error-fields`）
+- [x] 1.5 协议错误补 `DETAIL`/`HINT`/`POSITION`（`error-fields` → `2026-12-02-error-fields`，已归档）
   - 依赖：无
   - 范围：`Error::Sql` 增加 `detail`/`hint`；`POSITION` 接到词法/语法错误位置；
     为高频错误（类型不匹配、未知列、约束冲突、权限拒绝、不支持）补齐 `DETAIL`/`HINT`；

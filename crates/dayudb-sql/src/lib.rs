@@ -42,6 +42,8 @@ pub enum Error {
     Sql {
         sqlstate: String,
         message: String,
+        detail: Option<String>,
+        hint: Option<String>,
         position: Option<usize>,
     },
     #[error(transparent)]
@@ -60,7 +62,43 @@ impl Error {
         Error::Sql {
             sqlstate: state.into(),
             message: message.into(),
+            detail: None,
+            hint: None,
             position: None,
+        }
+    }
+
+    /// 附加强制性补充信息（`ErrorResponse.D`）。
+    #[must_use]
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        if let Error::Sql { detail: slot, .. } = &mut self {
+            *slot = Some(detail.into());
+        }
+        self
+    }
+
+    /// 附加修复建议（`ErrorResponse.H`）。
+    #[must_use]
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        if let Error::Sql { hint: slot, .. } = &mut self {
+            *slot = Some(hint.into());
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Error::Sql { detail, .. } => detail.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn hint(&self) -> Option<&str> {
+        match self {
+            Error::Sql { hint, .. } => hint.as_deref(),
+            _ => None,
         }
     }
 
@@ -69,6 +107,8 @@ impl Error {
         Error::Sql {
             sqlstate: state.into(),
             message: message.into(),
+            detail: None,
+            hint: None,
             position: Some(position),
         }
     }

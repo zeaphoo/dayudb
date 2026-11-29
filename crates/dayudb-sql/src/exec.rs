@@ -4998,16 +4998,41 @@ fn validate_row(table: &Table, values: &[Value]) -> Result<()> {
     for (index, column) in table.columns.iter().enumerate() {
         let is_pk = table.primary_key.iter().any(|name| name == &column.name);
         if (column.not_null || is_pk) && values[index].is_null() {
+            let row = values
+                .iter()
+                .map(|value| value.format())
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(Error::sql(
                 "23502",
                 format!(
                     "null value in column \"{}\" violates not-null constraint",
                     column.name
                 ),
-            ));
+            )
+            .with_detail(format!("Failing row contains ({row}).")));
         }
     }
     Ok(())
+}
+
+/// PostgreSQL 风格的键值详情：`(a, b)=(1, 2)`。
+fn primary_key_detail(table: &Table, values: &[Value]) -> String {
+    let columns = table.primary_key.clone();
+    let keys = columns
+        .iter()
+        .filter_map(|name| table.column(name).map(|(index, _)| values[index].clone()))
+        .collect::<Vec<_>>();
+    format!("Key {} already exists.", key_values(&columns, &keys))
+}
+
+fn key_values(columns: &[String], values: &[Value]) -> String {
+    let values = values
+        .iter()
+        .map(|value| value.format())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("({})=({values})", columns.join(", "))
 }
 
 fn check_unique_constraints(
@@ -5028,10 +5053,22 @@ fn check_unique_constraints(
                 .iter()
                 .all(|index| row[*index].compare(&values[*index]) == Some(Ordering::Equal))
             {
+                let columns = indices
+                    .iter()
+                    .map(|index| table.columns[*index].name.clone())
+                    .collect::<Vec<_>>();
+                let keys = indices
+                    .iter()
+                    .map(|index| values[*index].clone())
+                    .collect::<Vec<_>>();
                 return Err(Error::sql(
                     "23505",
                     format!("duplicate key value violates unique constraint \"{name}\""),
-                ));
+                )
+                .with_detail(format!(
+                    "Key {} already exists.",
+                    key_values(&columns, &keys)
+                )));
             }
         }
     }
@@ -5093,7 +5130,8 @@ fn coerce(value: Value, ty: ColumnType, column: &str) -> Result<Value> {
                     ty.name(),
                     value.type_name()
                 ),
-            ))
+            )
+            .with_hint("You will need to rewrite or cast the expression."))
         }
     };
     Ok(result)
@@ -5367,7 +5405,8 @@ fn insert(
                             "duplicate key value violates unique constraint \"{}_pkey\"",
                             table.name
                         ),
-                    ))
+                    )
+                    .with_detail(primary_key_detail(&table, &values)))
                 }
                 Some(OnConflict::Nothing { .. }) => continue,
                 Some(OnConflict::Update {
@@ -5682,7 +5721,8 @@ fn update(
                     "duplicate key value violates unique constraint \"{}_pkey\"",
                     table.name
                 ),
-            ));
+            )
+            .with_detail(primary_key_detail(&table, &values)));
         }
         let old_pk = extract_pk(&table, &key)?;
         check_unique_constraints(tx.as_read(), &table, &values, Some(&key))?;
@@ -6043,13 +6083,31 @@ fn check_unique_indexes(
                     continue;
                 }
             }
+            let columns = index
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>();
+            let keys = index
+                .columns
+                .iter()
+                .filter_map(|column| {
+                    table
+                        .column(&column.name)
+                        .map(|(index, _)| values[index].clone())
+                })
+                .collect::<Vec<_>>();
             return Err(Error::sql(
                 "23505",
                 format!(
                     "duplicate key value violates unique constraint \"{}\"",
                     index.name
                 ),
-            ));
+            )
+            .with_detail(format!(
+                "Key {} already exists.",
+                key_values(&columns, &keys)
+            )));
         }
     }
     Ok(())
@@ -8211,13 +8269,23 @@ fn check_outgoing_foreign_keys(
             .map(|index| values[*index].clone())
             .collect();
         if !parent_row_exists(tx, &resolved, &child_values)? {
+            let columns = resolved
+                .child_columns
+                .iter()
+                .map(|index| table.columns[*index].name.clone())
+                .collect::<Vec<_>>();
             return Err(Error::sql(
                 "23503",
                 format!(
                     "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
                     table.name, fk.name
                 ),
-            ));
+            )
+            .with_detail(format!(
+                "Key {} is not present in table \"{}\".",
+                key_values(&columns, &child_values),
+                resolved.parent.name
+            )));
         }
     }
     Ok(())
@@ -8320,13 +8388,23 @@ fn enforce_parent_change(
                     ParentChange::Delete => "delete",
                     ParentChange::Update { .. } => "update",
                 };
+                let columns = resolved
+                    .child_columns
+                    .iter()
+                    .map(|index| child.columns[*index].name.clone())
+                    .collect::<Vec<_>>();
                 return Err(Error::sql(
                     "23503",
                     format!(
                         "{operation} on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
                         parent.name, fk.name, child.name
                     ),
-                ));
+                )
+                .with_detail(format!(
+                    "Key {} is still referenced from table \"{}\".",
+                    key_values(&columns, &old_ref),
+                    child.name
+                )));
             }
             let deleting = matches!(change, ParentChange::Delete);
             for (key, row) in matched {
@@ -8459,7 +8537,8 @@ fn update_child_row(
                 "duplicate key value violates unique constraint \"{}_pkey\"",
                 table.name
             ),
-        ));
+        )
+        .with_detail(primary_key_detail(table, &new_row)));
     }
     let old_pk = extract_pk(table, key)?;
     check_unique_constraints(tx.as_read(), table, &new_row, Some(key))?;

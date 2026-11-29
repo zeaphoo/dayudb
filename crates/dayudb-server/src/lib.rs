@@ -337,7 +337,7 @@ fn serve_connection_io(
         // 扩展查询周期在第一个解析/执行动作上建立隐式事务；已有事务时为空操作。
         if matches!(kind, b'P' | b'E') {
             if let Err(error) = session.begin_implicit() {
-                fail_sql(&writer, &mut extended_error, error)?;
+                fail_sql(&writer, &mut extended_error, error, None)?;
                 continue;
             }
         }
@@ -353,12 +353,7 @@ fn serve_connection_io(
                     writer.message(b'I', &[])?;
                 } else {
                     if let Err(error) = session.begin_implicit() {
-                        write_error(
-                            &writer,
-                            error.sqlstate(),
-                            &error.to_string(),
-                            error.position(),
-                        )?;
+                        write_error(&writer, &ErrorInfo::from_sql(&error), Some(&sql))?;
                         write_ready(&writer, session.transaction_status())?;
                         continue;
                     }
@@ -369,9 +364,8 @@ fn serve_connection_io(
                             if let Err(error) = session.begin_implicit() {
                                 write_error(
                                     &writer,
-                                    error.sqlstate(),
-                                    &error.to_string(),
-                                    error.position(),
+                                    &ErrorInfo::from_sql(&error),
+                                    Some(&statement),
                                 )?;
                                 failed = true;
                                 break;
@@ -398,7 +392,11 @@ fn serve_connection_io(
                             match handle_copy(&mut reader, &writer, &mut session, &copy) {
                                 Ok(()) => {}
                                 Err(CopyError::Protocol(error)) => {
-                                    write_error(&writer, &error.sqlstate, &error.message, None)?;
+                                    write_error(
+                                        &writer,
+                                        &ErrorInfo::from_protocol(&error),
+                                        Some(&statement),
+                                    )?;
                                     failed = true;
                                 }
                                 Err(CopyError::Io(error)) => return Err(error),
@@ -410,9 +408,8 @@ fn serve_connection_io(
                             Err(error) => {
                                 write_error(
                                     &writer,
-                                    error.sqlstate(),
-                                    &error.to_string(),
-                                    error.position(),
+                                    &ErrorInfo::from_sql(&error),
+                                    Some(&statement),
                                 )?;
                                 failed = true;
                                 break;
@@ -422,12 +419,7 @@ fn serve_connection_io(
                     if failed {
                         session.rollback_implicit();
                     } else if let Err(error) = session.commit_implicit() {
-                        write_error(
-                            &writer,
-                            error.sqlstate(),
-                            &error.to_string(),
-                            error.position(),
-                        )?;
+                        write_error(&writer, &ErrorInfo::from_sql(&error), Some(&sql))?;
                     }
                     // 事务结束（COMMIT/ROLLBACK 或隐式提交）时销毁 portal。
                     if !session.in_transaction() {
@@ -492,7 +484,9 @@ fn serve_connection_io(
                                 write_row_description(&writer, &columns, &[])?;
                             }
                             Ok(None) => writer.message(b'n', &[])?,
-                            Err(error) => fail_sql(&writer, &mut extended_error, error)?,
+                            Err(error) => {
+                                fail_sql(&writer, &mut extended_error, error, Some(&statement.sql))?
+                            }
                         }
                     } else if target == b'P' {
                         let Some(portal) = portals.get_mut(&name) else {
@@ -523,7 +517,9 @@ fn serve_connection_io(
                             Ok(None) => {
                                 writer.message(b'n', &[])?;
                             }
-                            Err(error) => fail_sql(&writer, &mut extended_error, error)?,
+                            Err(error) => {
+                                fail_sql(&writer, &mut extended_error, error, Some(&statement.sql))?
+                            }
                         }
                     } else {
                         let error = ProtocolError::new("08P01", "invalid Describe target");
@@ -562,12 +558,7 @@ fn serve_connection_io(
             },
             b'S' => {
                 if let Err(error) = session.commit_implicit() {
-                    write_error(
-                        &writer,
-                        error.sqlstate(),
-                        &error.to_string(),
-                        error.position(),
-                    )?;
+                    write_error(&writer, &ErrorInfo::from_sql(&error), None)?;
                 }
                 // 隐式事务在 Sync 结束；portal 随之销毁（显式事务内保留）。
                 if !session.in_transaction() {
@@ -605,7 +596,7 @@ fn serve_connection_io(
 }
 
 fn fail(writer: &WireWriter, extended_error: &mut bool, error: &ProtocolError) -> io::Result<()> {
-    write_error(writer, &error.sqlstate, &error.message, None)?;
+    write_error(writer, &ErrorInfo::from_protocol(error), None)?;
     *extended_error = true;
     Ok(())
 }
@@ -614,13 +605,9 @@ fn fail_sql(
     writer: &WireWriter,
     extended_error: &mut bool,
     error: dayudb::Error,
+    sql: Option<&str>,
 ) -> io::Result<()> {
-    write_error(
-        writer,
-        error.sqlstate(),
-        &error.to_string(),
-        error.position(),
-    )?;
+    write_error(writer, &ErrorInfo::from_sql(&error), sql)?;
     *extended_error = true;
     Ok(())
 }
@@ -648,7 +635,7 @@ fn execute_portal(
                 return Ok(());
             }
             Ok(None) => {}
-            Err(error) => return fail_sql(writer, extended_error, error),
+            Err(error) => return fail_sql(writer, extended_error, error, Some(&statement.sql)),
         }
     }
     if portal.stream.is_some() {
@@ -666,7 +653,7 @@ fn execute_portal(
                     position: 0,
                 });
             }
-            Err(error) => return fail_sql(writer, extended_error, error),
+            Err(error) => return fail_sql(writer, extended_error, error, Some(&statement.sql)),
         }
     }
 
@@ -723,8 +710,9 @@ fn stream_portal_step(
             return Ok(());
         }
         Err(error) => {
+            let sql = state.sql.clone();
             portal.stream = Some(state);
-            return fail_sql(writer, extended_error, error);
+            return fail_sql(writer, extended_error, error, Some(&sql));
         }
     };
     if let Err(error) = validate_result_formats(&portal.result_formats, batch.columns.len()) {
@@ -1793,24 +1781,67 @@ fn write_ready(writer: &WireWriter, status: u8) -> io::Result<()> {
     writer.message(b'Z', &[status])
 }
 
-fn write_error(
-    writer: &WireWriter,
-    sqlstate: &str,
-    message: &str,
+struct ErrorInfo {
+    sqlstate: String,
+    message: String,
+    detail: Option<String>,
+    hint: Option<String>,
     position: Option<usize>,
-) -> io::Result<()> {
+}
+
+impl ErrorInfo {
+    fn from_sql(error: &dayudb::Error) -> Self {
+        Self {
+            sqlstate: error.sqlstate().to_string(),
+            message: error.to_string(),
+            detail: error.detail().map(str::to_string),
+            hint: error.hint().map(str::to_string),
+            position: error.position(),
+        }
+    }
+
+    fn from_protocol(error: &ProtocolError) -> Self {
+        Self {
+            sqlstate: error.sqlstate.clone(),
+            message: error.message.clone(),
+            detail: None,
+            hint: None,
+            position: None,
+        }
+    }
+}
+
+/// `ErrorResponse.P` 是 1-based 字符位置；解析器给的是字节偏移。
+fn char_position(sql: Option<&str>, byte: usize) -> usize {
+    sql.and_then(|sql| sql.get(..byte))
+        .map_or(byte + 1, |prefix| prefix.chars().count() + 1)
+}
+
+fn write_error(writer: &WireWriter, info: &ErrorInfo, sql: Option<&str>) -> io::Result<()> {
     let mut payload = Vec::new();
-    payload.push(b'S');
-    payload.extend_from_slice(b"ERROR\0");
-    payload.push(b'C');
-    payload.extend_from_slice(sqlstate.as_bytes());
-    payload.push(0);
-    payload.push(b'M');
-    payload.extend_from_slice(message.as_bytes());
-    payload.push(0);
-    if let Some(position) = position {
+    for (tag, value) in [
+        (b'S', "ERROR"),
+        (b'V', "ERROR"),
+        (b'C', info.sqlstate.as_str()),
+        (b'M', info.message.as_str()),
+    ] {
+        payload.push(tag);
+        payload.extend_from_slice(value.as_bytes());
+        payload.push(0);
+    }
+    if let Some(detail) = &info.detail {
+        payload.push(b'D');
+        payload.extend_from_slice(detail.as_bytes());
+        payload.push(0);
+    }
+    if let Some(hint) = &info.hint {
+        payload.push(b'H');
+        payload.extend_from_slice(hint.as_bytes());
+        payload.push(0);
+    }
+    if let Some(position) = info.position {
         payload.push(b'P');
-        payload.extend_from_slice(position.to_string().as_bytes());
+        payload.extend_from_slice(char_position(sql, position).to_string().as_bytes());
         payload.push(0);
     }
     payload.push(0);

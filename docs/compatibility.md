@@ -137,6 +137,21 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 - `SET search_path` 只接受 `main`/`public`（1.1 的白名单），二者等价，因此当前没有
   schema 优先级差异。
 
+### 4.4 错误字段
+
+`ErrorResponse` 发送 `S`/`V`/`C`/`M`，并在可用时发送 `D`（detail）、`H`（hint）、
+`P`（1-based 字符位置，不是字节偏移）。
+
+| 错误 | 字段 |
+| --- | --- |
+| `23505` 唯一/主键冲突 | `D: Key (col, ...)=(value, ...) already exists.` |
+| `23503` 外键冲突 | `D: Key (...) is not present in table "parent".` / `is still referenced from table "child".` |
+| `23502` 非空冲突 | `D: Failing row contains (...).` |
+| `42804` 类型不匹配 | `H: You will need to rewrite or cast the expression.` |
+| 词法/语法错误 | `P`：多字节语句下按字符计数 |
+
+没有补充信息的错误不会发送空的 `D`/`H`。`S`/`V` 目前都是 `ERROR`。
+
 ## 5. L3：目录与元数据
 
 提供只读 `pg_catalog` 视图（`catalog_views.rs` 按查询投影，**不是**真系统目录）：
