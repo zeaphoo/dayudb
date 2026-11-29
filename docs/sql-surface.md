@@ -29,6 +29,7 @@
 | | `GENERATED { ALWAYS \| BY DEFAULT } AS IDENTITY [(START WITH n INCREMENT BY n)]` | ✅ | 其他序列选项 `0A000`；`ALTER COLUMN ... ADD GENERATED` 未实现 |
 | 数据 | `INSERT ... OVERRIDING SYSTEM/USER VALUE` | ✅ | 仅对 identity 列有意义 |
 | 索引 | `CREATE [UNIQUE] INDEX`（复合、`ASC`/`DESC`） | ✅ | |
+| | `CREATE INDEX ... WHERE <predicate>` | ✅ | 部分索引；谓词随元数据保存；`pg_index.indpred` 可查 |
 | | `DROP INDEX` | ✅ | |
 | 数据 | `INSERT ... VALUES` | ✅ | |
 | | `INSERT ... SELECT` | ✅ | 源查询先物化；列数不匹配 `42601`；`ON CONFLICT`/`RETURNING` 可用 |

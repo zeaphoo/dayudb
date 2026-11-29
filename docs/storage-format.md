@@ -132,7 +132,7 @@ u16 check_count
 ```
 
 version=1（M0）仍可解码：列 flags 的 bit1 表示单列 UNIQUE，会转换为 `{table}_{column}_key`。
-索引元数据为 `INDEX_TYPE=3, version=1`。
+索引元数据（v2 起含部分索引谓词）为 `INDEX_TYPE=3, version=1`。
 
 ## M2 增量
 

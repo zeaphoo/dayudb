@@ -183,7 +183,7 @@
   - spec：`relational-queries`
   - DoD：ORM `SELECT t.*` 生成的 SQL 可执行
 
-- [ ] 2.6 部分索引（`partial-index`）
+- [x] 2.6 部分索引（`partial-index` → `2026-12-02-partial-index`，已归档）
   - 依赖：1.2
   - 范围：`CREATE [UNIQUE] INDEX ... WHERE pred`；元数据 v10 增加谓词文本与依赖列
     （向后兼容解码 v9）；写入维护——不满足谓词的行不建条目，更新跨谓词边界时增删；

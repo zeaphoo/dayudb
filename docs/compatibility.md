@@ -181,6 +181,9 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 这两份文件由实测产生，改动 SQL 能力时**必须同步更新**，否则视为文档缺陷。
 
+部分索引（`CREATE INDEX ... WHERE`）已支持：写入/唯一约束/查询规划都按谓词过滤，
+`pg_index.indpred` 可查；索引元数据版本 2 向后兼容 v1。
+
 `SELECT t.*` / `RETURNING t.*` 已支持（按别名或表名展开，未知限定符 `42P01`）。
 
 `BETWEEN`/`NOT BETWEEN`/`BETWEEN SYMMETRIC`、`ILIKE`/`NOT ILIKE`、`||` 已支持；

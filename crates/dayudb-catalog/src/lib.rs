@@ -704,6 +704,8 @@ pub struct Index {
     pub table: String,
     pub columns: Vec<IndexColumn>,
     pub unique: bool,
+    /// 部分索引的谓词文本（`CREATE INDEX ... WHERE ...`）。
+    pub predicate: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2533,13 +2535,19 @@ fn encode_index(index: &Index) -> Vec<u8> {
         push_str(&mut payload, &column.name);
         payload.push(u8::from(column.desc));
     }
-    encode_revisioned(INDEX_TYPE, 1, &payload)
+    match &index.predicate {
+        Some(predicate) => {
+            payload.push(1);
+            push_str(&mut payload, predicate);
+        }
+        None => payload.push(0),
+    }
+    encode_revisioned(INDEX_TYPE, 2, &payload)
 }
 
 fn decode_index(bytes: &[u8]) -> Result<Index> {
-    let payload = decode_revisioned_version(bytes, INDEX_TYPE, 1)
-        .map_err(|error| Error::Corrupted(error.to_string()))?
-        .1;
+    let (version, payload) = decode_revisioned_version(bytes, INDEX_TYPE, 2)
+        .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let name = cursor.string()?;
     let table = cursor.string()?;
@@ -2552,11 +2560,17 @@ fn decode_index(bytes: &[u8]) -> Result<Index> {
             desc: cursor.u8()? != 0,
         });
     }
+    let predicate = if version >= 2 && cursor.u8()? != 0 {
+        Some(cursor.string()?)
+    } else {
+        None
+    };
     Ok(Index {
         name,
         table,
         columns,
         unique,
+        predicate,
     })
 }
 
@@ -2747,6 +2761,7 @@ mod tests {
         let engine = MemoryEngine::new();
         let mut tx = engine.begin_write().unwrap();
         let index = Index {
+            predicate: None,
             name: "idx".into(),
             table: "users".into(),
             columns: vec![

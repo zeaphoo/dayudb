@@ -43,6 +43,7 @@ pub(crate) struct VirtualIndex {
     pub column_numbers: Vec<i64>,
     pub unique: bool,
     pub primary: bool,
+    pub predicate: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -569,6 +570,7 @@ pub(crate) fn virtual_indexes(rt: &dyn ReadTransaction) -> Result<Vec<VirtualInd
             column_numbers,
             unique: index.unique,
             primary: false,
+            predicate: index.predicate,
         });
     }
     for table in catalog::list_tables(rt)? {
@@ -586,6 +588,7 @@ pub(crate) fn virtual_indexes(rt: &dyn ReadTransaction) -> Result<Vec<VirtualInd
                 column_numbers,
                 unique: true,
                 primary: true,
+                predicate: None,
             });
         }
         for constraint in &table.unique_constraints {
@@ -601,6 +604,7 @@ pub(crate) fn virtual_indexes(rt: &dyn ReadTransaction) -> Result<Vec<VirtualInd
                 column_numbers,
                 unique: true,
                 primary: false,
+                predicate: None,
             });
         }
     }
@@ -767,7 +771,7 @@ fn pg_index(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
                 text("0"),
                 text("0"),
                 Value::Null,
-                Value::Null,
+                index.predicate.as_deref().map_or(Value::Null, text),
             ]
         })
         .collect();

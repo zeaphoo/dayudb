@@ -142,6 +142,8 @@ pub enum Statement {
         columns: Vec<IndexColumnDef>,
         unique: bool,
         if_not_exists: bool,
+        /// `CREATE INDEX ... WHERE <predicate>`
+        predicate: Option<String>,
     },
     DropIndex {
         name: String,

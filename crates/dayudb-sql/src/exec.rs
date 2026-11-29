@@ -4558,7 +4558,17 @@ pub(crate) fn execute_mutation(
             columns,
             unique,
             if_not_exists,
-        } => create_index(tx, ctx, name, &table, columns, unique, if_not_exists),
+            predicate,
+        } => create_index(
+            tx,
+            ctx,
+            name,
+            &table,
+            columns,
+            unique,
+            if_not_exists,
+            predicate,
+        ),
         Statement::DropIndex { name, if_exists } => drop_index(tx, ctx, &name, if_exists),
         Statement::CreateView {
             name,
@@ -5687,7 +5697,7 @@ fn insert(
             let bytes = tx.get(&key)?.expect("checked above");
             Some((key.clone(), decode_stored_row(&table, &bytes)?))
         } else {
-            find_unique_conflict(tx.as_read(), &table, &indexes, &values)?
+            find_unique_conflict(tx.as_read(), ctx, &table, &indexes, &values)?
         };
         if let Some((existing_key, existing_row)) = conflict {
             match on_conflict {
@@ -5851,10 +5861,17 @@ fn insert(
             continue;
         }
         check_unique_constraints(tx.as_read(), &table, &values, None)?;
-        check_unique_indexes(tx.as_read(), &indexes, &table, &values, None)?;
+        check_unique_indexes(tx.as_read(), ctx, &indexes, &table, &values, None)?;
         check_outgoing_foreign_keys(tx.as_read(), &table, &values)?;
         tx.set(&key, &encode_stored_row(&values))?;
-        write_index_entries(tx, &indexes, &table, &values, &extract_pk(&table, &key)?)?;
+        write_index_entries(
+            tx,
+            ctx,
+            &indexes,
+            &table,
+            &values,
+            &extract_pk(&table, &key)?,
+        )?;
         fire_triggers(
             tx,
             ctx,
@@ -6044,6 +6061,7 @@ fn update(
         check_unique_constraints(tx.as_read(), &table, &values, Some(&key))?;
         check_unique_indexes(
             tx.as_read(),
+            ctx,
             &indexes,
             &table,
             &values,
@@ -6052,13 +6070,13 @@ fn update(
 
         check_outgoing_foreign_keys(tx.as_read(), &table, &values)?;
 
-        delete_index_entries(tx, &indexes, &table, &row, &old_pk)?;
+        delete_index_entries(tx, ctx, &indexes, &table, &row, &old_pk)?;
         if new_key != key {
             tx.delete(&key)?;
         }
         let new_pk = extract_pk(&table, &new_key)?;
         tx.set(&new_key, &encode_stored_row(&values))?;
-        write_index_entries(tx, &indexes, &table, &values, &new_pk)?;
+        write_index_entries(tx, ctx, &indexes, &table, &values, &new_pk)?;
         enforce_parent_change(
             tx,
             ctx,
@@ -6159,7 +6177,7 @@ fn delete(
         tx.lock(&key, true)?;
         enforce_parent_change(tx, ctx, &table, &row, &ParentChange::Delete, 0, params)?;
         let pk = extract_pk(&table, &key)?;
-        delete_index_entries(tx, &indexes, &table, &row, &pk)?;
+        delete_index_entries(tx, ctx, &indexes, &table, &row, &pk)?;
         tx.delete(&key)?;
         fire_triggers(
             tx,
@@ -6283,6 +6301,7 @@ fn push_returning(
 /// 查找与 `values` 冲突的唯一约束/唯一索引行（不含主键，主键由调用方先行判断）。
 fn find_unique_conflict(
     tx: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
     table: &Table,
     indexes: &[Index],
     values: &[Value],
@@ -6301,7 +6320,9 @@ fn find_unique_conflict(
         }
     }
     for index in indexes.iter().filter(|index| index.unique) {
-        if values_contain_null(index, values, table)? {
+        if values_contain_null(index, values, table)?
+            || !index_predicate_allows(index, table, values, ctx)?
+        {
             continue;
         }
         let encoded = encode_index_values(index, table, values)?;
@@ -6354,14 +6375,38 @@ fn values_contain_null(index: &Index, row: &[Value], table: &Table) -> Result<bo
     Ok(false)
 }
 
+/// 部分索引：谓词为假的行不写索引项。
+fn index_predicate_allows(
+    index: &Index,
+    table: &Table,
+    row: &[Value],
+    ctx: &mut ExecContext,
+) -> Result<bool> {
+    let Some(text) = &index.predicate else {
+        return Ok(true);
+    };
+    let expression = crate::parser::parse_expression(text)?;
+    let columns = table_column_meta(table, None);
+    let env = Env {
+        columns: &columns,
+        row,
+        outer: None,
+    };
+    Ok(eval(&expression, &env, ctx, &[])?.truth() == Some(true))
+}
+
 fn write_index_entries(
     tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
     indexes: &[Index],
     table: &Table,
     values: &[Value],
     pk: &[u8],
 ) -> Result<()> {
     for index in indexes {
+        if !index_predicate_allows(index, table, values, ctx)? {
+            continue;
+        }
         let encoded = encode_index_values(index, table, values)?;
         tx.set(&catalog::index_entry_key(&index.name, &encoded, pk), pk)?;
     }
@@ -6370,12 +6415,16 @@ fn write_index_entries(
 
 fn delete_index_entries(
     tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
     indexes: &[Index],
     table: &Table,
     values: &[Value],
     pk: &[u8],
 ) -> Result<()> {
     for index in indexes {
+        if !index_predicate_allows(index, table, values, ctx)? {
+            continue;
+        }
         let encoded = encode_index_values(index, table, values)?;
         tx.delete(&catalog::index_entry_key(&index.name, &encoded, pk))?;
     }
@@ -6407,13 +6456,16 @@ fn first_index_entry(
 
 fn check_unique_indexes(
     tx: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
     indexes: &[Index],
     table: &Table,
     values: &[Value],
     skip: Option<(&[u8], &[u8])>,
 ) -> Result<()> {
     for index in indexes.iter().filter(|index| index.unique) {
-        if values_contain_null(index, values, table)? {
+        if values_contain_null(index, values, table)?
+            || !index_predicate_allows(index, table, values, ctx)?
+        {
             continue;
         }
         let encoded = encode_index_values(index, table, values)?;
@@ -6453,14 +6505,16 @@ fn check_unique_indexes(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_index(
     tx: &mut dyn WriteTransaction,
-    ctx: &ExecContext,
+    ctx: &mut ExecContext,
     name: String,
     table_name: &str,
     columns: Vec<IndexColumnDef>,
     unique: bool,
     if_not_exists: bool,
+    predicate: Option<String>,
 ) -> Result<QueryResult> {
     if catalog::get_index(tx.as_read(), &name)?.is_some() {
         if if_not_exists {
@@ -6494,9 +6548,16 @@ fn create_index(
         table: table_name.to_string(),
         columns: index_columns,
         unique,
+        predicate: predicate.clone(),
     };
+    if let Some(text) = &predicate {
+        crate::parser::parse_expression(text)?;
+    }
     tx.lock(&table_lock_key(table_name), true)?;
     for (key, row) in scan_rows(tx.as_read(), &table)? {
+        if !index_predicate_allows(&index, &table, &row, ctx)? {
+            continue;
+        }
         let encoded = encode_index_values(&index, &table, &row)?;
         let pk = extract_pk(&table, &key)?;
         if unique && !values_contain_null(&index, &row, &table)? {
@@ -8849,7 +8910,7 @@ fn delete_child_row(
     )?;
     let indexes = catalog::list_indexes(tx.as_read(), Some(&table.name))?;
     let pk = extract_pk(table, key)?;
-    delete_index_entries(tx, &indexes, table, row, &pk)?;
+    delete_index_entries(tx, ctx, &indexes, table, row, &pk)?;
     tx.delete(key)?;
     Ok(())
 }
@@ -8886,19 +8947,20 @@ fn update_child_row(
     check_unique_constraints(tx.as_read(), table, &new_row, Some(key))?;
     check_unique_indexes(
         tx.as_read(),
+        ctx,
         &indexes,
         table,
         &new_row,
         Some((key, &old_pk)),
     )?;
     tx.lock(&new_key, true)?;
-    delete_index_entries(tx, &indexes, table, old_row, &old_pk)?;
+    delete_index_entries(tx, ctx, &indexes, table, old_row, &old_pk)?;
     if new_key != key {
         tx.delete(key)?;
     }
     let new_pk = extract_pk(table, &new_key)?;
     tx.set(&new_key, &encode_stored_row(&new_row))?;
-    write_index_entries(tx, &indexes, table, &new_row, &new_pk)?;
+    write_index_entries(tx, ctx, &indexes, table, &new_row, &new_pk)?;
     enforce_parent_change(
         tx,
         ctx,
@@ -9522,6 +9584,7 @@ fn add_unique_constraint(
     }
 
     let probe = Index {
+        predicate: None,
         name: String::new(),
         table: table.name.clone(),
         columns: columns
@@ -10210,7 +10273,8 @@ fn estimate_access(
         estimate_selectivity(filter, table, stats.as_ref(), params)
     });
     let matched = (row_count * selectivity).max(1.0).min(row_count);
-    let seq_cost = estimate_seq_cost(table, stats.as_ref(), matched);
+    // 顺序扫描要读整表：页数用表行数，CPU 成本也按全部行计。
+    let seq_cost = estimate_seq_cost(table, stats.as_ref(), row_count);
     let mut best = AccessPlan {
         path: AccessPath::Seq,
         rows: matched,
@@ -10242,6 +10306,18 @@ fn index_supports_predicate(index: &Index, filter: Option<&Expr>, params: &[Valu
     let Some(filter) = filter else {
         return false;
     };
+    if let Some(predicate_text) = &index.predicate {
+        let Ok(predicate) = crate::parser::parse_expression(predicate_text) else {
+            return false;
+        };
+        let expected = format!("{predicate:?}");
+        if !conjuncts(filter)
+            .iter()
+            .any(|expr| format!("{expr:?}") == expected)
+        {
+            return false;
+        }
+    }
     let Some(first) = index.columns.first() else {
         return false;
     };

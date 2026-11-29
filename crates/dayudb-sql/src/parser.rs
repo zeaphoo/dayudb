@@ -1883,12 +1883,18 @@ impl Parser<'_> {
             }
         }
         self.expect_symbol(")")?;
+        let predicate = if self.eat_word("where") {
+            Some(self.parse_expression_text()?)
+        } else {
+            None
+        };
         Ok(Statement::CreateIndex {
             name,
             table,
             columns,
             unique,
             if_not_exists,
+            predicate,
         })
     }
 
