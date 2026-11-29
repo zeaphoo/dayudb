@@ -464,6 +464,10 @@ pub enum AlterTableAction {
         name: Option<String>,
         expression: String,
     },
+    AlterColumnType {
+        column: String,
+        target: CastType,
+    },
     AddForeignKey(ForeignDef),
     DropConstraint {
         name: String,

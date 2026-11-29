@@ -1688,7 +1688,30 @@ impl Parser<'_> {
         if self.eat_word("alter") {
             self.eat_word("column");
             let column = self.ident()?;
+            if self.eat_word("type") {
+                let target = self.cast_type()?;
+                if self.eat_word("using") {
+                    return Err(Error::at(
+                        "0A000",
+                        "ALTER COLUMN ... TYPE ... USING is not supported",
+                        self.pos(),
+                    ));
+                }
+                return Ok(AlterTableAction::AlterColumnType { column, target });
+            }
             if self.eat_word("set") {
+                if self.eat_word("data") {
+                    self.expect_word("type")?;
+                    let target = self.cast_type()?;
+                    if self.eat_word("using") {
+                        return Err(Error::at(
+                            "0A000",
+                            "ALTER COLUMN ... TYPE ... USING is not supported",
+                            self.pos(),
+                        ));
+                    }
+                    return Ok(AlterTableAction::AlterColumnType { column, target });
+                }
                 if self.eat_word("default") {
                     let default = self.parse_expression_text()?;
                     return Ok(AlterTableAction::SetDefault {

@@ -181,6 +181,9 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 这两份文件由实测产生，改动 SQL 能力时**必须同步更新**，否则视为文档缺陷。
 
+`ALTER TABLE ... ALTER COLUMN ... TYPE` 已支持（重写行 + 重建索引；主键列与 `USING` → `0A000`，
+生成列不重算、统计信息不自动重建）。
+
 `SELECT ... FOR UPDATE [OF t] [NOWAIT|SKIP LOCKED]` 与 `LOCK TABLE ... IN <mode> MODE [NOWAIT]`
 已支持；表锁的 8 种模式简化为共享/排他两类兼容矩阵，`NOWAIT` 冲突返回 `55P03`。
 `ORDER BY` 后的 `SKIP LOCKED` 会先取全量、跳过已锁行、再截断到 `LIMIT`。

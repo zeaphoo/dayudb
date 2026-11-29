@@ -218,7 +218,7 @@
   - spec：`transaction-isolation`
   - DoD：迁移脚本中的 `LOCK TABLE` 不再 `42601`
 
-- [ ] 2.9 `ALTER COLUMN ... TYPE`（`alter-column-type`）
+- [x] 2.9 `ALTER COLUMN ... TYPE`（`alter-column-type` → `2026-12-02-alter-column-type`，已归档）
   - 依赖：1.3
   - 范围：同族/显式转换的 `ALTER TABLE t ALTER COLUMN c TYPE newtype`；重写数据 + 重建
     相关索引 + 更新 `declared_type`/`type_modifier`；单事务内失败整体回滚；

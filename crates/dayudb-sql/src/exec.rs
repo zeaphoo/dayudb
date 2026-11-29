@@ -9111,6 +9111,9 @@ fn alter_table_action(
         AlterTableAction::AddCheck { name, expression } => {
             add_check_constraint(tx, ctx, table, name, expression, params)
         }
+        AlterTableAction::AlterColumnType { column, target } => {
+            alter_column_type(tx, ctx, table, &column, &target, params)
+        }
         AlterTableAction::AddForeignKey(def) => add_foreign_key(tx, ctx, table, def),
         AlterTableAction::DropConstraint {
             name,
@@ -9137,6 +9140,60 @@ fn alter_table_action(
             Ok(QueryResult::empty())
         }
     }
+}
+
+/// `ALTER TABLE ... ALTER COLUMN ... TYPE`：重写行、重建索引。
+fn alter_column_type(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    mut table: Table,
+    column: &str,
+    target: &crate::ast::CastType,
+    params: &[Value],
+) -> Result<QueryResult> {
+    if table.primary_key.iter().any(|name| name == column) {
+        return Err(Error::sql(
+            "0A000",
+            "changing the type of a primary key column is not supported",
+        ));
+    }
+    let (position, _) = table
+        .column(column)
+        .ok_or_else(|| Error::sql("42703", format!("column \"{column}\" does not exist")))?;
+
+    table.columns[position].ty = target.ty;
+    table.columns[position].declared_type = target.declared.clone();
+    table.columns[position].type_modifier = target.modifier;
+
+    let keys: Vec<Vec<u8>> = tx
+        .scan_prefix(&catalog::row_prefix(&table.name))?
+        .map(|item| item.map(|(key, _)| key))
+        .collect::<std::result::Result<_, _>>()?;
+    let checks = load_checks(&table)?;
+    for key in &keys {
+        let Some(bytes) = tx.get(key)? else {
+            continue;
+        };
+        let mut row = decode_stored_row(&table, &bytes)?;
+        // ALTER TYPE 不截断：超长要按声明约束报 22001（与 PG 一致）。
+        let value = cast(row[position].clone(), target.ty)?;
+        row[position] = enforce_declared_write(value, &target.declared, target.modifier)?;
+        validate_row(&table, &row)?;
+        evaluate_checks(&table, &checks, &row, ctx, params)?;
+        tx.set(key, &encode_stored_row(&row))?;
+    }
+
+    let indexes = catalog::list_indexes(tx.as_read(), Some(&table.name))?;
+    for index in &indexes {
+        delete_all_index_entries(tx, &index.name)?;
+    }
+    for (key, row) in scan_rows(tx.as_read(), &table)? {
+        let pk = extract_pk(&table, &key)?;
+        check_unique_indexes(tx.as_read(), ctx, &indexes, &table, &row, Some((&key, &pk)))?;
+        write_index_entries(tx, ctx, &indexes, &table, &row, &pk)?;
+    }
+    catalog::put_table(tx, &table)?;
+    Ok(QueryResult::empty())
 }
 
 fn rename_table(

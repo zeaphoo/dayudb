@@ -24,7 +24,8 @@
 | | `ALTER TABLE ADD CONSTRAINT`（`UNIQUE`/`CHECK`/`FOREIGN KEY`） | ✅ | |
 | | `ALTER TABLE DROP CONSTRAINT` | ✅ | |
 | | `ALTER TABLE OWNER TO` | ✅ | |
-| | `ALTER TABLE ... TYPE` / 增删主键 | ❌ `0A000` | |
+| | `ALTER TABLE ... ALTER COLUMN ... [SET DATA] TYPE` | ✅ | 重写行 + 重建索引；主键列/`USING` → `0A000` |
+| | 增删主键 | ❌ `0A000` | |
 | | `SMALLSERIAL` / `SERIAL` / `BIGSERIAL` | ✅ | 建表时创建 `<table>_<column>_seq`，`DROP TABLE/COLUMN` 级联删除 |
 | | `GENERATED { ALWAYS \| BY DEFAULT } AS IDENTITY [(START WITH n INCREMENT BY n)]` | ✅ | 其他序列选项 `0A000`；`ALTER COLUMN ... ADD GENERATED` 未实现 |
 | 数据 | `INSERT ... OVERRIDING SYSTEM/USER VALUE` | ✅ | 仅对 identity 列有意义 |
