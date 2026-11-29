@@ -104,6 +104,11 @@ pub trait WriteTransaction: ReadTransaction {
         Ok(())
     }
 
+    /// 非阻塞行/键级锁；被其他事务持有时返回 `false`。
+    fn try_lock(&mut self, _key: &[u8], _exclusive: bool) -> Result<bool> {
+        Ok(true)
+    }
+
     /// 覆盖本事务提交时的持久化强度；默认沿用引擎配置。
     fn set_durability(&mut self, _durability: Durability) {}
 

@@ -954,6 +954,22 @@ impl Session {
                     affected: 0,
                 })
             }
+            ast::Statement::LockTable {
+                tables,
+                mode,
+                nowait,
+            } => {
+                let Some(tx) = self.tx.as_mut() else {
+                    return Err(Error::sql(
+                        "25P01",
+                        "LOCK TABLE can only be used in transaction blocks",
+                    ));
+                };
+                for table in &tables {
+                    exec::lock_table(tx, table, mode.exclusive(), nowait)?;
+                }
+                Ok(QueryResult::empty())
+            }
             ast::Statement::Listen { .. }
             | ast::Statement::Unlisten { .. }
             | ast::Statement::Notify { .. } => Ok(QueryResult::empty()),
@@ -1041,10 +1057,16 @@ impl Session {
     }
 
     fn select(&mut self, query: &ast::Query, params: &[Value]) -> Result<QueryResult> {
+        // SKIP LOCKED 必须在 LIMIT 之前跳过已锁行：先取全量再截断。
+        let mut effective = query.clone();
+        if query.lock.is_some() && query.lock_wait == ast::LockWait::SkipLocked {
+            effective.limit = None;
+        }
         if let Some(tx) = self.tx.as_mut() {
             tx.refresh_snapshot()?;
             tx.mark_started();
-            let relation = exec::execute_query(tx.as_read(), &mut self.ctx, query, params)?;
+            let mut relation =
+                exec::execute_query(tx.as_read(), &mut self.ctx, &effective, params)?;
             if let Some(mode) = query.lock {
                 if relation.rows.len() != relation.keys.len() {
                     return Err(Error::sql(
@@ -1053,10 +1075,9 @@ impl Session {
                     ));
                 }
                 let exclusive = mode == ast::LockMode::Update;
-                for key in &relation.keys {
-                    tx.lock(key, exclusive)?;
-                }
+                lock_rows(tx, &mut relation, exclusive, query.lock_wait)?;
             }
+            truncate_limit(&mut relation, query.limit);
             return Ok(to_result(relation));
         }
 
@@ -1066,7 +1087,8 @@ impl Session {
                 Arc::clone(&self.locks),
                 ast::Isolation::ReadCommitted,
             )?;
-            let relation = exec::execute_query(tx.as_read(), &mut self.ctx, query, params)?;
+            let mut relation =
+                exec::execute_query(tx.as_read(), &mut self.ctx, &effective, params)?;
             if relation.rows.len() != relation.keys.len() {
                 return Err(Error::sql(
                     "0A000",
@@ -1074,9 +1096,8 @@ impl Session {
                 ));
             }
             let exclusive = mode == ast::LockMode::Update;
-            for key in &relation.keys {
-                tx.lock(key, exclusive)?;
-            }
+            lock_rows(&mut tx, &mut relation, exclusive, query.lock_wait)?;
+            truncate_limit(&mut relation, query.limit);
             tx.commit()?;
             return Ok(to_result(relation));
         }
@@ -1128,6 +1149,55 @@ fn is_schema_statement(statement: &ast::Statement) -> bool {
             | ast::Statement::DropSequence { .. }
             | ast::Statement::Analyze { .. }
     )
+}
+
+fn lock_rows(
+    tx: &mut txn::BufferedTxn,
+    relation: &mut exec::Relation,
+    exclusive: bool,
+    wait: ast::LockWait,
+) -> Result<()> {
+    match wait {
+        ast::LockWait::Block => {
+            for key in &relation.keys {
+                tx.lock(key, exclusive)?;
+            }
+        }
+        ast::LockWait::NoWait => {
+            for key in &relation.keys {
+                if !tx.try_lock(key, exclusive)? {
+                    return Err(Error::sql("55P03", "could not obtain lock on row"));
+                }
+            }
+        }
+        ast::LockWait::SkipLocked => {
+            let mut keep = Vec::new();
+            for (index, key) in relation.keys.iter().enumerate() {
+                if tx.try_lock(key, exclusive)? {
+                    keep.push(index);
+                }
+            }
+            if keep.len() != relation.keys.len() {
+                relation.keys = keep
+                    .iter()
+                    .map(|index| relation.keys[*index].clone())
+                    .collect();
+                relation.rows = keep
+                    .iter()
+                    .map(|index| relation.rows[*index].clone())
+                    .collect();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn truncate_limit(relation: &mut exec::Relation, limit: Option<u64>) {
+    if let Some(limit) = limit {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        relation.rows.truncate(limit);
+        relation.keys.truncate(limit);
+    }
 }
 
 fn to_result(relation: exec::Relation) -> QueryResult {

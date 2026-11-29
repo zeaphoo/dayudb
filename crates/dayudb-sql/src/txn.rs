@@ -135,6 +135,19 @@ impl LockManager {
         }
     }
 
+    /// 非阻塞加锁：冲突时返回 `false`，不等待。
+    fn try_acquire(&self, tx: u64, key: &[u8], exclusive: bool) -> Result<bool> {
+        let mut state = self.state.lock().expect("lock state poisoned");
+        if state.aborted.remove(&tx) {
+            return Err(Error::Deadlock);
+        }
+        if compatible(&state, key, tx, exclusive) {
+            add_holder(&mut state, tx, key, exclusive);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn release_all(&self, tx: u64) {
         let mut state = self.state.lock().expect("lock state poisoned");
         if let Some(keys) = state.held_by.remove(&tx) {
@@ -264,6 +277,11 @@ impl BufferedTxn {
     /// 设置提交时是否要求 fsync；只影响本事务。
     pub fn set_synchronous_commit(&mut self, enabled: bool) {
         self.synchronous_commit = enabled;
+    }
+
+    /// 非阻塞行锁；被其他事务持有时返回 `false`。
+    pub fn try_lock(&mut self, key: &[u8], exclusive: bool) -> Result<bool> {
+        self.locks.try_acquire(self.tx_id, key, exclusive)
     }
 
     pub fn set_isolation(&mut self, isolation: Isolation) -> Result<()> {
@@ -463,6 +481,10 @@ impl WriteTransaction for BufferedTxn {
 
     fn lock(&mut self, key: &[u8], exclusive: bool) -> Result<()> {
         self.locks.acquire(self.tx_id, key, exclusive)
+    }
+
+    fn try_lock(&mut self, key: &[u8], exclusive: bool) -> Result<bool> {
+        self.locks.try_acquire(self.tx_id, key, exclusive)
     }
 
     fn commit(self: Box<Self>) -> Result<()> {

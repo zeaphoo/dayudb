@@ -4450,11 +4450,15 @@ fn sort_relation(
         }
     }
     let _ = params;
-    relation.rows.sort_by(|left, right| {
-        for (position, order) in order_by.iter().enumerate() {
+    let aligned = relation.keys.len() == relation.rows.len();
+    let mut order: Vec<usize> = (0..relation.rows.len()).collect();
+    order.sort_by(|left, right| {
+        let left = &relation.rows[*left];
+        let right = &relation.rows[*right];
+        for (position, spec) in order_by.iter().enumerate() {
             let ordering = left[keys[position]].total_cmp_for_sort(&right[keys[position]]);
             if ordering != Ordering::Equal {
-                return if order.desc {
+                return if spec.desc {
                     ordering.reverse()
                 } else {
                     ordering
@@ -4463,16 +4467,34 @@ fn sort_relation(
         }
         Ordering::Equal
     });
+    relation.rows = order
+        .iter()
+        .map(|index| relation.rows[*index].clone())
+        .collect();
+    if aligned {
+        relation.keys = order
+            .iter()
+            .map(|index| relation.keys[*index].clone())
+            .collect();
+    }
     Ok(())
 }
 
 fn apply_limit(relation: &mut Relation, limit: Option<u64>, offset: Option<u64>) {
     let offset = offset.unwrap_or(0) as usize;
+    let keep = limit.map_or(usize::MAX, |limit| limit as usize);
     relation.rows = std::mem::take(&mut relation.rows)
         .into_iter()
         .skip(offset)
-        .take(limit.map_or(usize::MAX, |limit| limit as usize))
+        .take(keep)
         .collect();
+    if relation.keys.len() >= offset {
+        relation.keys = std::mem::take(&mut relation.keys)
+            .into_iter()
+            .skip(offset)
+            .take(keep)
+            .collect();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9943,6 +9965,28 @@ fn drop_table(
     catalog::drop_partition_child(tx, name)?;
     catalog::drop_partition_key(tx, name)?;
     Ok(QueryResult::empty())
+}
+
+/// `LOCK TABLE`：表级锁，持有到事务结束。
+pub(crate) fn lock_table(
+    tx: &mut dyn WriteTransaction,
+    name: &str,
+    exclusive: bool,
+    nowait: bool,
+) -> Result<()> {
+    load_table(tx.as_read(), name)?;
+    let key = table_lock_key(name);
+    if nowait {
+        if !tx.try_lock(&key, exclusive)? {
+            return Err(Error::sql(
+                "55P03",
+                format!("could not obtain lock on relation \"{name}\""),
+            ));
+        }
+    } else {
+        tx.lock(&key, exclusive)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

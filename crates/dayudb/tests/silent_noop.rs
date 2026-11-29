@@ -48,7 +48,6 @@ fn silent_entries_must_error() {
         ),
         ("CREATE UNLOGGED TABLE u (id BIGINT PRIMARY KEY)", "42601"),
         ("TRUNCATE t RESTART IDENTITY", "42601"),
-        ("SELECT * FROM t FOR UPDATE NOWAIT", "42601"),
         ("SET TRANSACTION READ ONLY", "42601"),
     ];
     for (sql, expected) in cases {

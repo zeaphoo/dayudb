@@ -40,7 +40,7 @@
 | | `DELETE ... [RETURNING]` | ✅ | |
 | | `MERGE INTO ... USING ...` | ✅ | 不支持 `WHEN MATCHED AND`、`BY SOURCE` |
 | 查询 | `SELECT`（`WHERE`/`GROUP BY`/`HAVING`/`DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`） | ✅ | 见第 2、3 节限制 |
-| | `FOR UPDATE` / `FOR SHARE` | ✅ | |
+| | `FOR UPDATE` / `FOR SHARE` `[OF t]` `[NOWAIT\|SKIP LOCKED]` | ✅ | 行锁持有到事务结束；`NOWAIT` → `55P03`；`SKIP LOCKED` 先跳过再应用 `LIMIT` |
 | | `INNER/LEFT/RIGHT/FULL/CROSS JOIN`、`ON`/`USING` | ✅ | 无 `NATURAL JOIN` |
 | | `SELECT t.*` / `RETURNING t.*` | ✅ | 按别名或表名展开；未知限定符 `42P01` |
 | | 派生表 `FROM (SELECT ...) alias` | ✅ | |
@@ -70,7 +70,8 @@
 | | `DECLARE CURSOR`/`FETCH`/`MOVE`/`CLOSE` | ✅ | |
 | | `LISTEN`/`UNLISTEN`/`NOTIFY` | ◐ | 内存实现，不持久化；投递时机与 PG 不同 |
 | | `COPY ... FROM STDIN` / `TO STDOUT` | ◐ | 仅文本格式，无 `CSV`/`BINARY` |
-| 其它 | `SET TRANSACTION` 事务特性、加锁语句 | ✅ | 无 `LOCK TABLE` |
+| 其它 | `SET TRANSACTION` 事务特性 | ✅ | |
+| | `LOCK [TABLE] t IN <mode> MODE [NOWAIT]` | ◐ | 8 种模式映射为共享/排他两类；事务外 `25P01`；`NOWAIT` → `55P03` |
 
 ## 2. 表达式与运算符
 

@@ -440,6 +440,25 @@ impl Parser<'_> {
                 })
             };
         }
+        if self.eat_word("lock") {
+            self.eat_word("table");
+            let mut tables = Vec::new();
+            loop {
+                tables.push(self.object_name()?);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_word("in")?;
+            let mode = self.parse_table_lock_mode()?;
+            self.expect_word("mode")?;
+            let nowait = self.eat_word("nowait");
+            return Ok(Statement::LockTable {
+                tables,
+                mode,
+                nowait,
+            });
+        }
         if self.eat_word("listen") {
             return Ok(Statement::Listen {
                 channel: self.ident()?,
@@ -2345,6 +2364,37 @@ impl Parser<'_> {
         })
     }
 
+    fn parse_table_lock_mode(&mut self) -> Result<TableLockMode> {
+        if self.eat_word("access") {
+            if self.eat_word("share") {
+                return Ok(TableLockMode::AccessShare);
+            }
+            if self.eat_word("exclusive") {
+                return Ok(TableLockMode::AccessExclusive);
+            }
+        } else if self.eat_word("row") {
+            if self.eat_word("share") {
+                return Ok(TableLockMode::RowShare);
+            }
+            if self.eat_word("exclusive") {
+                return Ok(TableLockMode::RowExclusive);
+            }
+        } else if self.eat_word("share") {
+            if self.eat_word("update") {
+                self.expect_word("exclusive")?;
+                return Ok(TableLockMode::ShareUpdateExclusive);
+            }
+            if self.eat_word("row") {
+                self.expect_word("exclusive")?;
+                return Ok(TableLockMode::ShareRowExclusive);
+            }
+            return Ok(TableLockMode::Share);
+        } else if self.eat_word("exclusive") {
+            return Ok(TableLockMode::Exclusive);
+        }
+        Err(Error::at("42601", "expected a table lock mode", self.pos()))
+    }
+
     fn parse_overriding(&mut self) -> Result<Option<Overriding>> {
         if !self.eat_word("overriding") {
             return Ok(None);
@@ -2394,6 +2444,8 @@ impl Parser<'_> {
                     limit: None,
                     offset: None,
                     lock: None,
+                    lock_wait: LockWait::Block,
+                    lock_of: Vec::new(),
                 }),
                 right: Box::new(Query {
                     with: Vec::new(),
@@ -2402,6 +2454,8 @@ impl Parser<'_> {
                     limit: None,
                     offset: None,
                     lock: None,
+                    lock_wait: LockWait::Block,
+                    lock_of: Vec::new(),
                 }),
             };
         }
@@ -2435,14 +2489,31 @@ impl Parser<'_> {
         } else {
             None
         };
+        let mut lock_wait = LockWait::Block;
+        let mut lock_of = Vec::new();
         let lock = if self.eat_word("for") {
-            if self.eat_word("update") {
-                Some(LockMode::Update)
+            let mode = if self.eat_word("update") {
+                LockMode::Update
             } else if self.eat_word("share") {
-                Some(LockMode::Share)
+                LockMode::Share
             } else {
                 return Err(Error::at("42601", "expected UPDATE or SHARE", self.pos()));
+            };
+            if self.eat_word("of") {
+                loop {
+                    lock_of.push(self.ident()?);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
             }
+            if self.eat_word("nowait") {
+                lock_wait = LockWait::NoWait;
+            } else if self.eat_word("skip") {
+                self.expect_word("locked")?;
+                lock_wait = LockWait::SkipLocked;
+            }
+            Some(mode)
         } else {
             None
         };
@@ -2453,6 +2524,8 @@ impl Parser<'_> {
             limit,
             offset,
             lock,
+            lock_wait,
+            lock_of,
         })
     }
 

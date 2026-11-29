@@ -256,6 +256,11 @@ pub enum Statement {
     ResetVariable {
         name: Option<String>,
     },
+    LockTable {
+        tables: Vec<String>,
+        mode: TableLockMode,
+        nowait: bool,
+    },
     Listen {
         channel: String,
     },
@@ -299,6 +304,35 @@ pub enum OnConflict {
 }
 
 /// 非递归公用表表达式；每次引用重新执行（与 PG12+ 内联语义一致）。
+/// `FOR UPDATE` 的等待策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWait {
+    Block,
+    NoWait,
+    SkipLocked,
+}
+
+/// `LOCK TABLE ... IN <mode> MODE` 的锁级别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableLockMode {
+    AccessShare,
+    RowShare,
+    RowExclusive,
+    ShareUpdateExclusive,
+    Share,
+    ShareRowExclusive,
+    Exclusive,
+    AccessExclusive,
+}
+
+impl TableLockMode {
+    /// 简化兼容矩阵：访问共享/行共享视为共享锁，其余为排他锁。
+    #[must_use]
+    pub fn exclusive(self) -> bool {
+        !matches!(self, TableLockMode::AccessShare | TableLockMode::RowShare)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Cte {
     pub name: String,
@@ -314,6 +348,8 @@ pub struct Query {
     pub limit: Option<u64>,
     pub offset: Option<u64>,
     pub lock: Option<LockMode>,
+    pub lock_wait: LockWait,
+    pub lock_of: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

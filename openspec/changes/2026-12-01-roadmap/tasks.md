@@ -195,7 +195,7 @@
   - spec：`secondary-indexes`、`schema-evolution`、`query-optimizer`
   - DoD：`CREATE INDEX ... WHERE` 不再 `42601`，且索引结果正确
 
-- [ ] 2.7 `FOR UPDATE` / `SKIP LOCKED`（`skip-locked`）
+- [x] 2.7 `FOR UPDATE` / `SKIP LOCKED`（`locking` → `2026-12-02-locking`，已归档）
   - 依赖：无（`LockManager` 已有钥匙级锁与超时）
   - 范围：`SELECT ... FOR UPDATE [OF t] [NOWAIT | SKIP LOCKED]`；行锁持有到事务结束；
     `SKIP LOCKED` 非阻塞跳过已锁行；`NOWAIT` 冲突返回 `55P03`；
@@ -206,7 +206,7 @@
   - spec：`transaction-isolation`、`sql-core`
   - DoD：队列式 `SELECT ... FOR UPDATE SKIP LOCKED` 可用
 
-- [ ] 2.8 `LOCK TABLE`（`lock-table`）
+- [x] 2.8 `LOCK TABLE`（`locking` → `2026-12-02-locking`，已归档）
   - 依赖：2.7（锁语义统一）
   - 范围：`LOCK [TABLE] t [, ...] IN {ACCESS SHARE | ROW SHARE | ROW EXCLUSIVE |
     SHARE UPDATE EXCLUSIVE | SHARE | SHARE ROW EXCLUSIVE | EXCLUSIVE | ACCESS EXCLUSIVE}
