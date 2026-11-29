@@ -1,8 +1,10 @@
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
 use dayudb_catalog::{
@@ -23,6 +25,41 @@ use crate::value::{add_interval, coerce_numeric, parse_interval};
 use crate::{ColumnInfo, Error, QueryResult, Result, Value};
 
 const ROW_TYPE: u8 = 2;
+
+thread_local! {
+    /// 当前线程正在执行的语句的截止时间；`statement_timeout` 的实现点。
+    static STATEMENT_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// 语句级 deadline 的作用域守卫；嵌套调用（触发器/视图）共享外层 deadline。
+pub(crate) struct DeadlineGuard(Option<Instant>);
+
+impl DeadlineGuard {
+    pub(crate) fn new(deadline: Option<Instant>) -> Self {
+        let previous = STATEMENT_DEADLINE.with(|slot| slot.replace(deadline));
+        Self(previous)
+    }
+}
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        STATEMENT_DEADLINE.with(|slot| slot.set(self.0));
+    }
+}
+
+/// 检查语句是否超时；过期返回 `57014`。
+pub(crate) fn check_deadline() -> Result<()> {
+    let expired = STATEMENT_DEADLINE
+        .with(|slot| slot.get())
+        .is_some_and(|deadline| Instant::now() >= deadline);
+    if expired {
+        return Err(Error::sql(
+            "57014",
+            "canceling statement due to statement timeout",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ColumnMeta {
@@ -684,6 +721,7 @@ fn scan_table_rows(
     after: Option<&[u8]>,
     max_rows: Option<usize>,
 ) -> Result<Option<StreamedRows>> {
+    check_deadline()?;
     if !streamable_select(select, query) {
         return Ok(None);
     }
@@ -761,6 +799,7 @@ fn scan_table_rows(
     let mut skipped = 0u64;
     let mut done = true;
     for item in rt.scan(KeyRange { start, end })? {
+        check_deadline()?;
         let (key, bytes) = item?;
         ctx.scanned_rows = ctx.scanned_rows.saturating_add(1);
         let row = decode_stored_row(&table, &bytes)?;
@@ -3384,6 +3423,7 @@ fn load_relation(
         let mut rows = Vec::new();
         let mut keys = Vec::new();
         for item in rt.scan_prefix(&catalog::materialized_row_prefix(name))? {
+            check_deadline()?;
             let (key, bytes) = item?;
             ctx.scanned_rows = ctx.scanned_rows.saturating_add(1);
             rows.push(decode_row_columns(&materialized.columns, &bytes)?);
@@ -3411,6 +3451,7 @@ fn load_relation(
             }
         } else {
             for item in rt.scan_prefix(&catalog::row_prefix(name))? {
+                check_deadline()?;
                 let (key, bytes) = item?;
                 ctx.scanned_rows = ctx.scanned_rows.saturating_add(1);
                 rows.push(decode_stored_row(&table, &bytes)?);
@@ -3963,6 +4004,7 @@ fn join_relations(
     let mut right_matched = vec![false; right.rows.len()];
 
     for (li, lrow) in left.rows.iter().enumerate() {
+        check_deadline()?;
         for (ri, rrow) in right.rows.iter().enumerate() {
             let combined = combine_rows(lrow, rrow, &left.columns, &right.columns, &right_using);
             let env = Env {
@@ -4839,6 +4881,7 @@ fn evaluate_checks(
 fn scan_rows(tx: &dyn ReadTransaction, table: &Table) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
     let mut rows = Vec::new();
     for item in tx.scan_prefix(&catalog::row_prefix(&table.name))? {
+        check_deadline()?;
         let (key, bytes) = item?;
         rows.push((key, decode_stored_row(table, &bytes)?));
     }

@@ -3,7 +3,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use dayudb_storage::{
-    Engine, Error, KeyIter, KeyRange, KvPair, ReadTransaction, Result, WriteTransaction,
+    Durability, Engine, Error, KeyIter, KeyRange, KvPair, ReadTransaction, Result, WriteTransaction,
 };
 
 use crate::ast::Isolation;
@@ -229,6 +229,8 @@ pub struct BufferedTxn {
     savepoints: Vec<Savepoint>,
     finished: bool,
     started: bool,
+    /// `SET synchronous_commit = off` 时为 false：提交只写缓冲，不 fsync。
+    synchronous_commit: bool,
 }
 
 impl BufferedTxn {
@@ -250,12 +252,18 @@ impl BufferedTxn {
             savepoints: Vec::new(),
             finished: false,
             started: false,
+            synchronous_commit: true,
         })
     }
 
     #[must_use]
     pub fn tx_id(&self) -> u64 {
         self.tx_id
+    }
+
+    /// 设置提交时是否要求 fsync；只影响本事务。
+    pub fn set_synchronous_commit(&mut self, enabled: bool) {
+        self.synchronous_commit = enabled;
     }
 
     pub fn set_isolation(&mut self, isolation: Isolation) -> Result<()> {
@@ -346,6 +354,11 @@ impl BufferedTxn {
     fn commit_inner(mut self) -> Result<()> {
         self.finished = true;
         let mut apply = self.engine.begin_write()?;
+        apply.set_durability(if self.synchronous_commit {
+            Durability::Sync
+        } else {
+            Durability::Buffered
+        });
 
         if self.isolation == Isolation::RepeatableRead {
             for (key, before) in &self.before {

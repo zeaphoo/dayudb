@@ -166,6 +166,7 @@ impl Engine for FjallEngine {
             keyspace: self.keyspace.clone(),
             db: self.db.clone(),
             durability: self.durability,
+            durability_override: None,
             gate: Arc::clone(&self.gate),
         }))
     }
@@ -207,6 +208,8 @@ struct FjallWrite {
     keyspace: OptimisticTxKeyspace,
     db: OptimisticTxDatabase,
     durability: Durability,
+    /// `SET synchronous_commit` 的事务级覆盖。
+    durability_override: Option<Durability>,
     gate: Arc<PersistGate>,
 }
 
@@ -220,7 +223,11 @@ impl FjallWrite {
     }
 
     fn persist(&self) -> Result<()> {
-        persist(&self.db, &self.gate, self.durability)
+        persist(
+            &self.db,
+            &self.gate,
+            self.durability_override.unwrap_or(self.durability),
+        )
     }
 }
 
@@ -262,6 +269,10 @@ impl WriteTransaction for FjallWrite {
 
     fn as_read(&self) -> &dyn ReadTransaction {
         self
+    }
+
+    fn set_durability(&mut self, durability: Durability) {
+        self.durability_override = Some(durability);
     }
 
     fn commit(mut self: Box<Self>) -> Result<()> {

@@ -10,7 +10,8 @@ dayudb-server --data ./data --listen 127.0.0.1:7890
 - `--max-txn-age SECS`：长事务上限，超限事务在下一条语句前被回滚（`25P03`）；
   `0`（默认）表示不限制。见「长事务与组提交」。
 - `--durability sync|buffered`：提交后是否 `fsync`（默认 `sync`）。`buffered` 性能优先，
-  掉电可能丢失最近提交；只建议在可重建数据或压测时使用。
+  掉电可能丢失最近提交；只建议在可重建数据或压测时使用。会话可用
+  `SET synchronous_commit = off` 临时降级（只影响该会话，`off` 的语义同上）。
 - `--listen` 默认 `127.0.0.1:7890`；端口占用时启动失败。
 - 未提供 `--password` 时为 trust 认证；提供后为 SCRAM-SHA-256。
 - 提供 `--tls-cert` / `--tls-key` 时启用 TLS；建议公网/共享环境始终启用。

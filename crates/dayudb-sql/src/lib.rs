@@ -8,11 +8,12 @@ mod exec;
 pub mod json;
 pub mod lexer;
 pub mod parser;
+mod settings;
 pub mod snapshot;
 mod txn;
 pub mod value;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -159,6 +160,10 @@ pub struct Session {
     prepared: HashMap<String, ast::Statement>,
     cursors: HashMap<String, Cursor>,
     settings: HashMap<String, String>,
+    /// `SET LOCAL`：仅当前事务内有效。
+    local: HashMap<String, String>,
+    /// 事务开始时的会话值；回滚时恢复。
+    tx_settings_backup: Option<HashMap<String, String>>,
     user: String,
     pid: i64,
     audit: AuditMode,
@@ -184,7 +189,9 @@ impl Session {
             cache: HashMap::new(),
             prepared: HashMap::new(),
             cursors: HashMap::new(),
-            settings: default_settings(),
+            settings: settings::defaults(),
+            local: HashMap::new(),
+            tx_settings_backup: None,
             user: dayudb_catalog::BOOTSTRAP_USER.to_string(),
             pid,
             audit: AuditMode::Off,
@@ -202,6 +209,8 @@ impl Session {
         let user = user.into();
         activity::set_user(self.pid, &user);
         self.ctx.set_user(user.clone());
+        self.settings
+            .insert("session_authorization".to_string(), user.clone());
         self.user = user;
     }
 
@@ -223,7 +232,51 @@ impl Session {
     /// 读取会话参数（如 `application_name`）。
     #[must_use]
     pub fn setting(&self, name: &str) -> Option<&str> {
-        self.settings.get(name).map(String::as_str)
+        self.effective(name)
+    }
+
+    /// `local` 覆盖会话值；键统一小写。
+    fn effective(&self, name: &str) -> Option<&str> {
+        let key = name.to_ascii_lowercase();
+        self.local
+            .get(&key)
+            .or_else(|| self.settings.get(&key))
+            .map(String::as_str)
+    }
+
+    /// `synchronous_commit` 是否要求提交后 fsync。
+    fn synchronous_commit(&self) -> bool {
+        self.effective("synchronous_commit") != Some("off")
+    }
+
+    /// 当前语句的截止时间；`statement_timeout = 0` 表示不限制。
+    fn statement_deadline(&self) -> Option<Instant> {
+        let timeout = settings::parse_duration(self.effective("statement_timeout")?).ok()?;
+        (!timeout.is_zero()).then(|| Instant::now() + timeout)
+    }
+
+    fn begin_settings_scope(&mut self) {
+        self.local.clear();
+        self.tx_settings_backup = Some(self.settings.clone());
+    }
+
+    fn finish_settings_scope(&mut self) {
+        self.local.clear();
+        self.tx_settings_backup = None;
+    }
+
+    fn rollback_settings_scope(&mut self) {
+        if let Some(backup) = self.tx_settings_backup.take() {
+            self.settings = backup;
+        }
+        self.local.clear();
+    }
+
+    /// 提交时把 `synchronous_commit` 传给事务。
+    fn commit_tx(&mut self, mut tx: txn::BufferedTxn) -> Result<()> {
+        tx.set_synchronous_commit(self.synchronous_commit());
+        tx.commit()?;
+        Ok(())
     }
 
     /// 会话在后端进程内的编号，对应 `pg_stat_activity.pid`。
@@ -261,6 +314,7 @@ impl Session {
             ast::Isolation::ReadCommitted,
         )?);
         self.implicit = true;
+        self.begin_settings_scope();
         Ok(())
     }
 
@@ -271,7 +325,9 @@ impl Session {
         }
         self.implicit = false;
         if let Some(tx) = self.tx.take() {
-            tx.commit()?;
+            let result = self.commit_tx(tx);
+            self.finish_settings_scope();
+            result?;
         }
         self.aborted = false;
         Ok(())
@@ -286,6 +342,7 @@ impl Session {
         if let Some(tx) = self.tx.take() {
             tx.rollback();
         }
+        self.rollback_settings_scope();
         self.aborted = false;
     }
 
@@ -429,6 +486,25 @@ impl Session {
         }
     }
 
+    /// `RESET name` / `SET name = DEFAULT`。
+    fn reset_setting(&mut self, name: &str) -> Result<()> {
+        let key = name.trim().trim_matches('"').to_ascii_lowercase();
+        let Some(value) = settings::default_value(&key) else {
+            let state = if settings::is_known(&key) {
+                "0A000"
+            } else {
+                "42704"
+            };
+            return Err(Error::sql(
+                state,
+                format!("unrecognized configuration parameter \"{key}\""),
+            ));
+        };
+        self.local.remove(&key);
+        self.settings.insert(key, value);
+        Ok(())
+    }
+
     /// `max_txn_age`：超限事务在下一条语句前强制回滚，释放 LSM 快照。
     fn enforce_max_txn_age(&mut self) -> Result<()> {
         let expired = self
@@ -441,6 +517,7 @@ impl Session {
         if let Some(tx) = self.tx.take() {
             tx.rollback();
         }
+        self.rollback_settings_scope();
         self.implicit = false;
         self.aborted = false;
         Err(Error::sql(
@@ -451,6 +528,7 @@ impl Session {
 
     fn execute_inner(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         self.enforce_max_txn_age()?;
+        let _deadline = exec::DeadlineGuard::new(self.statement_deadline());
         self.ctx.scanned_rows = 0;
         let statement = if let Some(cached) = self.cache.get(sql) {
             cached.clone()
@@ -536,6 +614,7 @@ impl Session {
                     Arc::clone(&self.locks),
                     isolation,
                 )?);
+                self.begin_settings_scope();
                 Ok(QueryResult::empty())
             }
             ast::Statement::SetTransaction { isolation } => {
@@ -558,6 +637,7 @@ impl Session {
                     if let Some(tx) = self.tx.take() {
                         tx.rollback();
                     }
+                    self.rollback_settings_scope();
                     self.aborted = false;
                     self.implicit = false;
                     return Err(Error::sql(
@@ -566,7 +646,9 @@ impl Session {
                     ));
                 }
                 if let Some(tx) = self.tx.take() {
-                    tx.commit()?;
+                    let result = self.commit_tx(tx);
+                    self.finish_settings_scope();
+                    result?;
                 }
                 self.implicit = false;
                 self.aborted = false;
@@ -577,6 +659,7 @@ impl Session {
                 if let Some(tx) = self.tx.take() {
                     tx.rollback();
                 }
+                self.rollback_settings_scope();
                 self.implicit = false;
                 self.aborted = false;
                 self.cursors.clear();
@@ -722,17 +805,27 @@ impl Session {
                 }
                 Ok(QueryResult::empty())
             }
-            ast::Statement::SetVariable { name, value } => {
-                let value = value
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"')
-                    .to_string();
-                self.settings.insert(name.to_ascii_lowercase(), value);
+            ast::Statement::SetVariable { name, value, local } => {
+                if value.trim().eq_ignore_ascii_case("default") {
+                    self.reset_setting(&name)?;
+                    return Ok(QueryResult::empty());
+                }
+                let (name, value) = settings::set(&name, &value)?;
+                if local {
+                    if self.tx.is_none() {
+                        return Err(Error::sql(
+                            "25P01",
+                            "SET LOCAL can only be used in transaction blocks",
+                        ));
+                    }
+                    self.local.insert(name, value);
+                } else {
+                    self.settings.insert(name, value);
+                }
                 Ok(QueryResult::empty())
             }
             ast::Statement::Show { name } => {
-                if name == "all" {
+                if name.eq_ignore_ascii_case("all") {
                     let columns = vec![
                         ColumnInfo {
                             name: "name".into(),
@@ -743,12 +836,17 @@ impl Session {
                             ty: dayudb_catalog::ColumnType::Text,
                         },
                     ];
-                    let mut rows: Vec<Vec<Value>> = self
+                    let mut merged: BTreeMap<String, String> = self
                         .settings
                         .iter()
-                        .map(|(name, value)| {
-                            vec![Value::Text(name.clone()), Value::Text(value.clone())]
-                        })
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    for (key, value) in &self.local {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                    let mut rows: Vec<Vec<Value>> = merged
+                        .into_iter()
+                        .map(|(name, value)| vec![Value::Text(name), Value::Text(value)])
                         .collect();
                     rows.sort_by(|a, b| a[0].format().cmp(&b[0].format()));
                     return Ok(QueryResult {
@@ -757,8 +855,14 @@ impl Session {
                         affected: 0,
                     });
                 }
-                let key = name.to_ascii_lowercase();
-                let value = self.settings.get(&key).cloned().unwrap_or_default();
+                let key = name.trim().trim_matches('"').to_ascii_lowercase();
+                let Some(value) = self.effective(&key) else {
+                    return Err(Error::sql(
+                        "42704",
+                        format!("unrecognized configuration parameter \"{key}\""),
+                    ));
+                };
+                let value = value.to_string();
                 Ok(QueryResult {
                     columns: vec![ColumnInfo {
                         name,
@@ -773,9 +877,10 @@ impl Session {
             | ast::Statement::Notify { .. } => Ok(QueryResult::empty()),
             ast::Statement::ResetVariable { name } => {
                 if let Some(name) = name {
-                    self.settings.remove(&name.to_ascii_lowercase());
+                    self.reset_setting(&name)?;
                 } else {
-                    self.settings = default_settings();
+                    self.settings = settings::defaults();
+                    self.local.clear();
                 }
                 Ok(QueryResult::empty())
             }
@@ -916,7 +1021,7 @@ impl Session {
                 ast::Isolation::ReadCommitted,
             )?;
             let result = exec::execute_mutation(&mut tx, &mut self.ctx, statement, params)?;
-            tx.commit()?;
+            self.commit_tx(tx)?;
             Ok(result)
         };
         if schema_change && result.is_ok() {
@@ -924,29 +1029,6 @@ impl Session {
         }
         result
     }
-}
-
-fn default_settings() -> HashMap<String, String> {
-    [
-        ("application_name", ""),
-        ("client_encoding", "UTF8"),
-        ("DateStyle", "ISO, MDY"),
-        ("default_transaction_isolation", "read committed"),
-        ("integer_datetimes", "on"),
-        ("IntervalStyle", "postgres"),
-        ("is_superuser", "on"),
-        ("max_identifier_length", "63"),
-        ("search_path", "main"),
-        ("server_version", "16.0"),
-        ("server_version_num", "160000"),
-        ("session_authorization", "dayudb"),
-        ("standard_conforming_strings", "on"),
-        ("TimeZone", "UTC"),
-        ("transaction isolation level", "read committed"),
-    ]
-    .into_iter()
-    .map(|(name, value)| (name.to_string(), value.to_string()))
-    .collect()
 }
 
 fn is_schema_statement(statement: &ast::Statement) -> bool {

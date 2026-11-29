@@ -254,7 +254,7 @@ impl Parser<'_> {
                 return Ok(Statement::SetTransaction { isolation });
             }
             self.eat_word("session");
-            self.eat_word("local");
+            let local = self.eat_word("local");
             let name = self.ident()?;
             if !self.eat_word("to") {
                 self.expect_symbol("=")?;
@@ -264,7 +264,7 @@ impl Parser<'_> {
                 self.next();
             }
             let value = self.text_between(start, self.pos);
-            return Ok(Statement::SetVariable { name, value });
+            return Ok(Statement::SetVariable { name, value, local });
         }
         if self.eat_word("show") {
             if self.eat_word("all") {

@@ -59,12 +59,12 @@
 | | `CREATE/DROP ROLE`、`GRANT`/`REVOKE` | ◐ | 仅表级权限；`CREATE ROLE` 的角色不能用于登录（见运维文档） |
 | 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES` | ◐ | 无裁剪、无 `ATTACH/DETACH`、无 `DEFAULT`/`HASH` 分区 |
 | 优化 | `ANALYZE`、`EXPLAIN`、`EXPLAIN ANALYZE` | ✅ | 无 `EXPLAIN (BUFFERS)` |
-| 会话 | `SET`/`SHOW`/`RESET` | ◐ | 参数白名单有限 |
+| 会话 | `SET`/`SHOW`/`RESET` | ✅ | 白名单与语义见 `compatibility.md` 8.6；`SET LOCAL` 事务内有效 |
 | `PREPARE`/`EXECUTE`/`DEALLOCATE` | ✅ | 会话级，跨连接不保留 |
 | | `DECLARE CURSOR`/`FETCH`/`MOVE`/`CLOSE` | ✅ | |
 | | `LISTEN`/`UNLISTEN`/`NOTIFY` | ◐ | 内存实现，不持久化；投递时机与 PG 不同 |
 | | `COPY ... FROM STDIN` / `TO STDOUT` | ◐ | 仅文本格式，无 `CSV`/`BINARY` |
-| 其它 | `SET` 事务特性、加锁语句 | ✅ | 无 `LOCK TABLE` |
+| 其它 | `SET TRANSACTION` 事务特性、加锁语句 | ✅ | 无 `LOCK TABLE` |
 
 ## 2. 表达式与运算符
 

@@ -103,6 +103,10 @@ pub trait WriteTransaction: ReadTransaction {
     fn lock(&mut self, _key: &[u8], _exclusive: bool) -> Result<()> {
         Ok(())
     }
+
+    /// 覆盖本事务提交时的持久化强度；默认沿用引擎配置。
+    fn set_durability(&mut self, _durability: Durability) {}
+
     fn commit(self: Box<Self>) -> Result<()>;
     fn rollback(self: Box<Self>);
 }

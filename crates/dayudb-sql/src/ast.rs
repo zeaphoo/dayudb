@@ -241,6 +241,8 @@ pub enum Statement {
     SetVariable {
         name: String,
         value: String,
+        /// `SET LOCAL`：仅在当前事务内生效。
+        local: bool,
     },
     Show {
         name: String,

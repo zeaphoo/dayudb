@@ -992,3 +992,65 @@ fn ordered_select_still_uses_materialized_batches() {
     send_sync(&mut stream);
     expect_kind(&mut stream, b'Z');
 }
+
+#[test]
+fn set_parameter_errors_are_reported_to_clients() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    for (sql, expected) in [
+        ("SET work_mem = '4MB'", "0A000"),
+        ("SET no_such_param = 1", "42704"),
+        ("SET server_version = '15.0'", "55P02"),
+        ("SET statement_timeout = 'soon'", "22023"),
+        ("SHOW no_such_param", "42704"),
+        ("RESET no_such_param", "42704"),
+    ] {
+        send_query(&mut stream, sql);
+        let messages = read_until_ready(&mut stream);
+        let error = messages
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .unwrap_or_else(|| panic!("expected ErrorResponse for {sql}"));
+        assert_eq!(error_field(&error.1, b'C'), expected, "statement: {sql}");
+    }
+
+    // 协议下每条简单查询批次都有隐式事务：SET LOCAL 不泄漏到下一个批次。
+    send_query(&mut stream, "SET LOCAL application_name = 'local-only'");
+    read_until_ready(&mut stream);
+    send_query(&mut stream, "SHOW application_name");
+    let messages = read_until_ready(&mut stream);
+    let data = messages
+        .iter()
+        .find(|(kind, _)| *kind == b'D')
+        .expect("expected DataRow");
+    assert_eq!(data_row_text(&data.1), "");
+
+    send_query(&mut stream, "SET application_name = 'wire'");
+    read_until_ready(&mut stream);
+    send_query(&mut stream, "SHOW application_name");
+    let messages = read_until_ready(&mut stream);
+    let data = messages
+        .iter()
+        .find(|(kind, _)| *kind == b'D')
+        .expect("expected DataRow");
+    assert_eq!(data_row_text(&data.1), "wire");
+}
+
+fn error_field(payload: &[u8], tag: u8) -> String {
+    let mut cursor = 0;
+    while cursor < payload.len() && payload[cursor] != 0 {
+        let field = payload[cursor];
+        cursor += 1;
+        let start = cursor;
+        while cursor < payload.len() && payload[cursor] != 0 {
+            cursor += 1;
+        }
+        if field == tag {
+            return String::from_utf8_lossy(&payload[start..cursor]).to_string();
+        }
+        cursor += 1;
+    }
+    String::new()
+}

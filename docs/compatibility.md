@@ -192,8 +192,27 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 ### 8.5 并发与资源
 
-线程-连接模型，无连接池、无并发上限、无 `statement_timeout` 的算子级中断。
+线程-连接模型，无连接池、无并发上限。`statement_timeout` 已有行扫描与连接循环检查点，
+但**没有算子级中断**（大排序/哈希聚合内部不可打断）；检查粒度是行，不是毫秒级精确。
 简单查询可用 `LIMIT` 提前终止；排序/聚合/连接仍全量物化，内存占用与中间结果大小线性相关。
+
+### 8.6 会话参数（`SET`/`SHOW`/`RESET`）
+
+`SET` 只接受白名单参数，未实现的参数不再“成功但无效果”：
+
+| 类别 | 参数 | 行为 |
+| --- | --- | --- |
+| 实现 | `synchronous_commit` | `off` 提交不 fsync（可能丢失最近提交）；`on`/`local`/`remote_*` 同步 |
+| 实现 | `statement_timeout` | 毫秒或 `Nms`/`Ns`；`0` 关闭；超时 `57014`，事务内进入 aborted |
+| 存储 | `application_name`、`client_encoding`（仅 UTF8）、`DateStyle`（仅 ISO）、`TimeZone`（仅 UTC）、`extra_float_digits`、`standard_conforming_strings`（仅 on）、`search_path`（仅 `main`/`public`）、`default_transaction_isolation`（仅 `read committed`） | 接受并 `SHOW` 回显 |
+| 只读 | `server_version`、`server_version_num`、`server_encoding`、`integer_datetimes`、`IntervalStyle`、`is_superuser`、`max_identifier_length`、`session_authorization` | `SET` 返回 `55P02` |
+| 不支持 | `work_mem`、`shared_buffers`、`jit`、`enable_*`、`lock_timeout` 等 | `0A000` |
+| 未知 | 其他名字 | `42704` |
+
+- `SET LOCAL` 只在当前事务内生效；协议下每条查询批次都有隐式事务，因此不会泄漏到下一批次。
+- 事务回滚会撤销事务内的 `SET`。
+- 已知偏离：`SET LOCAL` 在**没有**活跃事务时返回 `25P01`（PG 只发 WARNING）；
+  `extra_float_digits` 被接受但不改变输出（Rust 浮点输出已是最短往返表示）。
 
 ## 9. 复现与验证
 
