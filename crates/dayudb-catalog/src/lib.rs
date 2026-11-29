@@ -68,7 +68,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum ColumnType {
     BigInt,
     Double,
-    Numeric { precision: u8, scale: u8 },
+    Numeric {
+        precision: u8,
+        scale: u8,
+    },
     Text,
     Boolean,
     Date,
@@ -79,6 +82,16 @@ pub enum ColumnType {
     Bytea,
     Jsonb,
     Uuid,
+    /// 运行期数组（`array_agg`）；不参与存储编码。
+    Array(ArrayKind),
+}
+
+/// 运行期数组的元素类别（仅用于线协议 OID 与静态类型）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayKind {
+    Text,
+    BigInt,
+    Boolean,
 }
 
 impl ColumnType {
@@ -98,6 +111,11 @@ impl ColumnType {
             ColumnType::Bytea => "BYTEA".into(),
             ColumnType::Jsonb => "JSONB".into(),
             ColumnType::Uuid => "UUID".into(),
+            ColumnType::Array(kind) => match kind {
+                ArrayKind::Text => "TEXT[]".into(),
+                ArrayKind::BigInt => "BIGINT[]".into(),
+                ArrayKind::Boolean => "BOOLEAN[]".into(),
+            },
         }
     }
 
@@ -116,6 +134,8 @@ impl ColumnType {
             ColumnType::Bytea => 11,
             ColumnType::Jsonb => 12,
             ColumnType::Uuid => 13,
+            // 数组只出现在表达式与元数据中，不写入存储。
+            ColumnType::Array(_) => 14,
         }
     }
 
@@ -152,10 +172,15 @@ pub struct Column {
     pub generated: Option<String>,
     /// 命名类型引用：`e:<enum>` 或 `d:<domain>`，用于校验与元数据展示。
     pub type_ref: Option<String>,
+    /// PostgreSQL 声明类型名（小写）：`int4`、`varchar`、`bpchar`、`numeric` 等。
+    /// 存储仍用规范类型，只用于元数据展示。
+    pub declared_type: String,
+    /// PostgreSQL `atttypmod`；无修饰符时为 `-1`。
+    pub type_modifier: i32,
 }
 
 impl Column {
-    /// 便于构造普通列。
+    /// 便于构造普通列；声明类型取规范类型的默认名字。
     #[must_use]
     pub fn plain(name: &str, ty: ColumnType, not_null: bool, default: Option<String>) -> Self {
         Self {
@@ -165,6 +190,56 @@ impl Column {
             default,
             generated: None,
             type_ref: None,
+            declared_type: ty.default_declared_name().to_string(),
+            type_modifier: ty.default_type_modifier(),
+        }
+    }
+
+    /// 声明类型名；空串时回退到规范类型名（兼容旧数据）。
+    #[must_use]
+    pub fn declared_name(&self) -> &str {
+        if self.declared_type.is_empty() {
+            self.ty.default_declared_name()
+        } else {
+            &self.declared_type
+        }
+    }
+}
+
+impl ColumnType {
+    /// 规范类型对应的默认 PG 类型名（用于无声明信息的旧数据）。
+    #[must_use]
+    pub fn default_declared_name(self) -> &'static str {
+        match self {
+            ColumnType::BigInt => "int8",
+            ColumnType::Double => "float8",
+            ColumnType::Numeric { .. } => "numeric",
+            ColumnType::Text => "text",
+            ColumnType::Boolean => "bool",
+            ColumnType::Date => "date",
+            ColumnType::Time => "time",
+            ColumnType::Timestamp => "timestamp",
+            ColumnType::TimestampTz => "timestamptz",
+            ColumnType::Interval => "interval",
+            ColumnType::Bytea => "bytea",
+            ColumnType::Jsonb => "jsonb",
+            ColumnType::Uuid => "uuid",
+            ColumnType::Array(kind) => match kind {
+                ArrayKind::Text => "text[]",
+                ArrayKind::BigInt => "int8[]",
+                ArrayKind::Boolean => "bool[]",
+            },
+        }
+    }
+
+    /// 规范类型的默认 `atttypmod`。
+    #[must_use]
+    pub fn default_type_modifier(self) -> i32 {
+        match self {
+            ColumnType::Numeric { precision, scale } => {
+                ((i32::from(precision) << 16) | i32::from(scale)) + 4
+            }
+            _ => -1,
         }
     }
 }
@@ -759,6 +834,12 @@ pub fn materialized_row_prefix(name: &str) -> Vec<u8> {
 
 pub const CHANGELOG_PREFIX: &str = "/ns/main/db/main/!chg/";
 pub const CSN_KEY: &[u8] = b"/ns/main/db/main/!cat/meta/csn";
+/// 审计事件前缀：`!audit/{ts_micros}/{seq}`。
+pub const AUDIT_PREFIX: &str = "/ns/main/db/main/!audit/";
+/// 审计哈希链的链头（最后一条事件的哈希）。
+pub const AUDIT_HEAD_KEY: &[u8] = b"/ns/main/db/main/!cat/meta/audit_head";
+/// 清理审计日志时的锚点（最后一个被删除事件的哈希）。
+pub const AUDIT_ANCHOR_KEY: &[u8] = b"/ns/main/db/main/!cat/meta/audit_anchor";
 
 /// 一条变更日志：`key` 上的写入（`value = None` 表示删除）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -790,10 +871,21 @@ pub fn allocate_csn(tx: &dyn ReadTransaction) -> u64 {
     NEXT_CSN.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// 进程内已分配的最大 CSN（不扫描变更日志，用于审计等旁路记录）。
+#[must_use]
+pub fn cached_csn() -> u64 {
+    NEXT_CSN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 已提交的最大 CSN（扫描变更日志的最后一条）。
 #[must_use]
 pub fn max_csn(tx: &dyn ReadTransaction) -> u64 {
     let mut max = 0u64;
+    if let Ok(Some(bytes)) = tx.get(CSN_KEY) {
+        if bytes.len() == 8 {
+            max = u64::from_be_bytes(bytes[..8].try_into().expect("length checked"));
+        }
+    }
     if let Ok(items) = tx.scan_prefix(CHANGELOG_PREFIX.as_bytes()) {
         for item in items.flatten() {
             let key = item.0;
@@ -815,7 +907,12 @@ pub fn append_changes(
 ) -> Result<u64> {
     let mut sequence = 0u16;
     for (key, value) in writes {
-        if key.starts_with(CHANGELOG_PREFIX.as_bytes()) || key.as_slice() == CSN_KEY {
+        if key.starts_with(CHANGELOG_PREFIX.as_bytes())
+            || key.starts_with(AUDIT_PREFIX.as_bytes())
+            || key.as_slice() == CSN_KEY
+            || key.as_slice() == AUDIT_HEAD_KEY
+            || key.as_slice() == AUDIT_ANCHOR_KEY
+        {
             continue;
         }
         tx.set(&change_key(csn, sequence), &encode_change(key, value))?;
@@ -862,6 +959,39 @@ pub fn list_changes(
         }
     }
     Ok(entries)
+}
+
+/// 删除 CSN 小于 `before_csn` 的变更日志，返回删除条数（用于日志归档后的清理）。
+pub fn prune_changes(tx: &mut dyn WriteTransaction, before_csn: u64) -> Result<u64> {
+    // 先记录 CSN 水位：日志清空后重启时不能回退到 1，否则会复用 CSN。
+    let watermark = max_csn(tx.as_read());
+    tx.set(CSN_KEY, &watermark.to_be_bytes())?;
+    let mut stale = Vec::new();
+    for pair in tx.scan_prefix(CHANGELOG_PREFIX.as_bytes())? {
+        let (key, _) = pair?;
+        if key.len() != CHANGELOG_PREFIX.len() + 10 {
+            continue;
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&key[CHANGELOG_PREFIX.len()..CHANGELOG_PREFIX.len() + 8]);
+        if u64::from_be_bytes(raw) < before_csn {
+            stale.push(key);
+        }
+    }
+    let removed = stale.len() as u64;
+    for key in stale {
+        tx.delete(&key)?;
+    }
+    Ok(removed)
+}
+
+/// 写入一条变更日志（供 PITR 重放补齐 CDC 历史）。
+pub fn write_change_entry(tx: &mut dyn WriteTransaction, entry: &ChangeEntry) -> Result<()> {
+    tx.set(
+        &change_key(entry.csn, entry.sequence),
+        &encode_change(&entry.key, &entry.value),
+    )?;
+    Ok(())
 }
 
 fn encode_change(key: &[u8], value: &Option<Vec<u8>>) -> Vec<u8> {
@@ -1228,11 +1358,18 @@ fn encode_table(table: &Table) -> Vec<u8> {
             }
         }
     }
-    encode_revisioned(TABLE_TYPE, 8, &payload)
+    let declared: Vec<(usize, &Column)> = table.columns.iter().enumerate().collect();
+    payload.extend_from_slice(&(declared.len() as u16).to_be_bytes());
+    for (index, column) in declared {
+        payload.extend_from_slice(&(index as u16).to_be_bytes());
+        push_str(&mut payload, column.declared_name());
+        payload.extend_from_slice(&(column.type_modifier as u32).to_be_bytes());
+    }
+    encode_revisioned(TABLE_TYPE, 9, &payload)
 }
 
 fn decode_table(bytes: &[u8]) -> Result<Table> {
-    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 8)
+    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 9)
         .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let name = cursor.string()?;
@@ -1259,6 +1396,8 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
             default: None,
             generated: None,
             type_ref: None,
+            declared_type: ty.default_declared_name().to_string(),
+            type_modifier: ty.default_type_modifier(),
         });
     }
     let pk_count = cursor.u16()? as usize;
@@ -1400,6 +1539,19 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
                 using,
                 check,
             });
+        }
+    }
+
+    if version >= 9 {
+        let count = cursor.u16()? as usize;
+        for _ in 0..count {
+            let index = cursor.u16()? as usize;
+            let name = cursor.string()?;
+            let modifier = cursor.u32()? as i32;
+            if let Some(column) = columns.get_mut(index) {
+                column.declared_type = name;
+                column.type_modifier = modifier;
+            }
         }
     }
 
@@ -2453,6 +2605,8 @@ mod tests {
                     default: None,
                     generated: None,
                     type_ref: None,
+                    declared_type: "bigint".into(),
+                    type_modifier: -1,
                 },
                 Column {
                     name: "name".into(),
@@ -2461,6 +2615,8 @@ mod tests {
                     default: None,
                     generated: None,
                     type_ref: None,
+                    declared_type: "text".into(),
+                    type_modifier: -1,
                 },
                 Column {
                     name: "amount".into(),
@@ -2472,6 +2628,8 @@ mod tests {
                     default: Some("0".into()),
                     generated: None,
                     type_ref: None,
+                    declared_type: "numeric".into(),
+                    type_modifier: ((10i32 << 16) | 2) + 4,
                 },
             ],
             primary_key: vec!["id".into()],

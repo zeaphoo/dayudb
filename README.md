@@ -1,111 +1,51 @@
 # dayudb（大鱼数据库）
 
-纯 Rust 编写的单机关系型数据库。目标能力对标 PostgreSQL，部分企业特性参考 Oracle；
-提供**嵌入式库**与**独立服务端**两种形态，共用同一套内核。
+纯 Rust 编写的**单机**关系型数据库，嵌入式与服务端共用同一内核。
 
-> 当前状态：M4 服务端已完成并归档；M5 已完成 schema 演进、外键、角色与表级权限、
-> 行级安全 RLS、`RETURNING`/`ON CONFLICT`；M6 已完成逻辑备份/恢复与监控视图。
-> 仍缺：分区表与 `JSONB`/新类型（M5）、物理备份与 PITR、在线 DDL、审计（M6）、
-> 向量化与并行执行（M7）。M4 包含 pgwire v3 简单/扩展查询、SCRAM、TLS、COPY、
-> LISTEN/NOTIFY、SQL 游标、SQL 预处理语句、`pg_catalog`/`information_schema`
-> 只读兼容视图、取消请求与优雅关闭；psql/psycopg2/SQLAlchemy/JDBC 已冒烟验证，
-> `pg_regress` 适配子集通过（见 `docs/compatibility.md`）。
+> **定位**：嵌入式优先、单进程、LSM 内核的关系型数据库；对外提供 **PostgreSQL v3 线协议**
+> 与一份明确可测的**客户端兼容契约**。
+> 兼容的是**协议与客户端**，不是 PostgreSQL 的实现、全部特性与运维生态。
 
-## 能力（M4）
+## 不是什么
 
-- 存储：Fjall（纯 Rust LSM），revisioned 磁盘格式，目录独占锁，`kill -9` 后已提交事务可恢复。
-- 类型：`UUID`、`ENUM`（`CREATE TYPE ... AS ENUM`）、`DOMAIN`（`CREATE DOMAIN`）、`JSONB`（规范化文本、`->`/`->>`/`@>`/`?`、常用 json 函数）、`BIGINT`、`DOUBLE PRECISION`、`NUMERIC(p,s)`、`TEXT`、`BOOLEAN`、`DATE`、`TIME`、
-  `TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL`、`BYTEA`、`NULL`；`CAST` 与三值逻辑。
-- `MERGE INTO ... USING ... ON ... WHEN MATCHED THEN UPDATE / WHEN NOT MATCHED THEN INSERT`。
-- 分区表：`PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES`、插入路由、父表并集读取、
-  `TRUNCATE`/`DROP TABLE` 连带处理，元数据见 `pg_class.relkind='p'` 与 `pg_inherits`。
-- 生成列：`GENERATED ALWAYS AS (expr) STORED`，写入时自动计算、显式写入返回 `428C9`。
-- 物化视图：`CREATE MATERIALIZED VIEW ... AS SELECT`、`REFRESH MATERIALIZED VIEW`、
-  `DROP MATERIALIZED VIEW`；元数据见 `pg_matviews` 与 `pg_class.relkind='m'`。
-- 函数与触发器：`CREATE [OR REPLACE] FUNCTION ... RETURNS ... LANGUAGE sql|plpgsql AS $$ ... $$`
-  （SQL 体或 PL/pgSQL 子集：`BEGIN/END`、`RETURN`、`IF/ELSIF/ELSE`、触发器内的 DML）、`DROP FUNCTION`；
-  `CREATE TRIGGER ... BEFORE|AFTER INSERT|UPDATE|DELETE ... WHEN (NEW./OLD.) EXECUTE FUNCTION`、
-  `DROP TRIGGER`。触发器只支持 `FOR EACH ROW`，BEFORE 只能放行或取消（不能改写行）。
-- DML 扩展：`INSERT/UPDATE/DELETE ... RETURNING`、`INSERT ... ON CONFLICT DO NOTHING /
-  DO UPDATE SET ... [WHERE ...]`（`excluded.col` 可用，复用 `UPDATE` 的完整校验）。
-- SQL：`CREATE/DROP TABLE`、`TRUNCATE`、`CREATE/DROP [UNIQUE] INDEX`、`INSERT`、`SELECT`
-  （`WHERE` / `ORDER BY` / `LIMIT` / `OFFSET` / `FOR UPDATE` / `FOR SHARE`）、`UPDATE`、`DELETE`、
-  `BEGIN [ISOLATION LEVEL ...]`、`COMMIT`、`ROLLBACK`、`SAVEPOINT` / `ROLLBACK TO` / `RELEASE`、
-  `EXPLAIN`、位置参数 `$1`。
-- 约束：主键（含复合）、`NOT NULL`、`UNIQUE`（含复合）、`CHECK`。
-- 行级安全：`ALTER TABLE ... ENABLE/DISABLE/FORCE ROW LEVEL SECURITY`、
-  `CREATE POLICY ... [AS PERMISSIVE|RESTRICTIVE] [FOR ...] [TO ...] [USING (...)] [WITH CHECK (...)]`、
-  `DROP POLICY`；`SELECT`/`UPDATE`/`DELETE` 按 `USING` 过滤，`INSERT`/`UPDATE` 按 `WITH CHECK` 校验；
-  超级用户绕过，属主默认绕过（`FORCE` 后受约束）；策略信息见 `pg_policy` / `pg_policies`。
-- 权限：`CREATE ROLE` / `DROP ROLE`、`GRANT`/`REVOKE` 表级 `SELECT/INSERT/UPDATE/DELETE/
-  TRUNCATE/REFERENCES/TRIGGER`、`ALTER TABLE ... OWNER TO`；属主与超级用户（`dayudb`）隐含全部权限，
-  越权返回 `42501`；服务端按启动包中的 `user` 判定身份，`pg_roles`/`pg_class.relowner`/
-  `information_schema.table_privileges` 返回真实数据。
-- 外键：列级 `REFERENCES`、表级 `FOREIGN KEY (...)`、`ALTER TABLE ADD CONSTRAINT ... FOREIGN KEY`；
-  `ON DELETE`/`ON UPDATE` 支持 `NO ACTION`/`RESTRICT`/`CASCADE`/`SET NULL`/`SET DEFAULT`，
-  子表写入校验（`23503`）、父表删改按动作传播、级联链在同一事务内完成；
-  被引用表 `DROP TABLE` 需 `CASCADE`、`TRUNCATE` 直接拒绝（`0A000`）、删列/改名同步维护引用。
-- Schema 演进：`ALTER TABLE ... RENAME TO`、`RENAME [COLUMN]`、`ADD [COLUMN]`、
-  `DROP [COLUMN] [CASCADE]`、`ALTER COLUMN ... SET/DROP DEFAULT`、`SET/DROP NOT NULL`、
-  `ADD CONSTRAINT ... UNIQUE/CHECK`、`DROP CONSTRAINT`。改名会同步重写行 key、索引定义与
-  `CHECK`/`DEFAULT` 文本；`ADD COLUMN` 会回填默认值；结构变更整体在一个事务内，失败全回滚。
-- 关系查询：`INNER/LEFT/RIGHT/FULL/CROSS JOIN`、`ON/USING`、表别名、多表 FROM、
-  `COUNT/SUM/AVG/MIN/MAX`、`GROUP BY`、`HAVING`、`DISTINCT`、标量/`IN`/`EXISTS`/相关子查询、派生表、
-  `UNION/INTERSECT/EXCEPT [ALL]`。
-- 模式对象：`CREATE/DROP VIEW`、`CREATE/DROP SEQUENCE`、`nextval`/`currval`/`setval`、列 `DEFAULT`。
-- 优化器：`ANALYZE` 采样统计（`null_frac`/`distinct`/min/max/MCV/等深直方图）、
-  基于 MCV 与直方图的选择率、代价模型、代价化索引选择、`EXPLAIN` 估算、
-  `EXPLAIN ANALYZE` 实际行数/耗时、会话级计划缓存（DDL/ANALYZE 失效）。
-- 服务端：`dayudb-server`，pgwire v3 启动、trust 或 SCRAM-SHA-256 认证、简单查询、扩展查询
-  （Parse/Bind/Describe/Execute/Sync/Close）、Describe 列元数据、文本/二进制格式码、
-  portal `max_rows` 分批与 `PortalSuspended`、扩展查询错误后 Sync 恢复、SQLSTATE 错误、I/T/E 事务状态；
-  提供 `pg_catalog`（`pg_class`/`pg_attribute`/`pg_index`/`pg_constraint`/`pg_database`/`pg_proc` 等）
-  与 `information_schema`（`tables`/`columns`/`schemata`/`views`/`sequences` 等）只读兼容视图，
-  psql `\d`/`\dt`/`\di`/`\dv`/`\dn`/`\l`/`\df` 可用。
-- 索引：复合索引、`ASC`/`DESC`、唯一索引、规则化索引选择。
-- 事务：`READ COMMITTED`（默认）、`REPEATABLE READ`、行级锁、死锁检测（`40P01`）、锁超时（`55P03`）。
-- 服务端能力：TLS（rustls）、`COPY`（文本）、`LISTEN/NOTIFY`、SQL 游标、
-  `PREPARE/EXECUTE/DEALLOCATE`、`SET/SHOW/RESET`、取消请求与优雅关闭。
-- 接口：Rust 嵌入式 API；`dayudb` CLI（REPL + `-c` 非交互）。
+- 不是 PostgreSQL 的分支或替代实现：存储、事务、执行器都不同，没有 `xmin/xmax`、VACUUM、WAL 归档。
+- 不支持 `pg_dump` / `pg_basebackup` / 复制 / 扩展 / `SERIALIZABLE`。
+- 不做分布式与多主。
 
-M5 不承诺（本轮）：`ALTER COLUMN ... TYPE`、主键增删、列级权限、`WITH GRANT OPTION`、
-`ALTER POLICY`、存储过程/触发器、
-物化视图、分区、`JSONB`、`MERGE`、延迟约束（`DEFERRABLE`）与 `MATCH FULL`；
-CSV/BINARY COPY、窗口函数/CTE 仍属后续里程碑；复制与分布式不做。
+完整的兼容边界见 [`docs/compatibility.md`](docs/compatibility.md)，
+SQL 与类型清单见 [`docs/sql-surface.md`](docs/sql-surface.md)、[`docs/type-mapping.md`](docs/type-mapping.md)。
 
-## 备份与监控
+## 现在能做什么
 
-```bash
-# 逻辑备份（在线，单读快照）
-dayudb ./data --backup dump.sql
-# 逻辑恢复（单事务，失败整体回滚）
-dayudb ./data --restore dump.sql
-# 变更日志（CDC）与当前 CSN
-dayudb ./data --csn
-dayudb ./data --changes --since 0 --limit 20
-```
+| 领域 | 能力 |
+| --- | --- |
+| 存储 | Fjall（纯 Rust LSM）、revisioned 磁盘格式、目录独占锁、`kill -9` 后已提交事务可恢复 |
+| 类型 | `BIGINT`、`DOUBLE`、`NUMERIC(p,s)`、`TEXT`、`BOOLEAN`、`DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL`、`BYTEA`、`JSONB`、`UUID`；`ENUM`/`DOMAIN` 作为 Catalog 对象（存储为 `TEXT`） |
+| 表 | 主键（必须有）、`UNIQUE`、`NOT NULL`、`CHECK`、外键与级联、`ALTER TABLE`（改名/增删列/默认值/约束）、`TRUNCATE` |
+| 查询 | 内外连接、子查询、聚合、`GROUP BY`/`HAVING`、`DISTINCT`、`UNION/INTERSECT/EXCEPT`、视图、派生表、`LIMIT/OFFSET`、`FOR UPDATE/SHARE` |
+| 写入 | `INSERT/UPDATE/DELETE ... RETURNING`、`ON CONFLICT`、`MERGE` |
+| 高级对象 | 物化视图、生成列、分区表（RANGE/LIST，无裁剪）、用户函数与行级触发器（SQL / PL-pgSQL 子集）、RLS、角色与表级权限 |
+| 事务 | `READ COMMITTED`（默认）、`REPEATABLE READ`、行锁、死锁检测 `40P01`、锁超时 `55P03`、savepoint |
+| 优化 | `ANALYZE` 采样统计（MCV + 等深直方图）、代价估算、索引选择、`EXPLAIN [ANALYZE]` |
+| 服务端 | pgwire v3 全部报文、trust / SCRAM-SHA-256、TLS、`COPY`（文本）、游标、`PREPARE`、`LISTEN/NOTIFY`、取消请求、`pg_catalog`/`information_schema` 只读投影 |
+| 运维 | 逻辑备份/恢复、KV 级物理快照、CDC、PITR 重放、审计日志（哈希链）、`pg_stat_activity`、`pg_stat_user_tables`、`pg_settings` |
 
-```sql
--- 当前连接与状态
-SELECT pid, usename, state, query FROM pg_catalog.pg_stat_activity;
--- 表行数
-SELECT relname, n_live_tup FROM pg_catalog.pg_stat_user_tables;
-```
-
-嵌入式 API：`dayudb::dump(&db)?` / `dayudb::restore(&db, &sql)?`；
-CDC/PITR：`dayudb::changes(&db, since, limit)?`、`dayudb::current_csn(&db)?`、
-`dayudb::apply_changes(&target, &entries)?`（物理基线 + 重放，见 `docs/operations.md`）。
+**当前不承诺**：窗口函数（`0A000`）、CTE、`ARRAY`、`INSERT ... SELECT`、
+`BETWEEN`、`ILIKE`、字符串/日期函数、`SERIALIZABLE`、在线 DDL。
+逐条状态以 `docs/sql-surface.md` 为准。
 
 ## 构建与测试
 
 ```bash
 cargo build --release
 cargo test --workspace
-./scripts/ci          # fmt + 依赖方向 + clippy + test + openspec 校验
-./scripts/pg-regress  # 启动临时服务端并跑 pg_regress 适配子集
+./scripts/ci          # fmt + 依赖方向 + clippy + test + 客户端冒烟 + openspec 校验
+./scripts/compat      # 真实客户端兼容矩阵（psql/psycopg/asyncpg/SQLAlchemy/JDBC/node）
+./scripts/bench       # 性能基线（point/scan/insert/mixed）
+./scripts/pg-regress  # 启动临时服务端跑 pg_regress 适配子集（需 PostgreSQL 客户端工具）
 ```
 
-## 嵌入式使用
+## 嵌入使用
 
 ```rust
 use dayudb::{Database, Value};
@@ -131,6 +71,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+同一数据目录同一时间只允许一个进程打开。
+
 ## 服务端
 
 ```bash
@@ -140,15 +82,19 @@ cargo run -p dayudb-server -- --data ./data --listen 127.0.0.1:7890
 # SCRAM-SHA-256 模式
 cargo run -p dayudb-server -- --data ./data --listen 127.0.0.1:7890 \
   --user fish --password secret
+```
 
+```bash
 psql "host=127.0.0.1 port=7890 user=test dbname=test" \
   -c "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT);" \
   -c "INSERT INTO t VALUES (1, 'fish');" \
   -c "SELECT * FROM t;"
 ```
 
-未提供 `--password` 时为 trust 认证；提供后启用 SCRAM-SHA-256。
-服务端支持 SIGINT/SIGTERM 停止接受新连接、关闭活跃连接并等待线程退出。
+- 认证只有单用户模式；`CREATE ROLE` 的角色只用于权限与 RLS，不能登录。
+- `database` 参数被忽略，始终是同一个库。
+- `server_version` 报 `16.0`，`SELECT version()` 会显示 `dayudb` 后缀。
+- 未提供 `--password` 时为 trust；提供后启用 SCRAM-SHA-256。
 
 启用 TLS：
 
@@ -160,28 +106,39 @@ dayudb-server --data ./data --tls-cert cert.pem --tls-key key.pem \
 psql "host=127.0.0.1 port=7890 user=fish dbname=test sslmode=require"
 ```
 
-
 ## 命令行
 
 ```bash
-# 非交互：执行一条 SQL
 dayudb ./data -c "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)"
 dayudb ./data -c "INSERT INTO t VALUES (1, 'alice'), (2, NULL)"
 dayudb ./data -c "SELECT id, name FROM t ORDER BY id"
 
-# 交互式 REPL（\q 退出，\? 帮助）
-dayudb ./data
+dayudb ./data                      # 交互式 REPL（\q 退出，\? 帮助）
+dayudb ./data --backup dump.sql    # 逻辑备份（在线，单读快照）
+dayudb ./data --restore dump.sql   # 逻辑恢复（单事务）
+dayudb ./data --physical-backup snap.bin          # KV 级物理快照（离线）
+dayudb ./data --export-changes chg.bin --since N  # 变更导出（PITR）
+dayudb ./data --csn                # 当前 CSN
+dayudb ./data --changes --since 0  # CDC
+dayudb ./data --audit              # 审计事件（TSV）
+dayudb ./data --verify-audit       # 校验审计哈希链
 ```
 
 非交互模式输出 TSV，NULL 显示为 `\N`；SQL 错误写 stderr 并以非零码退出。
 
-## 设计文档
+## 文档
 
-- `PLAN.md`：项目定位、能力矩阵与 M0–M7 里程碑。
-- `openspec/changes/bootstrap-dayudb/`：M0 的 proposal / design / tasks / specs。
-- `docs/architecture.md`：crate 分层与请求路径。
-- `docs/storage-format.md`：key 布局与磁盘编码。
-- `docs/compatibility.md`：客户端兼容性矩阵、已验证能力与已知差异。
+| 文件 | 内容 |
+| --- | --- |
+| [`PLAN.md`](PLAN.md) | 定位、现状、工作流 R0–R7、存储决策、非目标 |
+| [`docs/architecture.md`](docs/architecture.md) | crate 分层、请求路径、执行器形态、与 PG 的架构差异 |
+| [`docs/compatibility.md`](docs/compatibility.md) | 五层兼容契约、客户端分级、已知缺口、不承诺清单 |
+| [`docs/sql-surface.md`](docs/sql-surface.md) | 语句/表达式/函数的实测支持矩阵 |
+| [`docs/type-mapping.md`](docs/type-mapping.md) | 类型折叠、OID、二进制格式、隐式转换 |
+| [`docs/storage-format.md`](docs/storage-format.md) | key 布局与磁盘编码 |
+| [`docs/operations.md`](docs/operations.md) | 启动、认证、备份恢复、监控、PITR 边界、客户端矩阵 |
+| [`tests/compat/`](tests/compat/README.md) | 客户端兼容矩阵脚本与检查内容 |
+| [`tests/bench/`](tests/bench/README.md) | 性能基线、阈值与当前参考值 |
 
 ## 许可
 

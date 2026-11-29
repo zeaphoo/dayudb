@@ -3,7 +3,7 @@
 //! 这些视图不是磁盘上的表，而是在查询计划阶段按需从 Catalog 投影出来；
 //! 目的是让 psql、JDBC 与 ORM 的元数据查询可以直接复用。
 
-use dayudb_catalog::{self as catalog, ColumnType};
+use dayudb_catalog::{self as catalog, ArrayKind, ColumnType};
 use dayudb_storage::ReadTransaction;
 
 use crate::exec::{ColumnMeta, Relation};
@@ -87,6 +87,7 @@ pub(crate) fn relation(
         "pg_class" => Some(pg_class(rt, alias)?),
         "pg_namespace" => Some(pg_namespace(alias)),
         "pg_am" => Some(pg_am(alias)),
+        "pg_opclass" => Some(pg_opclass(alias)),
         "pg_attribute" => Some(pg_attribute(rt, alias)?),
         "pg_attrdef" => Some(pg_attrdef(rt, alias)?),
         "pg_type" => Some(pg_type(rt, alias)?),
@@ -223,25 +224,12 @@ pub(crate) fn type_oid(ty: ColumnType) -> i64 {
         ColumnType::Bytea => 17,
         ColumnType::Jsonb => 3802,
         ColumnType::Uuid => 2950,
+        ColumnType::Array(kind) => match kind {
+            ArrayKind::Text => 1009,
+            ArrayKind::BigInt => 1016,
+            ArrayKind::Boolean => 1000,
+        },
     })
-}
-
-pub(crate) fn type_name(ty: ColumnType) -> &'static str {
-    match ty {
-        ColumnType::BigInt => "bigint",
-        ColumnType::Double => "double precision",
-        ColumnType::Numeric { .. } => "numeric",
-        ColumnType::Text => "text",
-        ColumnType::Boolean => "boolean",
-        ColumnType::Date => "date",
-        ColumnType::Time => "time without time zone",
-        ColumnType::Timestamp => "timestamp without time zone",
-        ColumnType::TimestampTz => "timestamp with time zone",
-        ColumnType::Interval => "interval",
-        ColumnType::Bytea => "bytea",
-        ColumnType::Jsonb => "jsonb",
-        ColumnType::Uuid => "uuid",
-    }
 }
 
 pub(crate) fn type_size(ty: ColumnType) -> i64 {
@@ -253,15 +241,94 @@ pub(crate) fn type_size(ty: ColumnType) -> i64 {
         ColumnType::Date => 4,
         ColumnType::Time | ColumnType::Timestamp | ColumnType::TimestampTz => 8,
         ColumnType::Interval => 16,
+        ColumnType::Array(_) => -1,
     }
 }
 
-pub(crate) fn type_modifier(ty: ColumnType) -> i64 {
-    match ty {
-        ColumnType::Numeric { precision, scale } => {
-            ((i64::from(precision) << 16) | i64::from(scale)) + 4
-        }
-        _ => -1,
+/// 声明类型名 → PG 类型 OID；未知时回落到规范类型。
+pub(crate) fn declared_oid(name: &str, canonical: ColumnType) -> i64 {
+    match name {
+        "bool" => 16,
+        "bytea" => 17,
+        "char" => 18,
+        "name" => 19,
+        "int8" => 20,
+        "int2" => 21,
+        "int4" => 23,
+        "regproc" => 24,
+        "text" => 25,
+        "oid" => 26,
+        "json" => 114,
+        "float4" => 700,
+        "float8" => 701,
+        "bpchar" => 1042,
+        "varchar" => 1043,
+        "date" => 1082,
+        "time" => 1083,
+        "timestamp" => 1114,
+        "timestamptz" => 1184,
+        "interval" => 1186,
+        "numeric" => 1700,
+        "regclass" => 2205,
+        "regtype" => 2206,
+        "uuid" => 2950,
+        "jsonb" => 3802,
+        "regnamespace" => 4089,
+        "regrole" => 4096,
+        _ => type_oid(canonical),
+    }
+}
+
+pub(crate) fn declared_size(name: &str, canonical: ColumnType) -> i64 {
+    match name {
+        "bool" | "char" => 1,
+        "int2" => 2,
+        "int4" | "float4" | "date" | "oid" | "regproc" | "regclass" | "regtype"
+        | "regnamespace" | "regrole" => 4,
+        "int8" | "float8" | "time" | "timestamp" | "timestamptz" | "interval" | "uuid" => 8,
+        "name" => 64,
+        _ => type_size(canonical),
+    }
+}
+
+fn declared_byval(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "char"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "float4"
+            | "float8"
+            | "date"
+            | "time"
+            | "timestamp"
+            | "timestamptz"
+            | "oid"
+            | "regproc"
+            | "regclass"
+            | "regtype"
+            | "regnamespace"
+            | "regrole"
+    )
+}
+
+/// `information_schema.columns.data_type`。
+pub(crate) fn declared_data_type(name: &str) -> &str {
+    match name {
+        "int2" => "smallint",
+        "int4" => "integer",
+        "int8" => "bigint",
+        "float4" => "real",
+        "float8" => "double precision",
+        "bool" => "boolean",
+        "varchar" => "character varying",
+        "bpchar" => "character",
+        "timestamp" => "timestamp without time zone",
+        "timestamptz" => "timestamp with time zone",
+        "time" => "time without time zone",
+        other => other,
     }
 }
 
@@ -675,6 +742,7 @@ fn pg_index(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(" ");
+            let opclasses = vec!["0"; index.column_numbers.len()].join(" ");
             vec![
                 integer(index.oid),
                 integer(index.table_oid),
@@ -692,7 +760,7 @@ fn pg_index(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
                 boolean(true),
                 boolean(false),
                 text(attnums),
-                text("0"),
+                text(opclasses),
                 text("0"),
                 text("0"),
                 Value::Null,
@@ -1269,6 +1337,33 @@ fn pg_roles(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
     Ok(relation_with(alias, "pg_roles", columns, rows))
 }
 
+fn pg_opclass(alias: Option<&str>) -> Relation {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("opcmethod", ColumnType::BigInt),
+        ("opcname", ColumnType::Text),
+        ("opcnamespace", ColumnType::BigInt),
+        ("opcowner", ColumnType::BigInt),
+        ("opcfamily", ColumnType::BigInt),
+        ("opcintype", ColumnType::BigInt),
+        ("opcdefault", ColumnType::Boolean),
+        ("opckeytype", ColumnType::BigInt),
+    ];
+    // dayudb 只有默认 btree 操作符类；`indclass` 里的 0 指向它。
+    let rows = vec![vec![
+        integer(0),
+        integer(403),
+        text("default"),
+        integer(PG_CATALOG_NAMESPACE),
+        integer(OWNER_OID),
+        integer(0),
+        integer(25),
+        boolean(true),
+        integer(0),
+    ]];
+    relation_with(alias, "pg_opclass", columns, rows)
+}
+
 fn pg_attribute(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
     let columns = &[
         ("attrelid", ColumnType::BigInt),
@@ -1304,30 +1399,26 @@ fn pg_attribute(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relatio
             rows.push(vec![
                 integer(relid),
                 text(&column.name),
-                integer(column.type_ref.as_deref().map_or_else(
-                    || type_oid(column.ty),
-                    |reference| object_oid("type", named_type_name(reference)),
-                )),
+                integer(if let Some(reference) = &column.type_ref {
+                    object_oid("type", named_type_name(reference))
+                } else {
+                    declared_oid(column.declared_name(), column.ty)
+                }),
                 integer(-1),
                 integer(if column.type_ref.is_some() {
                     -1
                 } else {
-                    type_size(column.ty)
+                    declared_size(column.declared_name(), column.ty)
                 }),
                 integer(index as i64 + 1),
                 integer(0),
                 integer(-1),
-                integer(type_modifier(column.ty)),
-                boolean(matches!(
-                    column.ty,
-                    ColumnType::BigInt
-                        | ColumnType::Double
-                        | ColumnType::Boolean
-                        | ColumnType::Date
-                        | ColumnType::Time
-                        | ColumnType::Timestamp
-                        | ColumnType::TimestampTz
-                )),
+                integer(if column.type_ref.is_some() {
+                    -1
+                } else {
+                    i64::from(column.type_modifier)
+                }),
+                boolean(column.type_ref.is_none() && declared_byval(column.declared_name())),
                 text("i"),
                 text("p"),
                 Value::Null,
@@ -1440,13 +1531,18 @@ fn pg_type(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
     let types = [
         (16, "bool", 1, true, "B"),
         (17, "bytea", -1, false, "U"),
+        (18, "char", 1, true, "S"),
+        (19, "name", 64, false, "S"),
         (20, "int8", 8, true, "N"),
         (21, "int2", 2, true, "N"),
         (23, "int4", 4, true, "N"),
+        (24, "regproc", 4, true, "N"),
         (25, "text", -1, false, "S"),
         (26, "oid", 4, true, "N"),
+        (114, "json", -1, false, "U"),
         (700, "float4", 4, true, "N"),
         (701, "float8", 8, true, "N"),
+        (1042, "bpchar", -1, false, "S"),
         (1043, "varchar", -1, false, "S"),
         (1082, "date", 4, true, "D"),
         (1083, "time", 8, true, "D"),
@@ -1456,6 +1552,10 @@ fn pg_type(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
         (1700, "numeric", -1, false, "N"),
         (2205, "regclass", 4, true, "N"),
         (2206, "regtype", 4, true, "N"),
+        (2950, "uuid", 16, false, "U"),
+        (3802, "jsonb", -1, false, "U"),
+        (4089, "regnamespace", 4, true, "N"),
+        (4096, "regrole", 4, true, "N"),
     ];
     let mut rows: Vec<Vec<Value>> = types
         .iter()
@@ -1588,24 +1688,6 @@ fn pg_collation(alias: Option<&str>) -> Relation {
     relation_with(alias, "pg_collation", columns, Vec::new())
 }
 
-fn udt_name(ty: ColumnType) -> &'static str {
-    match ty {
-        ColumnType::BigInt => "int8",
-        ColumnType::Double => "float8",
-        ColumnType::Numeric { .. } => "numeric",
-        ColumnType::Text => "text",
-        ColumnType::Boolean => "bool",
-        ColumnType::Date => "date",
-        ColumnType::Time => "time",
-        ColumnType::Timestamp => "timestamp",
-        ColumnType::TimestampTz => "timestamptz",
-        ColumnType::Interval => "interval",
-        ColumnType::Bytea => "bytea",
-        ColumnType::Jsonb => "jsonb",
-        ColumnType::Uuid => "uuid",
-    }
-}
-
 fn information_schema_tables(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
     let columns = &[
         ("table_catalog", ColumnType::Text),
@@ -1716,7 +1798,8 @@ fn information_schema_columns(rt: &dyn ReadTransaction, alias: Option<&str>) -> 
                 &table.name,
                 &column.name,
                 index + 1,
-                column.ty,
+                column.declared_name(),
+                column.type_modifier,
                 column.type_ref.as_deref().map(named_type_name),
                 column.not_null,
                 column.default.as_deref(),
@@ -1730,7 +1813,8 @@ fn information_schema_columns(rt: &dyn ReadTransaction, alias: Option<&str>) -> 
                 &view.name,
                 column,
                 index + 1,
-                ColumnType::Text,
+                "text",
+                -1,
                 None,
                 false,
                 None,
@@ -1751,17 +1835,32 @@ fn information_schema_column_row(
     table: &str,
     column: &str,
     position: usize,
-    ty: ColumnType,
+    declared: &str,
+    modifier: i32,
     named_type: Option<&str>,
     not_null: bool,
     default: Option<&str>,
     updatable: &str,
 ) -> Vec<Value> {
-    let (precision, scale) = match ty {
-        ColumnType::BigInt => (Some(64), Some(0)),
-        ColumnType::Double => (Some(53), Some(0)),
-        ColumnType::Numeric { precision, scale } => {
-            (Some(i64::from(precision)), Some(i64::from(scale)))
+    let data_type = if named_type.is_some() {
+        "USER-DEFINED".to_string()
+    } else {
+        declared_data_type(declared).to_string()
+    };
+    let character_length = if matches!(declared, "varchar" | "bpchar") && modifier > 4 {
+        Some(i64::from(modifier - 4))
+    } else {
+        None
+    };
+    let (precision, scale) = match declared {
+        "int2" => (Some(16), Some(0)),
+        "int4" => (Some(32), Some(0)),
+        "int8" => (Some(64), Some(0)),
+        "float4" => (Some(24), Some(0)),
+        "float8" => (Some(53), Some(0)),
+        "numeric" if modifier > 4 => {
+            let value = i64::from(modifier - 4);
+            (Some(value >> 16), Some(value & 0xffff))
         }
         _ => (None, None),
     };
@@ -1773,8 +1872,8 @@ fn information_schema_column_row(
         integer(position as i64),
         default.map_or(Value::Null, text),
         text(if not_null { "NO" } else { "YES" }),
-        text(type_name(ty)),
-        Value::Null,
+        text(&data_type),
+        character_length.map_or(Value::Null, integer),
         Value::Null,
         precision.map_or(Value::Null, integer),
         precision.map_or(Value::Null, |_| integer(2)),
@@ -1792,8 +1891,8 @@ fn information_schema_column_row(
         Value::Null,
         Value::Null,
         Value::Null,
-        text("main"),
-        text(named_type.map_or_else(|| udt_name(ty), |name| name)),
+        Value::Null,
+        text(named_type.unwrap_or(declared)),
         Value::Null,
         Value::Null,
         Value::Null,

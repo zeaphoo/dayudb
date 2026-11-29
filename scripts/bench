@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# dayudb 性能基线。
+#
+# 用法：
+#   ./scripts/bench                          # 跑一遍并输出表格 + target/bench/results.jsonl
+#   ./scripts/bench --check tests/bench/baseline.jsonl   # 与基线比较
+#   ./scripts/bench --rows 50000 --ops 20000 --threads 8
+#   ./scripts/bench --durability sync
+#
+# 基线是机器相关的：换机器/换编译配置后请重新生成并提交。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+ROWS=10000
+OPS=4000
+THREADS=4
+DURABILITY=buffered
+CHECK=""
+
+while (($#)); do
+    case "$1" in
+        --rows) ROWS="$2"; shift ;;
+        --ops) OPS="$2"; shift ;;
+        --threads) THREADS="$2"; shift ;;
+        --durability) DURABILITY="$2"; shift ;;
+        --check) CHECK="$2"; shift ;;
+        -h | --help)
+            sed -n '2,12p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+echo "==> cargo build --release -p dayudb --example bench"
+cargo build --release -p dayudb --example bench >/dev/null
+
+BIN=target/release/examples/bench
+OUT=target/bench/results.jsonl
+mkdir -p target/bench
+: >"$OUT"
+
+for workload in point scan insert mixed; do
+    "$BIN" \
+        --workload "$workload" \
+        --rows "$ROWS" \
+        --ops "$OPS" \
+        --threads "$THREADS" \
+        --durability "$DURABILITY" \
+        --json | tee -a "$OUT"
+done
+
+python3 - "$OUT" <<'PY'
+import json
+import sys
+
+print()
+print(f"{'workload':10} {'ops/s':>14} {'p50_us':>9} {'p99_us':>9}")
+for line in open(sys.argv[1], encoding="utf-8"):
+    result = json.loads(line)
+    print(
+        f"{result['workload']:10} {result['ops_per_sec']:14.0f} "
+        f"{result['p50_us']:9d} {result['p99_us']:9d}"
+    )
+PY
+
+if [[ -n $CHECK ]]; then
+    python3 - "$CHECK" "$OUT" <<'PY'
+import json
+import os
+import sys
+
+min_ratio = float(os.environ.get("BENCH_MIN_RATIO", "0.70"))
+max_p99_ratio = float(os.environ.get("BENCH_MAX_P99_RATIO", "2.0"))
+
+
+def load(path):
+    return {r["workload"]: r for r in (json.loads(line) for line in open(path, encoding="utf-8"))}
+
+
+baseline = load(sys.argv[1])
+current = load(sys.argv[2])
+failed = False
+print()
+print(f"{'workload':10} {'ops/s ratio':>12} {'p99 ratio':>10} {'result':>8}")
+for workload, result in current.items():
+    reference = baseline.get(workload)
+    if reference is None:
+        print(f"{workload:10} {'-':>12} {'-':>10} {'SKIP':>8}")
+        continue
+    ops_ratio = result["ops_per_sec"] / max(reference["ops_per_sec"], 1e-9)
+    p99_ratio = result["p99_us"] / max(reference["p99_us"], 1)
+    ok = ops_ratio >= min_ratio and p99_ratio <= max_p99_ratio
+    failed = failed or not ok
+    print(f"{workload:10} {ops_ratio:12.2f} {p99_ratio:10.2f} {'PASS' if ok else 'FAIL':>8}")
+
+if failed:
+    print(
+        f"\nFAILED: 阈值 ops/s >= {min_ratio:.2f}× baseline，"
+        f"p99 <= {max_p99_ratio:.2f}× baseline",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print("\nbaseline check passed")
+PY
+fi

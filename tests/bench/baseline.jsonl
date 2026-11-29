@@ -1,0 +1,4 @@
+{"workload":"point","rows":10000,"ops":4000,"threads":4,"durability":"buffered","elapsed_ms":16.1,"ops_per_sec":248651.9,"p50_us":3,"p99_us":6}
+{"workload":"scan","rows":10000,"ops":4000,"threads":4,"durability":"buffered","elapsed_ms":25.7,"ops_per_sec":155550.3,"p50_us":6,"p99_us":8}
+{"workload":"insert","rows":10000,"ops":4000,"threads":4,"durability":"buffered","elapsed_ms":57.1,"ops_per_sec":69995.4,"p50_us":13,"p99_us":29}
+{"workload":"mixed","rows":10000,"ops":4000,"threads":4,"durability":"buffered","elapsed_ms":17.3,"ops_per_sec":231708.8,"p50_us":7,"p99_us":80}

@@ -18,6 +18,9 @@ pub struct LockManager {
     wake: Condvar,
     timeout: Mutex<Duration>,
     next_tx: Mutex<u64>,
+    /// 活跃事务的开始时间，用于 `max_txn_age` 强制回滚。
+    active: Mutex<HashMap<u64, Instant>>,
+    max_age: Mutex<Option<Duration>>,
 }
 
 #[derive(Debug, Default)]
@@ -42,6 +45,8 @@ impl LockManager {
             wake: Condvar::new(),
             timeout: Mutex::new(Duration::from_secs(5)),
             next_tx: Mutex::new(1),
+            active: Mutex::new(HashMap::new()),
+            max_age: Mutex::new(None),
         }
     }
 
@@ -49,10 +54,41 @@ impl LockManager {
         *self.timeout.lock().expect("lock timeout poisoned") = timeout;
     }
 
+    /// 长事务上限；`None` 或零值表示不限制。超限的事务在下一条语句前被强制回滚。
+    pub fn set_max_txn_age(&self, age: Option<Duration>) {
+        *self.max_age.lock().expect("max txn age poisoned") = age.filter(|age| !age.is_zero());
+    }
+
+    /// 事务是否已超过 `max_txn_age`。
+    #[must_use]
+    pub fn expired(&self, tx: u64) -> bool {
+        let Some(age) = *self.max_age.lock().expect("max txn age poisoned") else {
+            return false;
+        };
+        self.active
+            .lock()
+            .expect("active txns poisoned")
+            .get(&tx)
+            .is_some_and(|started| started.elapsed() >= age)
+    }
+
+    /// 当前活跃事务数与最老事务的持续时间（监控/诊断用）。
+    #[must_use]
+    pub fn active_transactions(&self) -> (usize, Option<Duration>) {
+        let active = self.active.lock().expect("active txns poisoned");
+        let oldest = active.values().map(Instant::elapsed).max();
+        (active.len(), oldest)
+    }
+
     fn allocate(&self) -> u64 {
         let mut next = self.next_tx.lock().expect("lock tx counter poisoned");
         let id = *next;
         *next += 1;
+        drop(next);
+        self.active
+            .lock()
+            .expect("active txns poisoned")
+            .insert(id, Instant::now());
         id
     }
 
@@ -113,6 +149,11 @@ impl LockManager {
         }
         state.waiting.remove(&tx);
         state.aborted.remove(&tx);
+        drop(state);
+        self.active
+            .lock()
+            .expect("active txns poisoned")
+            .remove(&tx);
         self.wake.notify_all();
     }
 }
@@ -210,6 +251,11 @@ impl BufferedTxn {
             finished: false,
             started: false,
         })
+    }
+
+    #[must_use]
+    pub fn tx_id(&self) -> u64 {
+        self.tx_id
     }
 
     pub fn set_isolation(&mut self, isolation: Isolation) -> Result<()> {

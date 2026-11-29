@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+# dayudb 客户端兼容矩阵。
+#
+# 用法：
+#   ./scripts/compat [--fast|--full] [--online] [--require CLIENT]... [--port N] [--keep]
+#
+#   --fast     只跑 psql（CI 快速子集）；默认 --full
+#   --online   允许把 JDBC 驱动与 node-postgres 下载到 target/compat/
+#   --require  指定客户端必须存在且通过，否则退出非零（可重复）
+#
+# 未安装的客户端记为 SKIP；任何实际运行的客户端失败都会导致整体失败。
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+MODE=full
+ONLINE=0
+KEEP=0
+PORT=${PORT:-7894}
+REQUIRE=()
+while (($#)); do
+    case "$1" in
+        --fast) MODE=fast ;;
+        --full) MODE=full ;;
+        --online) ONLINE=1 ;;
+        --require)
+            REQUIRE+=("${2:?--require needs a client name}")
+            shift
+            ;;
+        --port)
+            PORT="${2:?--port needs a number}"
+            shift
+            ;;
+        --keep) KEEP=1 ;;
+        -h | --help)
+            sed -n '2,13p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+PYTHON=${PYTHON:-python3}
+BIN=target/debug/dayudb-server
+COMPAT_DIR=target/compat
+
+if [[ ! -x $BIN ]]; then
+    echo "==> cargo build -p dayudb-server"
+    cargo build -p dayudb-server || exit 1
+fi
+
+DATA=$(mktemp -d)
+LOG=$(mktemp)
+"$BIN" --data "$DATA" --listen "127.0.0.1:$PORT" >"$LOG" 2>&1 &
+SERVER_PID=$!
+
+cleanup() {
+    if [[ $KEEP -eq 0 ]]; then
+        kill "$SERVER_PID" 2>/dev/null
+        wait "$SERVER_PID" 2>/dev/null
+        rm -rf "$DATA" "$LOG"
+    else
+        echo "server: pid=$SERVER_PID data=$DATA log=$LOG"
+    fi
+}
+trap cleanup EXIT
+
+READY=0
+for _ in $(seq 1 100); do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        break
+    fi
+    if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
+        READY=1
+        break
+    fi
+    sleep 0.1
+done
+if [[ $READY -ne 1 ]]; then
+    echo "server failed to start on 127.0.0.1:$PORT:" >&2
+    cat "$LOG" >&2
+    exit 1
+fi
+
+export PGHOST=127.0.0.1 PGPORT="$PORT" PGUSER=test PGDATABASE=test
+export DAYUDB_DSN="host=127.0.0.1 port=$PORT user=test dbname=test"
+export DAYUDB_URL_PLAIN="postgres://test@127.0.0.1:$PORT/test"
+if "$PYTHON" -c "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec('psycopg') else 1)" 2>/dev/null; then
+    export DAYUDB_URL="postgresql+psycopg://test@127.0.0.1:$PORT/test"
+else
+    export DAYUDB_URL="postgresql+psycopg2://test@127.0.0.1:$PORT/test"
+fi
+
+if [[ $ONLINE -eq 1 ]]; then
+    mkdir -p "$COMPAT_DIR"
+    if [[ -z ${PGJDBC_JAR:-} && ! -f $COMPAT_DIR/postgresql.jar ]]; then
+        echo "==> 下载 PostgreSQL JDBC 驱动"
+        curl -fsSL --retry 5 --retry-delay 1 --retry-all-errors -o "$COMPAT_DIR/postgresql.jar" \
+            https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar ||
+            rm -f "$COMPAT_DIR/postgresql.jar"
+    fi
+    if [[ ! -d $COMPAT_DIR/node/node_modules/pg ]] && command -v npm >/dev/null; then
+        echo "==> 安装 node-postgres"
+        mkdir -p "$COMPAT_DIR/node"
+        (cd "$COMPAT_DIR/node" && npm install --silent --no-audit --no-fund pg@8 >/dev/null 2>&1) || true
+    fi
+fi
+
+NAMES=()
+STATUSES=()
+DETAILS=()
+FAILED=0
+
+add() {
+    NAMES+=("$1")
+    STATUSES+=("$2")
+    DETAILS+=("$3")
+}
+
+record_result() {
+    local name=$1 status=$2 out=$3 detail
+    detail=$(printf '%s\n' "$out" | tail -1)
+    if [[ $status -eq 0 ]]; then
+        add "$name" PASS "${detail:-ok}"
+    else
+        [[ -z $detail ]] && detail="exit $status"
+        add "$name" FAIL "$detail"
+        FAILED=1
+    fi
+}
+
+run_check() {
+    local name=$1
+    shift
+    local out status
+    out=$(timeout "${COMPAT_TIMEOUT:-60}" "$@" 2>&1)
+    status=$?
+    record_result "$name" "$status" "$out"
+}
+
+run_check_fn() {
+    local name=$1 out status
+    local fn=$2
+    out=$("$fn" 2>&1)
+    status=$?
+    record_result "$name" "$status" "$out"
+}
+
+python_has() {
+    "$PYTHON" -c "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)" "$1" 2>/dev/null
+}
+
+check_psql() {
+    local out expected
+    out=$(psql -X -q -t -A -v ON_ERROR_STOP=1 -f tests/compat/psql.sql 2>&1) || {
+        echo "$out"
+        return 1
+    }
+    expected=$(cat tests/compat/psql.expected)
+    if [[ "$out" != "$expected" ]]; then
+        echo "unexpected output:"
+        printf '%s\n' "$out"
+        return 1
+    fi
+    psql -X -q -v ON_ERROR_STOP=1 -c '\d compat_psql' >/dev/null 2>&1 || {
+        echo "\\d compat_psql failed"
+        return 1
+    }
+    # 多语句原子性：整串失败必须整体回滚
+    if psql -X -q -v ON_ERROR_STOP=1 -c "CREATE TABLE compat_atomic (id BIGINT PRIMARY KEY); INSERT INTO compat_atomic VALUES (1); SELECT * FROM compat_missing" >/dev/null 2>&1; then
+        echo "multi-statement batch should have failed"
+        return 1
+    fi
+    if psql -X -q -t -A -c "SELECT count(*) FROM compat_atomic" >/dev/null 2>&1; then
+        echo "multi-statement batch was not rolled back"
+        return 1
+    fi
+    psql -X -q -c "DROP TABLE compat_psql" >/dev/null 2>&1
+    psql -X -q -c "DROP TABLE IF EXISTS compat_atomic" >/dev/null 2>&1
+    echo "psql ok"
+}
+
+JDBC_JAR=${PGJDBC_JAR:-}
+if [[ -z $JDBC_JAR && -f $COMPAT_DIR/postgresql.jar ]]; then
+    JDBC_JAR=$COMPAT_DIR/postgresql.jar
+fi
+
+check_jdbc() {
+    local classes=$COMPAT_DIR/classes
+    mkdir -p "$classes"
+    javac -cp "$JDBC_JAR" -d "$classes" tests/compat/JdbcClient.java >/dev/null 2>&1 || {
+        echo "javac failed"
+        return 1
+    }
+    java -cp "$JDBC_JAR:$classes" JdbcClient "jdbc:postgresql://127.0.0.1:$PORT/test" test
+}
+
+check_node() {
+    NODE_PATH="$COMPAT_DIR/node/node_modules${NODE_PATH:+:$NODE_PATH}" \
+        node tests/compat/node_client.js "$DAYUDB_URL_PLAIN"
+}
+
+client_available_psql() { command -v psql >/dev/null; }
+client_available_psycopg2() { python_has psycopg2 || python_has psycopg; }
+client_available_sqlalchemy() { python_has sqlalchemy && (python_has psycopg2 || python_has psycopg); }
+client_available_asyncpg() { python_has asyncpg; }
+client_available_jdbc() {
+    command -v java >/dev/null && command -v javac >/dev/null && [[ -n $JDBC_JAR ]]
+}
+client_available_node() {
+    command -v node >/dev/null &&
+        NODE_PATH="$COMPAT_DIR/node/node_modules" node -e "require.resolve('pg')" >/dev/null 2>&1
+}
+
+run_client() {
+    local name=$1
+    case "$name" in
+        psql) run_check_fn psql check_psql ;;
+        psycopg2) run_check psycopg2 "$PYTHON" tests/compat/psycopg_client.py ;;
+        sqlalchemy) run_check sqlalchemy "$PYTHON" tests/compat/sqlalchemy_client.py ;;
+        asyncpg) run_check asyncpg "$PYTHON" tests/compat/asyncpg_client.py ;;
+        jdbc) run_check_fn jdbc check_jdbc ;;
+        node) run_check_fn node check_node ;;
+    esac
+}
+
+skip_hint() {
+    case "$1" in
+        psql) echo "psql not found" ;;
+        psycopg2) echo "python 模块 psycopg2/psycopg 未安装" ;;
+        sqlalchemy) echo "python 模块 sqlalchemy + psycopg2/psycopg 未安装" ;;
+        asyncpg) echo "python 模块 asyncpg 未安装" ;;
+        jdbc) echo "需要 java/javac 与驱动（--online 或 PGJDBC_JAR）" ;;
+        node) echo "需要 node 与 pg 模块（--online）" ;;
+    esac
+}
+
+if [[ $MODE == fast ]]; then
+    CLIENTS=(psql)
+else
+    CLIENTS=(psql psycopg2 sqlalchemy asyncpg jdbc node)
+fi
+
+for name in "${CLIENTS[@]}"; do
+    if "client_available_$name"; then
+        run_client "$name"
+    else
+        add "$name" SKIP "$(skip_hint "$name")"
+    fi
+done
+
+RAN=0
+for status in "${STATUSES[@]}"; do
+    [[ $status != SKIP ]] && RAN=$((RAN + 1))
+done
+
+echo ""
+printf '%-12s %-6s %s\n' CLIENT STATUS DETAIL
+for i in "${!NAMES[@]}"; do
+    printf '%-12s %-6s %s\n' "${NAMES[$i]}" "${STATUSES[$i]}" "${DETAILS[$i]}"
+done
+echo ""
+
+PASSED=0
+SKIPPED=0
+for status in "${STATUSES[@]}"; do
+    case "$status" in
+        PASS) PASSED=$((PASSED + 1)) ;;
+        SKIP) SKIPPED=$((SKIPPED + 1)) ;;
+        *) ;;
+    esac
+done
+echo "summary: ${PASSED} passed, ${FAILED} failed, ${SKIPPED} skipped (mode=$MODE)"
+
+if ((${#REQUIRE[@]})); then
+    for name in "${REQUIRE[@]}"; do
+        found=0
+        for i in "${!NAMES[@]}"; do
+            if [[ ${NAMES[$i]} == "$name" ]]; then
+                found=1
+                if [[ ${STATUSES[$i]} != PASS ]]; then
+                    echo "--require $name: ${STATUSES[$i]}" >&2
+                    FAILED=1
+                fi
+            fi
+        done
+        if [[ $found -eq 0 ]]; then
+            echo "--require $name: 客户端不在本次矩阵中" >&2
+            FAILED=1
+        fi
+    done
+fi
+
+if [[ $RAN -eq 0 ]]; then
+    echo "没有可运行的客户端（全部 SKIP）" >&2
+    exit 1
+fi
+exit "$([[ $FAILED -eq 0 ]] && echo 0 || echo 1)"

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use clap::Parser;
-use dayudb::Database;
+use dayudb::{AuditMode, Database, Durability, Options};
 
 #[derive(Debug, Parser)]
 #[command(name = "dayudb-server", about = "dayudb pgwire 服务端", version)]
@@ -35,11 +35,46 @@ struct Cli {
     /// TLS 私钥 PEM
     #[arg(long)]
     tls_key: Option<PathBuf>,
+
+    /// 长事务上限（秒）；超限事务在下一条语句前被回滚，0 表示不限制
+    #[arg(long = "max-txn-age", default_value_t = 0)]
+    max_txn_age: u64,
+
+    /// 持久化强度：sync（默认）或 buffered（性能优先，掉电可能丢失最近提交）
+    #[arg(long = "durability", default_value = "sync")]
+    durability: String,
+
+    /// 审计模式：off（默认）、ddl、all
+    #[arg(long = "audit-mode", default_value = "off")]
+    audit_mode: String,
 }
 
 fn main() {
     let cli = Cli::parse();
-    let database = match Database::open(&cli.data) {
+    let durability = match cli.durability.as_str() {
+        "sync" => Durability::Sync,
+        "buffered" => Durability::Buffered,
+        other => {
+            eprintln!("ERROR: unknown durability `{other}` (expected sync or buffered)");
+            std::process::exit(1);
+        }
+    };
+    let max_txn_age = (cli.max_txn_age > 0).then(|| Duration::from_secs(cli.max_txn_age));
+    let Some(audit) = AuditMode::parse(&cli.audit_mode) else {
+        eprintln!(
+            "ERROR: unknown audit mode `{}` (expected off, ddl or all)",
+            cli.audit_mode
+        );
+        std::process::exit(1);
+    };
+    let database = match Database::open_with(
+        &cli.data,
+        Options {
+            durability,
+            max_txn_age,
+            audit,
+        },
+    ) {
         Ok(database) => Arc::new(database),
         Err(error) => {
             eprintln!(

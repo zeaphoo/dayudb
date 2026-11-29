@@ -2,11 +2,13 @@
 
 pub mod activity;
 pub mod ast;
+pub mod audit;
 mod catalog_views;
 mod exec;
 pub mod json;
 pub mod lexer;
 pub mod parser;
+pub mod snapshot;
 mod txn;
 pub mod value;
 
@@ -17,6 +19,7 @@ use std::time::{Duration, Instant};
 use dayudb_catalog::{ColumnType, Error as CatalogError};
 use dayudb_storage::{Engine, Error as StorageError, WriteTransaction};
 
+pub use audit::{AuditEvent, AuditMode, AuditVerification};
 pub use txn::LockManager;
 pub use value::Value;
 
@@ -129,6 +132,15 @@ impl QueryResult {
     }
 }
 
+/// `Session::stream_select` 的一批结果；`last_key` 用作下一批的 keyset 起点。
+#[derive(Debug, Clone, Default)]
+pub struct StreamBatch {
+    pub columns: Vec<ColumnInfo>,
+    pub rows: Vec<Vec<Value>>,
+    pub last_key: Option<Vec<u8>>,
+    pub done: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Cursor {
     result: QueryResult,
@@ -141,6 +153,7 @@ pub struct Session {
     locks: Arc<LockManager>,
     ctx: exec::ExecContext,
     tx: Option<txn::BufferedTxn>,
+    implicit: bool,
     aborted: bool,
     cache: HashMap<String, ast::Statement>,
     prepared: HashMap<String, ast::Statement>,
@@ -148,6 +161,8 @@ pub struct Session {
     settings: HashMap<String, String>,
     user: String,
     pid: i64,
+    audit: AuditMode,
+    client: Option<String>,
 }
 
 impl Session {
@@ -164,6 +179,7 @@ impl Session {
             engine,
             locks,
             tx: None,
+            implicit: false,
             aborted: false,
             cache: HashMap::new(),
             prepared: HashMap::new(),
@@ -171,6 +187,8 @@ impl Session {
             settings: default_settings(),
             user: dayudb_catalog::BOOTSTRAP_USER.to_string(),
             pid,
+            audit: AuditMode::Off,
+            client: None,
         }
     }
 
@@ -187,6 +205,27 @@ impl Session {
         self.user = user;
     }
 
+    /// 设置审计模式；`off` 关闭。
+    pub fn set_audit_mode(&mut self, mode: AuditMode) {
+        self.audit = mode;
+    }
+
+    #[must_use]
+    pub fn audit_mode(&self) -> AuditMode {
+        self.audit
+    }
+
+    /// 服务端在握手后设置客户端地址，用于审计事件。
+    pub fn set_client(&mut self, client: Option<String>) {
+        self.client = client;
+    }
+
+    /// 读取会话参数（如 `application_name`）。
+    #[must_use]
+    pub fn setting(&self, name: &str) -> Option<&str> {
+        self.settings.get(name).map(String::as_str)
+    }
+
     /// 会话在后端进程内的编号，对应 `pg_stat_activity.pid`。
     #[must_use]
     pub fn pid(&self) -> i64 {
@@ -197,23 +236,125 @@ impl Session {
     pub fn transaction_status(&self) -> u8 {
         if self.aborted {
             b'E'
-        } else if self.tx.is_some() {
+        } else if self.tx.is_some() && !self.implicit {
             b'T'
         } else {
             b'I'
         }
     }
 
-    /// 仅用于扩展查询的 Describe：在不修改数据的前提下推断 SELECT 的结果列。
+    /// 是否存在活跃事务（显式或隐式）。
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// 服务端在 Simple Query 整串或 Extended Query 周期开始时建立隐式事务。
+    /// 已有事务（显式或隐式）时不重复开启；对外状态仍为 `I`。
+    pub fn begin_implicit(&mut self) -> Result<()> {
+        if self.tx.is_some() {
+            return Ok(());
+        }
+        self.tx = Some(txn::BufferedTxn::new(
+            Arc::clone(&self.engine),
+            Arc::clone(&self.locks),
+            ast::Isolation::ReadCommitted,
+        )?);
+        self.implicit = true;
+        Ok(())
+    }
+
+    /// 提交当前隐式事务；显式事务不受影响。提交冲突等错误会返回给调用方。
+    pub fn commit_implicit(&mut self) -> Result<()> {
+        if !self.implicit {
+            return Ok(());
+        }
+        self.implicit = false;
+        if let Some(tx) = self.tx.take() {
+            tx.commit()?;
+        }
+        self.aborted = false;
+        Ok(())
+    }
+
+    /// 回滚当前隐式事务；显式事务不受影响。
+    pub fn rollback_implicit(&mut self) {
+        if !self.implicit {
+            return;
+        }
+        self.implicit = false;
+        if let Some(tx) = self.tx.take() {
+            tx.rollback();
+        }
+        self.aborted = false;
+    }
+
+    /// 按上下文推断 `$n` 参数类型；无法确定时回落为 `TEXT`。
+    pub fn infer_parameter_types(
+        &mut self,
+        sql: &str,
+        param_count: usize,
+    ) -> Result<Vec<ColumnType>> {
+        let statement = parser::parse(sql)?;
+        if let Some(tx) = self.tx.as_ref() {
+            exec::infer_parameter_types(tx.as_read(), &mut self.ctx, &statement, param_count)
+        } else {
+            let read = self.engine.begin_read()?;
+            exec::infer_parameter_types(&*read, &mut self.ctx, &statement, param_count)
+        }
+    }
+
+    /// 扩展查询的 Describe：只从 Catalog 推断结果列，不执行语句、不产生副作用。
     pub fn describe(&mut self, sql: &str, params: &[Value]) -> Result<Option<Vec<ColumnInfo>>> {
+        let statement = parser::parse(sql)?;
+        let columns = if let Some(tx) = self.tx.as_ref() {
+            exec::describe_statement(tx.as_read(), &mut self.ctx, &statement, params)?
+        } else {
+            let read = self.engine.begin_read()?;
+            exec::describe_statement(&*read, &mut self.ctx, &statement, params)?
+        };
+        Ok(columns.map(|columns| {
+            columns
+                .into_iter()
+                .map(|column| ColumnInfo {
+                    name: column.name,
+                    ty: column.ty,
+                })
+                .collect()
+        }))
+    }
+
+    /// 最近一条语句从存储读取的行数（诊断用，供测试与后续 `EXPLAIN ANALYZE` 使用）。
+    #[must_use]
+    pub fn scan_rows(&self) -> u64 {
+        self.ctx.scanned_rows
+    }
+
+    /// 简单查询的流式读取；返回 `None` 表示该语句不支持流式，调用方应回退到物化执行。
+    /// `after` 是上一批最后一行的存储键（keyset 分页）。
+    pub fn stream_select(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        after: Option<&[u8]>,
+        max_rows: usize,
+    ) -> Result<Option<StreamBatch>> {
+        self.enforce_max_txn_age()?;
         let statement = parser::parse(sql)?;
         let ast::Statement::Select(query) = statement else {
             return Ok(None);
         };
-        let read = self.engine.begin_read()?;
-        let relation = exec::execute_query(&*read, &mut self.ctx, &query, params)?;
-        Ok(Some(
-            relation
+        if query.limit.is_some() || query.offset.is_some() {
+            return Ok(None);
+        }
+        let streamed = if let Some(tx) = self.tx.as_ref() {
+            exec::stream_select(tx.as_read(), &mut self.ctx, &query, params, after, max_rows)?
+        } else {
+            let read = self.engine.begin_read()?;
+            exec::stream_select(&*read, &mut self.ctx, &query, params, after, max_rows)?
+        };
+        Ok(streamed.map(|streamed| StreamBatch {
+            columns: streamed
                 .columns
                 .into_iter()
                 .map(|column| ColumnInfo {
@@ -221,7 +362,10 @@ impl Session {
                     ty: column.ty,
                 })
                 .collect(),
-        ))
+            rows: streamed.rows,
+            last_key: streamed.last_key,
+            done: streamed.done,
+        }))
     }
 
     pub fn set_lock_timeout(&self, timeout: Duration) {
@@ -230,12 +374,84 @@ impl Session {
 
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         activity::set_query(self.pid, activity::STATE_ACTIVE, sql);
+        if self.audit == AuditMode::Off {
+            let result = self.execute_inner(sql, params);
+            activity::set_query(self.pid, activity::STATE_IDLE, "");
+            return result;
+        }
+        let started = Instant::now();
         let result = self.execute_inner(sql, params);
         activity::set_query(self.pid, activity::STATE_IDLE, "");
+        self.record_audit(sql, &result, started.elapsed());
         result
     }
 
+    /// 失败事件在事务之外写入，回滚不会丢失。
+    fn record_audit(&self, sql: &str, result: &Result<QueryResult>, duration: Duration) {
+        let action = audit::classify(sql);
+        if !audit::should_audit(self.audit, action, result.is_err()) {
+            return;
+        }
+        let event = AuditEvent {
+            ts_micros: audit::now_micros(),
+            user: self.user.clone(),
+            pid: self.pid,
+            database: "main".into(),
+            client: self.client.clone(),
+            application: self
+                .settings
+                .get("application_name")
+                .filter(|value| !value.is_empty())
+                .cloned(),
+            action: action.as_str().to_string(),
+            statement: audit::truncate_statement(sql),
+            sqlstate: result
+                .as_ref()
+                .err()
+                .map(|error| error.sqlstate().to_string()),
+            affected: result
+                .as_ref()
+                .map(|result| {
+                    if result.affected > 0 {
+                        result.affected
+                    } else {
+                        result.rows.len() as u64
+                    }
+                })
+                .unwrap_or(0),
+            duration_us: duration.as_micros() as u64,
+            csn: 0,
+            prev_hash: Vec::new(),
+            hash: Vec::new(),
+        };
+        if let Err(error) = audit::append(&*self.engine, event) {
+            eprintln!("AUDIT ERROR: failed to append audit event: {error}");
+        }
+    }
+
+    /// `max_txn_age`：超限事务在下一条语句前强制回滚，释放 LSM 快照。
+    fn enforce_max_txn_age(&mut self) -> Result<()> {
+        let expired = self
+            .tx
+            .as_ref()
+            .is_some_and(|tx| self.locks.expired(tx.tx_id()));
+        if !expired {
+            return Ok(());
+        }
+        if let Some(tx) = self.tx.take() {
+            tx.rollback();
+        }
+        self.implicit = false;
+        self.aborted = false;
+        Err(Error::sql(
+            "25P03",
+            "transaction exceeded max_txn_age and was rolled back",
+        ))
+    }
+
     fn execute_inner(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
+        self.enforce_max_txn_age()?;
+        self.ctx.scanned_rows = 0;
         let statement = if let Some(cached) = self.cache.get(sql) {
             cached.clone()
         } else {
@@ -254,6 +470,28 @@ impl Session {
         statement: ast::Statement,
         params: &[Value],
     ) -> Result<QueryResult> {
+        // 显式事务内任何语句失败都进入 aborted（PG 语义）；事务控制语句自身除外。
+        let aborts_on_error = !matches!(
+            &statement,
+            ast::Statement::Begin { .. }
+                | ast::Statement::Commit
+                | ast::Statement::Rollback
+                | ast::Statement::RollbackTo(_)
+                | ast::Statement::ReleaseSavepoint(_)
+                | ast::Statement::SetTransaction { .. }
+        );
+        let result = self.execute_statement_inner(statement, params);
+        if result.is_err() && aborts_on_error && self.tx.is_some() && !self.implicit {
+            self.aborted = true;
+        }
+        result
+    }
+
+    fn execute_statement_inner(
+        &mut self,
+        statement: ast::Statement,
+        params: &[Value],
+    ) -> Result<QueryResult> {
         if self.aborted
             && !matches!(
                 statement,
@@ -268,15 +506,30 @@ impl Session {
 
         match statement {
             ast::Statement::Begin { isolation } => {
+                let isolation = isolation.unwrap_or(ast::Isolation::ReadCommitted);
+                if isolation == ast::Isolation::Serializable {
+                    return Err(Error::sql("0A000", "SERIALIZABLE is not supported in M2"));
+                }
+                if self.implicit {
+                    // 隐式事务块中的 BEGIN 把当前事务升级为显式，不重复开启。
+                    if isolation != ast::Isolation::ReadCommitted {
+                        if let Some(tx) = self.tx.as_mut() {
+                            tx.set_isolation(isolation).map_err(|_| {
+                                Error::sql(
+                                    "25001",
+                                    "cannot change isolation level after transaction start",
+                                )
+                            })?;
+                        }
+                    }
+                    self.implicit = false;
+                    return Ok(QueryResult::empty());
+                }
                 if self.tx.is_some() {
                     return Err(Error::sql(
                         "25001",
                         "there is already a transaction in progress",
                     ));
-                }
-                let isolation = isolation.unwrap_or(ast::Isolation::ReadCommitted);
-                if isolation == ast::Isolation::Serializable {
-                    return Err(Error::sql("0A000", "SERIALIZABLE is not supported in M2"));
                 }
                 self.tx = Some(txn::BufferedTxn::new(
                     Arc::clone(&self.engine),
@@ -306,6 +559,7 @@ impl Session {
                         tx.rollback();
                     }
                     self.aborted = false;
+                    self.implicit = false;
                     return Err(Error::sql(
                         "25P02",
                         "current transaction is aborted; COMMIT rolled back",
@@ -314,6 +568,7 @@ impl Session {
                 if let Some(tx) = self.tx.take() {
                     tx.commit()?;
                 }
+                self.implicit = false;
                 self.aborted = false;
                 self.cursors.retain(|_, cursor| cursor.hold);
                 Ok(QueryResult::empty())
@@ -322,6 +577,7 @@ impl Session {
                 if let Some(tx) = self.tx.take() {
                     tx.rollback();
                 }
+                self.implicit = false;
                 self.aborted = false;
                 self.cursors.clear();
                 Ok(QueryResult::empty())
@@ -523,6 +779,20 @@ impl Session {
                 }
                 Ok(QueryResult::empty())
             }
+            ast::Statement::BackupSnapshot { path } => {
+                let read = self.engine.begin_read()?;
+                if !self.ctx.is_superuser(&*read)? {
+                    return Err(Error::sql(
+                        "42501",
+                        "permission denied to back up the database",
+                    ));
+                }
+                let info = snapshot::backup(&*self.engine, std::path::Path::new(&path))?;
+                Ok(QueryResult {
+                    affected: info.entries,
+                    ..QueryResult::empty()
+                })
+            }
             ast::Statement::Select(query) => self.select(&query, params),
             other => self.mutate(other, params),
         }
@@ -635,7 +905,7 @@ impl Session {
             tx.refresh_snapshot()?;
             tx.mark_started();
             let result = exec::execute_mutation(tx, &mut self.ctx, statement, params);
-            if result.is_err() {
+            if result.is_err() && !self.implicit {
                 self.aborted = true;
             }
             result

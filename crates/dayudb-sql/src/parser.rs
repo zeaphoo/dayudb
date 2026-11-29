@@ -142,6 +142,21 @@ impl Parser<'_> {
     }
 
     fn parse_statement(&mut self) -> Result<Statement> {
+        if self.eat_word("backup") {
+            self.expect_word("snapshot")?;
+            self.expect_word("to")?;
+            let path = match self.next() {
+                TokenKind::String(value) => value,
+                _ => {
+                    return Err(Error::at(
+                        "42601",
+                        "BACKUP SNAPSHOT requires a string path",
+                        self.pos(),
+                    ))
+                }
+            };
+            return Ok(Statement::BackupSnapshot { path });
+        }
         if self.eat_word("create") {
             return self.parse_create();
         }
@@ -411,23 +426,38 @@ impl Parser<'_> {
         Err(Error::at("42601", "expected a SQL statement", self.pos()))
     }
 
+    /// 聚合函数内部的 `ORDER BY`（`array_agg(x ORDER BY y DESC)`）。
+    fn parse_in_function_order_by(&mut self) -> Result<Vec<OrderBy>> {
+        let mut order_by = Vec::new();
+        if self.eat_word("order") {
+            self.expect_word("by")?;
+            loop {
+                let expr = self.parse_expr()?;
+                let desc = if self.eat_word("desc") {
+                    true
+                } else {
+                    self.eat_word("asc");
+                    false
+                };
+                order_by.push(OrderBy { expr, desc });
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+        }
+        Ok(order_by)
+    }
+
     fn skip_window_clause(&mut self) -> Result<()> {
         if !self.eat_word("over") {
             return Ok(());
         }
-        self.expect_symbol("(")?;
-        let mut depth = 1usize;
-        while depth > 0 {
-            match self.next() {
-                TokenKind::Symbol("(") => depth += 1,
-                TokenKind::Symbol(")") => depth -= 1,
-                TokenKind::Eof => {
-                    return Err(Error::at("42601", "unterminated OVER clause", self.pos()))
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        // 窗口函数尚未实现；必须报错，不能默默忽略 OVER 子句。
+        Err(Error::at(
+            "0A000",
+            "window functions are not supported",
+            self.pos(),
+        ))
     }
 
     fn parse_fetch_direction(&mut self) -> Result<(FetchDirection, Option<u64>, bool)> {
@@ -731,17 +761,19 @@ impl Parser<'_> {
 
     fn parse_column_def(&mut self) -> Result<ColumnDef> {
         let name = self.ident()?;
-        let (ty, type_name) = self.parse_declared_type()?;
+        let declared = self.parse_declared_type()?;
         let mut column = ColumnDef {
             name,
-            ty,
+            ty: declared.canonical,
             not_null: false,
             unique: false,
             primary: false,
             default: None,
             references: None,
             generated: None,
-            type_name,
+            type_name: declared.named,
+            declared_type: declared.declared.to_string(),
+            type_modifier: declared.modifier,
         };
         loop {
             if self.eat_word("primary") {
@@ -1264,16 +1296,27 @@ impl Parser<'_> {
     }
 
     /// 已知类型按内建类型解析；未知标识符当成命名类型（ENUM / DOMAIN），由执行阶段解析。
-    fn parse_declared_type(&mut self) -> Result<(ColumnType, Option<String>)> {
+    fn parse_declared_type(&mut self) -> Result<DeclaredColumnType> {
         let word = match self.peek() {
             TokenKind::Word(word) => word.to_ascii_lowercase(),
             _ => String::new(),
         };
         if word.is_empty() || is_builtin_type(&word) {
-            return Ok((self.parse_type()?, None));
+            let spec = self.parse_type_spec()?;
+            return Ok(DeclaredColumnType {
+                canonical: spec.ty,
+                named: None,
+                declared: spec.declared,
+                modifier: spec.modifier,
+            });
         }
         let name = self.ident()?;
-        Ok((ColumnType::Text, Some(name)))
+        Ok(DeclaredColumnType {
+            canonical: ColumnType::Text,
+            named: Some(name),
+            declared: "text",
+            modifier: -1,
+        })
     }
 
     fn parse_reference_clause(&mut self) -> Result<ReferenceClause> {
@@ -1712,6 +1755,11 @@ impl Parser<'_> {
     }
 
     fn parse_type(&mut self) -> Result<ColumnType> {
+        Ok(self.parse_type_spec()?.ty)
+    }
+
+    /// 解析类型并保留 PostgreSQL 声明名与 typmod（供列元数据使用）。
+    fn parse_type_spec(&mut self) -> Result<TypeSpec> {
         let pos = self.pos();
         let mut word = match self.next() {
             TokenKind::Word(word) => word.to_ascii_lowercase(),
@@ -1723,17 +1771,28 @@ impl Parser<'_> {
                 _ => return Err(Error::at("42601", "expected a type name", pos)),
             };
         }
-        let base = match word.as_str() {
-            "bigint" | "int" | "integer" | "int2" | "int4" | "int8" | "smallint" => {
-                Ok(ColumnType::BigInt)
-            }
+        let spec = match word.as_str() {
+            "bigint" | "int8" => TypeSpec::new(ColumnType::BigInt, "int8"),
+            "int" | "integer" | "int4" => TypeSpec::new(ColumnType::BigInt, "int4"),
+            "smallint" | "int2" => TypeSpec::new(ColumnType::BigInt, "int2"),
             "double" => {
                 self.eat_word("precision");
-                Ok(ColumnType::Double)
+                TypeSpec::new(ColumnType::Double, "float8")
             }
-            "float" | "float8" | "real" | "float4" => Ok(ColumnType::Double),
+            "float8" => TypeSpec::new(ColumnType::Double, "float8"),
+            "real" | "float4" => TypeSpec::new(ColumnType::Double, "float4"),
+            "float" => {
+                let wide = if self.eat_symbol("(") {
+                    let precision = self.parse_u8_literal()?;
+                    self.expect_symbol(")")?;
+                    precision > 24
+                } else {
+                    true
+                };
+                TypeSpec::new(ColumnType::Double, if wide { "float8" } else { "float4" })
+            }
             "numeric" | "decimal" => {
-                let (precision, scale) = if self.eat_symbol("(") {
+                let (precision, scale, explicit) = if self.eat_symbol("(") {
                     let precision = self.parse_u8_literal()?;
                     let scale = if self.eat_symbol(",") {
                         self.parse_u8_literal()?
@@ -1741,9 +1800,9 @@ impl Parser<'_> {
                         0
                     };
                     self.expect_symbol(")")?;
-                    (precision, scale)
+                    (precision, scale, true)
                 } else {
-                    (38, 9)
+                    (38, 9, false)
                 };
                 if precision == 0 || scale > precision {
                     return Err(Error::at(
@@ -1752,46 +1811,123 @@ impl Parser<'_> {
                         pos,
                     ));
                 }
-                Ok(ColumnType::Numeric { precision, scale })
+                let modifier = if explicit {
+                    ((i32::from(precision) << 16) | i32::from(scale)) + 4
+                } else {
+                    -1
+                };
+                TypeSpec {
+                    ty: ColumnType::Numeric { precision, scale },
+                    declared: "numeric",
+                    modifier,
+                }
             }
-            "text" | "varchar" | "char" | "string" | "name" | "regclass" | "regtype"
-            | "regproc" | "regnamespace" | "regrole" => Ok(ColumnType::Text),
-            "oid" | "xid" | "cid" => Ok(ColumnType::BigInt),
-            "boolean" | "bool" => Ok(ColumnType::Boolean),
-            "date" => Ok(ColumnType::Date),
+            "text" | "string" => TypeSpec::new(ColumnType::Text, "text"),
+            "varchar" => self.parse_length_spec("varchar")?,
+            "char" => self.parse_length_spec("bpchar")?,
+            "bpchar" => self.parse_length_spec("bpchar")?,
+            "character" => {
+                if self.eat_word("varying") {
+                    self.parse_length_spec("varchar")?
+                } else {
+                    self.parse_length_spec("bpchar")?
+                }
+            }
+            "name" => TypeSpec::new(ColumnType::Text, "name"),
+            "regclass" => TypeSpec::new(ColumnType::Text, "regclass"),
+            "regtype" => TypeSpec::new(ColumnType::Text, "regtype"),
+            "regproc" => TypeSpec::new(ColumnType::Text, "regproc"),
+            "regnamespace" => TypeSpec::new(ColumnType::Text, "regnamespace"),
+            "regrole" => TypeSpec::new(ColumnType::Text, "regrole"),
+            "oid" | "xid" | "cid" => TypeSpec::new(ColumnType::BigInt, "oid"),
+            "boolean" | "bool" => TypeSpec::new(ColumnType::Boolean, "bool"),
+            "date" => TypeSpec::new(ColumnType::Date, "date"),
             "time" => {
+                let modifier = self.parse_precision_modifier()?;
                 self.eat_word("without");
                 self.eat_word("time");
                 self.eat_word("zone");
-                Ok(ColumnType::Time)
+                TypeSpec {
+                    ty: ColumnType::Time,
+                    declared: "time",
+                    modifier,
+                }
             }
             "timestamp" | "datetime" => {
+                let modifier = self.parse_precision_modifier()?;
                 if self.eat_word("with") {
                     self.expect_word("time")?;
                     self.expect_word("zone")?;
-                    Ok(ColumnType::TimestampTz)
+                    TypeSpec {
+                        ty: ColumnType::TimestampTz,
+                        declared: "timestamptz",
+                        modifier,
+                    }
                 } else {
                     self.eat_word("without");
                     self.eat_word("time");
                     self.eat_word("zone");
-                    Ok(ColumnType::Timestamp)
+                    TypeSpec {
+                        ty: ColumnType::Timestamp,
+                        declared: "timestamp",
+                        modifier,
+                    }
                 }
             }
-            "timestamptz" => Ok(ColumnType::TimestampTz),
-            "interval" => Ok(ColumnType::Interval),
-            "bytea" | "blob" => Ok(ColumnType::Bytea),
-            "jsonb" | "json" => Ok(ColumnType::Jsonb),
-            "uuid" => Ok(ColumnType::Uuid),
-            other => Err(Error::at(
-                "0A000",
-                format!("type `{other}` is not supported"),
-                pos,
-            )),
-        }?;
+            "timestamptz" => {
+                let modifier = self.parse_precision_modifier()?;
+                TypeSpec {
+                    ty: ColumnType::TimestampTz,
+                    declared: "timestamptz",
+                    modifier,
+                }
+            }
+            "interval" => TypeSpec::new(ColumnType::Interval, "interval"),
+            "bytea" | "blob" => TypeSpec::new(ColumnType::Bytea, "bytea"),
+            "jsonb" => TypeSpec::new(ColumnType::Jsonb, "jsonb"),
+            "json" => TypeSpec::new(ColumnType::Jsonb, "json"),
+            "uuid" => TypeSpec::new(ColumnType::Uuid, "uuid"),
+            other => {
+                return Err(Error::at(
+                    "0A000",
+                    format!("type `{other}` is not supported"),
+                    pos,
+                ))
+            }
+        };
         while self.eat_symbol("[") {
             self.expect_symbol("]")?;
         }
-        Ok(base)
+        Ok(spec)
+    }
+
+    /// `varchar(n)` / `bpchar(n)`：typmod = n + 4；`character` 默认长度为 1。
+    fn parse_length_spec(&mut self, declared: &'static str) -> Result<TypeSpec> {
+        let modifier = if self.eat_symbol("(") {
+            let length = self.parse_u8_literal()?;
+            self.expect_symbol(")")?;
+            i32::from(length) + 4
+        } else if declared == "bpchar" {
+            5
+        } else {
+            -1
+        };
+        Ok(TypeSpec {
+            ty: ColumnType::Text,
+            declared,
+            modifier,
+        })
+    }
+
+    /// `timestamp(p)` / `time(p)`：PG 直接用 p 作为 typmod。
+    fn parse_precision_modifier(&mut self) -> Result<i32> {
+        if self.eat_symbol("(") {
+            let precision = self.parse_u8_literal()?;
+            self.expect_symbol(")")?;
+            Ok(i32::from(precision))
+        } else {
+            Ok(-1)
+        }
     }
 
     fn parse_u8_literal(&mut self) -> Result<u8> {
@@ -2840,6 +2976,35 @@ impl Parser<'_> {
                         return Ok(Expr::Literal(Value::Text(unescape_string(&text))));
                     }
                 }
+                if matches!(
+                    lower.as_str(),
+                    "current_timestamp" | "current_date" | "current_time" | "localtimestamp"
+                ) {
+                    return Ok(Expr::Func {
+                        name: lower,
+                        args: Vec::new(),
+                        star: false,
+                        order_by: Vec::new(),
+                    });
+                }
+                if lower == "extract" && self.eat_symbol("(") {
+                    let field = match self.next() {
+                        TokenKind::Word(word) => word.to_ascii_lowercase(),
+                        TokenKind::QuotedIdent(word) => word,
+                        _ => {
+                            return Err(Error::at("42601", "expected a field name", self.pos()));
+                        }
+                    };
+                    self.expect_word("from")?;
+                    let value = self.parse_expr()?;
+                    self.expect_symbol(")")?;
+                    return Ok(Expr::Func {
+                        name: "extract".into(),
+                        args: vec![Expr::Literal(Value::Text(field)), value],
+                        star: false,
+                        order_by: Vec::new(),
+                    });
+                }
                 if let Some(literal) = self.try_typed_literal(&lower)? {
                     return Ok(Expr::Literal(literal));
                 }
@@ -2899,6 +3064,7 @@ impl Parser<'_> {
                         name: "array".into(),
                         args: list,
                         star: false,
+                        order_by: Vec::new(),
                     });
                 }
                 if self.eat_symbol(".") {
@@ -2909,6 +3075,7 @@ impl Parser<'_> {
                     if parts.len() == 1 && self.eat_symbol("(") {
                         let mut args = Vec::new();
                         let mut star = false;
+                        let mut order_by = Vec::new();
                         if self.eat_symbol("*") {
                             star = true;
                             self.expect_symbol(")")?;
@@ -2921,6 +3088,7 @@ impl Parser<'_> {
                                     break;
                                 }
                             }
+                            order_by = self.parse_in_function_order_by()?;
                             self.expect_symbol(")")?;
                         }
                         self.skip_window_clause()?;
@@ -2928,6 +3096,7 @@ impl Parser<'_> {
                             name: parts[0].clone(),
                             args,
                             star,
+                            order_by,
                         });
                     }
                     let column = if parts.len() >= 2 {
@@ -2946,6 +3115,7 @@ impl Parser<'_> {
                     }
                     let mut args = Vec::new();
                     let mut star = false;
+                    let mut order_by = Vec::new();
                     if self.eat_symbol("*") {
                         star = true;
                         self.expect_symbol(")")?;
@@ -2958,19 +3128,16 @@ impl Parser<'_> {
                                 break;
                             }
                         }
-                        if self.eat_word("order") {
-                            self.expect_word("by")?;
-                            loop {
-                                let _ = self.parse_expr()?;
-                                if !self.eat_symbol(",") {
-                                    break;
-                                }
-                            }
-                        }
+                        order_by = self.parse_in_function_order_by()?;
                         self.expect_symbol(")")?;
                     }
                     self.skip_window_clause()?;
-                    return Ok(Expr::Func { name, args, star });
+                    return Ok(Expr::Func {
+                        name,
+                        args,
+                        star,
+                        order_by,
+                    });
                 }
                 const RESERVED: &[&str] = &[
                     "from",
@@ -3080,6 +3247,30 @@ fn unescape_string(text: &str) -> String {
 }
 
 /// `parse_type` 认识的关键字集合：其余标识符按命名类型处理。
+#[derive(Debug, Clone, Copy)]
+struct TypeSpec {
+    ty: ColumnType,
+    declared: &'static str,
+    modifier: i32,
+}
+
+impl TypeSpec {
+    fn new(ty: ColumnType, declared: &'static str) -> Self {
+        Self {
+            ty,
+            declared,
+            modifier: -1,
+        }
+    }
+}
+
+struct DeclaredColumnType {
+    canonical: ColumnType,
+    named: Option<String>,
+    declared: &'static str,
+    modifier: i32,
+}
+
 fn is_builtin_type(word: &str) -> bool {
     matches!(
         word,
@@ -3100,6 +3291,8 @@ fn is_builtin_type(word: &str) -> bool {
             | "text"
             | "varchar"
             | "char"
+            | "character"
+            | "bpchar"
             | "string"
             | "name"
             | "regclass"

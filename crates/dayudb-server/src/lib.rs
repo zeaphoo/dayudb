@@ -10,7 +10,7 @@ use std::thread;
 
 use dayudb::{
     parse_bytea, parse_date, parse_interval, parse_numeric, parse_time, parse_timestamp,
-    ColumnInfo, ColumnType, Database, QueryResult, Session, Value,
+    ColumnInfo, ColumnType, Database, Json, QueryResult, Session, Value,
 };
 
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
@@ -33,8 +33,18 @@ struct Portal {
     statement: String,
     params: Vec<Value>,
     result_formats: Vec<i16>,
-    described: bool,
     execution: Option<PortalExecution>,
+    /// 简单查询的 keyset 分批状态；与 `execution` 互斥。
+    stream: Option<StreamState>,
+}
+
+#[derive(Debug)]
+struct StreamState {
+    sql: String,
+    params: Vec<Value>,
+    last_key: Option<Vec<u8>>,
+    done: bool,
+    sent: u64,
 }
 
 #[derive(Debug)]
@@ -97,6 +107,9 @@ impl WireWriter {
     }
 
     fn message(&self, kind: u8, payload: &[u8]) -> io::Result<()> {
+        if std::env::var_os("DAYUDB_LOG_PROTOCOL").is_some() {
+            eprintln!("SEND: {} ({})", kind as char, payload.len());
+        }
         match self {
             WireWriter::Plain(stream) => {
                 let mut stream = stream
@@ -271,7 +284,7 @@ pub fn serve_connection_with_hub(
 ) -> io::Result<()> {
     let reader = ConnectionReader::Plain(stream.try_clone()?);
     let writer = WireWriter::new_plain(stream);
-    serve_connection_io(reader, writer, database, hub, None)
+    serve_connection_io(reader, writer, database, hub, None, None)
 }
 
 fn serve_connection_io(
@@ -280,6 +293,7 @@ fn serve_connection_io(
     database: Arc<Database>,
     hub: Arc<NotifyHub>,
     user: Option<String>,
+    client: Option<String>,
 ) -> io::Result<()> {
     let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
     let _guard = ConnectionGuard {
@@ -290,6 +304,7 @@ fn serve_connection_io(
         Some(user) => database.connect_as(user),
         None => database.connect(),
     };
+    session.set_client(client);
     let mut statements: HashMap<String, PreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, Portal> = HashMap::new();
     let mut extended_error = false;
@@ -298,11 +313,18 @@ fn serve_connection_io(
         let Some((kind, payload)) = reader.read_typed()? else {
             return Ok(());
         };
+        if std::env::var_os("DAYUDB_LOG_PROTOCOL").is_some() {
+            eprintln!("PROTO: {} ({})", kind as char, payload.len());
+        }
 
         // PostgreSQL 在扩展查询周期内出错后，会忽略除 Sync 之外的消息。
         if extended_error {
             match kind {
                 b'S' => {
+                    session.rollback_implicit();
+                    if !session.in_transaction() {
+                        portals.clear();
+                    }
                     extended_error = false;
                     write_ready(&writer, session.transaction_status())?;
                 }
@@ -310,6 +332,14 @@ fn serve_connection_io(
                 _ => {}
             }
             continue;
+        }
+
+        // 扩展查询周期在第一个解析/执行动作上建立隐式事务；已有事务时为空操作。
+        if matches!(kind, b'P' | b'E') {
+            if let Err(error) = session.begin_implicit() {
+                fail_sql(&writer, &mut extended_error, error)?;
+                continue;
+            }
         }
 
         match kind {
@@ -322,7 +352,31 @@ fn serve_connection_io(
                 if batch.is_empty() {
                     writer.message(b'I', &[])?;
                 } else {
+                    if let Err(error) = session.begin_implicit() {
+                        write_error(
+                            &writer,
+                            error.sqlstate(),
+                            &error.to_string(),
+                            error.position(),
+                        )?;
+                        write_ready(&writer, session.transaction_status())?;
+                        continue;
+                    }
+                    let mut failed = false;
                     for statement in batch {
+                        // 串内 COMMIT/ROLLBACK 之后，后续语句重新进入隐式事务。
+                        if !session.in_transaction() {
+                            if let Err(error) = session.begin_implicit() {
+                                write_error(
+                                    &writer,
+                                    error.sqlstate(),
+                                    &error.to_string(),
+                                    error.position(),
+                                )?;
+                                failed = true;
+                                break;
+                            }
+                        }
                         if let Some(command) = parse_notify_command(&statement) {
                             match command {
                                 NotifyCommand::Listen(channel) => {
@@ -345,6 +399,7 @@ fn serve_connection_io(
                                 Ok(()) => {}
                                 Err(CopyError::Protocol(error)) => {
                                     write_error(&writer, &error.sqlstate, &error.message, None)?;
+                                    failed = true;
                                 }
                                 Err(CopyError::Io(error)) => return Err(error),
                             }
@@ -359,17 +414,35 @@ fn serve_connection_io(
                                     &error.to_string(),
                                     error.position(),
                                 )?;
+                                failed = true;
                                 break;
                             }
                         }
+                    }
+                    if failed {
+                        session.rollback_implicit();
+                    } else if let Err(error) = session.commit_implicit() {
+                        write_error(
+                            &writer,
+                            error.sqlstate(),
+                            &error.to_string(),
+                            error.position(),
+                        )?;
+                    }
+                    // 事务结束（COMMIT/ROLLBACK 或隐式提交）时销毁 portal。
+                    if !session.in_transaction() {
+                        portals.clear();
                     }
                 }
                 write_ready(&writer, session.transaction_status())?;
             }
             b'P' => match parse_parse_message(&payload) {
-                Ok((name, sql, param_oids)) => {
+                Ok((name, sql, mut param_oids)) => {
                     if std::env::var_os("DAYUDB_LOG_SQL").is_some() {
                         eprintln!("PARSE: {sql}");
+                    }
+                    if param_oids.contains(&0) {
+                        resolve_parameter_oids(&mut session, &sql, &mut param_oids);
                     }
                     if !name.is_empty() && statements.contains_key(&name) {
                         let error = ProtocolError::new(
@@ -445,12 +518,10 @@ fn serve_connection_io(
                                         &columns,
                                         &portal.result_formats,
                                     )?;
-                                    portal.described = true;
                                 }
                             }
                             Ok(None) => {
                                 writer.message(b'n', &[])?;
-                                portal.described = true;
                             }
                             Err(error) => fail_sql(&writer, &mut extended_error, error)?,
                         }
@@ -490,7 +561,18 @@ fn serve_connection_io(
                 Err(error) => fail(&writer, &mut extended_error, &error)?,
             },
             b'S' => {
-                extended_error = false;
+                if let Err(error) = session.commit_implicit() {
+                    write_error(
+                        &writer,
+                        error.sqlstate(),
+                        &error.to_string(),
+                        error.position(),
+                    )?;
+                }
+                // 隐式事务在 Sync 结束；portal 随之销毁（显式事务内保留）。
+                if !session.in_transaction() {
+                    portals.clear();
+                }
                 write_ready(&writer, session.transaction_status())?;
             }
             b'C' => match close_message(&payload) {
@@ -551,6 +633,29 @@ fn execute_portal(
     max_rows: usize,
     extended_error: &mut bool,
 ) -> io::Result<()> {
+    // 简单查询（无排序/聚合/LIMIT）走 keyset 分批，避免整结果集物化。
+    if portal.execution.is_none() && portal.stream.is_none() && max_rows > 0 {
+        match session.stream_select(&statement.sql, &portal.params, None, 0) {
+            Ok(Some(_)) => {
+                portal.stream = Some(StreamState {
+                    sql: statement.sql.clone(),
+                    params: portal.params.clone(),
+                    last_key: None,
+                    done: false,
+                    sent: 0,
+                });
+                stream_portal_step(writer, session, portal, max_rows, extended_error)?;
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => return fail_sql(writer, extended_error, error),
+        }
+    }
+    if portal.stream.is_some() {
+        stream_portal_step(writer, session, portal, max_rows, extended_error)?;
+        return Ok(());
+    }
+
     if portal.execution.is_none() {
         match session.execute(&statement.sql, &portal.params) {
             Ok(result) => {
@@ -569,11 +674,6 @@ fn execute_portal(
     let columns = &execution.result.columns;
     if let Err(error) = validate_result_formats(&portal.result_formats, columns.len()) {
         return fail(writer, extended_error, &error);
-    }
-
-    if !portal.described && !columns.is_empty() {
-        write_row_description(writer, columns, &portal.result_formats)?;
-        portal.described = true;
     }
 
     let total = execution.result.rows.len();
@@ -595,6 +695,61 @@ fn execute_portal(
     Ok(())
 }
 
+/// 读取一批流式结果并写出；返回 `false` 表示该语句不支持流式（调用方回退）。
+fn stream_portal_step(
+    writer: &WireWriter,
+    session: &mut Session,
+    portal: &mut Portal,
+    max_rows: usize,
+    extended_error: &mut bool,
+) -> io::Result<()> {
+    let Some(mut state) = portal.stream.take() else {
+        return Ok(());
+    };
+    if state.done {
+        write_command_complete(writer, &format!("SELECT {}", state.sent))?;
+        portal.stream = Some(state);
+        return Ok(());
+    }
+    let batch = match session.stream_select(
+        &state.sql,
+        &state.params,
+        state.last_key.as_deref(),
+        max_rows,
+    ) {
+        Ok(Some(batch)) => batch,
+        Ok(None) => {
+            portal.stream = Some(state);
+            return Ok(());
+        }
+        Err(error) => {
+            portal.stream = Some(state);
+            return fail_sql(writer, extended_error, error);
+        }
+    };
+    if let Err(error) = validate_result_formats(&portal.result_formats, batch.columns.len()) {
+        portal.stream = Some(state);
+        return fail(writer, extended_error, &error);
+    }
+    for row in &batch.rows {
+        write_data_row(writer, row, &batch.columns, &portal.result_formats)?;
+    }
+    state.sent += batch.rows.len() as u64;
+    if batch.last_key.is_some() {
+        state.last_key = batch.last_key;
+    }
+    state.done = batch.done;
+    let done = state.done;
+    let sent = state.sent;
+    portal.stream = Some(state);
+    if done {
+        write_command_complete(writer, &format!("SELECT {sent}"))?;
+    } else {
+        writer.message(b's', &[])?;
+    }
+    Ok(())
+}
+
 fn parse_parse_message(payload: &[u8]) -> Result<(String, String, Vec<u32>), ProtocolError> {
     let mut reader = MessageReader::new(payload);
     let name = reader.cstring()?;
@@ -606,20 +761,31 @@ fn parse_parse_message(payload: &[u8]) -> Result<(String, String, Vec<u32>), Pro
     }
     reader.finish()?;
 
+    // 客户端未指定的参数（OID 0）留给 Parse 阶段推断；数量不足时补 0。
     if param_oids.is_empty() {
-        param_oids = vec![25; max_parameter(&sql)];
+        param_oids = vec![0; max_parameter(&sql)];
     } else {
         let max = max_parameter(&sql);
         if max > param_oids.len() {
-            param_oids.resize(max, 25);
-        }
-        for oid in &mut param_oids {
-            if *oid == 0 {
-                *oid = 25;
-            }
+            param_oids.resize(max, 0);
         }
     }
     Ok((name, sql, param_oids))
+}
+
+fn resolve_parameter_oids(session: &mut Session, sql: &str, param_oids: &mut [u32]) {
+    if let Ok(types) = session.infer_parameter_types(sql, param_oids.len()) {
+        for (oid, ty) in param_oids.iter_mut().zip(types) {
+            if *oid == 0 {
+                *oid = type_oid(ty);
+            }
+        }
+    }
+    for oid in param_oids.iter_mut() {
+        if *oid == 0 {
+            *oid = 25;
+        }
+    }
 }
 
 fn parse_bind_message(
@@ -704,8 +870,8 @@ fn parse_bind_message(
             statement: statement_name,
             params,
             result_formats,
-            described: false,
             execution: None,
+            stream: None,
         },
     ))
 }
@@ -849,7 +1015,7 @@ fn parse_binary_parameter(bytes: &[u8], oid: u32) -> Result<Value, ProtocolError
         23 if bytes.len() == 4 => Ok(Value::BigInt(i32::from_be_bytes(
             bytes.try_into().expect("length checked"),
         ) as i64)),
-        18 | 19 | 25 | 1043 => std::str::from_utf8(bytes)
+        18 | 19 | 25 | 1042 | 1043 => std::str::from_utf8(bytes)
             .map(|text| Value::Text(text.to_string()))
             .map_err(|_| ProtocolError::new("22021", "invalid UTF-8 parameter")),
         700 if bytes.len() == 4 => Ok(Value::Double(f32::from_bits(u32::from_be_bytes(
@@ -884,6 +1050,33 @@ fn parse_binary_parameter(bytes: &[u8], oid: u32) -> Result<Value, ProtocolError
             let text = decode_numeric_binary(bytes)?;
             parse_numeric(&text)
                 .map(Value::Numeric)
+                .map_err(ProtocolError::from_sql)
+        }
+        114 | 3802 => {
+            // PostgreSQL 二进制 json/jsonb 带 1 字节版本号；也接受裸文本。
+            let text = if bytes.first() == Some(&1) {
+                &bytes[1..]
+            } else {
+                bytes
+            };
+            std::str::from_utf8(text)
+                .map_err(|_| ProtocolError::new("22021", "invalid UTF-8 parameter"))
+                .and_then(|text| {
+                    Json::parse(text)
+                        .map(Value::Jsonb)
+                        .map_err(ProtocolError::from_sql)
+                })
+        }
+        2950 if bytes.len() == 16 => {
+            let mut text = String::with_capacity(36);
+            for (index, byte) in bytes.iter().enumerate() {
+                if matches!(index, 4 | 6 | 8 | 10) {
+                    text.push('-');
+                }
+                text.push_str(&format!("{byte:02x}"));
+            }
+            dayudb::parse_uuid(&text)
+                .map(Value::Uuid)
                 .map_err(ProtocolError::from_sql)
         }
         _ => Err(invalid()),
@@ -1713,6 +1906,11 @@ fn type_oid(ty: ColumnType) -> u32 {
         ColumnType::Bytea => 17,
         ColumnType::Jsonb => 3802,
         ColumnType::Uuid => 2950,
+        ColumnType::Array(kind) => match kind {
+            dayudb::ArrayKind::Text => 1009,
+            dayudb::ArrayKind::BigInt => 1016,
+            dayudb::ArrayKind::Boolean => 1000,
+        },
     }
 }
 
@@ -1725,6 +1923,7 @@ fn type_size(ty: ColumnType) -> i16 {
         ColumnType::Date => 4,
         ColumnType::Time | ColumnType::Timestamp | ColumnType::TimestampTz => 8,
         ColumnType::Interval => 16,
+        ColumnType::Array(_) => -1,
     }
 }
 
@@ -1760,6 +1959,7 @@ fn command_tag(sql: &str, result: &QueryResult) -> String {
         "ANALYZE" => "ANALYZE".into(),
         "GRANT" => "GRANT".into(),
         "REVOKE" => "REVOKE".into(),
+        "BACKUP" => "BACKUP SNAPSHOT".into(),
         "TRUNCATE" => "TRUNCATE TABLE".into(),
         "LISTEN" => "LISTEN".into(),
         "UNLISTEN" => "UNLISTEN".into(),
@@ -1801,7 +2001,9 @@ fn encode_binary(value: &Value, ty: ColumnType) -> io::Result<Vec<u8>> {
             };
             bytes.extend_from_slice(&encode_numeric(&text)?);
         }
-        ColumnType::Text => bytes.extend_from_slice(value.format().as_bytes()),
+        ColumnType::Text | ColumnType::Array(_) => {
+            bytes.extend_from_slice(value.format().as_bytes())
+        }
         ColumnType::Boolean => {
             let truth = match value {
                 Value::Boolean(value) => *value,
@@ -1852,10 +2054,14 @@ fn encode_binary(value: &Value, ty: ColumnType) -> io::Result<Vec<u8>> {
             Value::Bytea(data) => bytes.extend_from_slice(data),
             other => bytes.extend_from_slice(&parse_bytea(&other.format()).unwrap_or_default()),
         },
-        ColumnType::Jsonb => match value {
-            Value::Jsonb(json) => bytes.extend_from_slice(json.to_canonical().as_bytes()),
-            other => bytes.extend_from_slice(other.format().as_bytes()),
-        },
+        ColumnType::Jsonb => {
+            // PostgreSQL jsonb_send: version 1 后跟文本表示。
+            bytes.push(1);
+            match value {
+                Value::Jsonb(json) => bytes.extend_from_slice(json.to_canonical().as_bytes()),
+                other => bytes.extend_from_slice(other.format().as_bytes()),
+            }
+        }
         ColumnType::Uuid => {
             let text = value.format().replace('-', "");
             for index in (0..text.len()).step_by(2) {
@@ -2050,6 +2256,36 @@ fn read_startup_message<S: Read>(stream: &mut S) -> io::Result<Option<Vec<u8>>> 
     Ok(Some(payload))
 }
 
+/// 取消请求注册表中的一个条目；连接结束（Drop）时注销，避免 socket 泄漏。
+pub struct CancelRegistration {
+    key: (i32, u32),
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        cancel_targets()
+            .lock()
+            .expect("cancel registry poisoned")
+            .remove(&self.key);
+    }
+}
+
+/// 握手结果：会话用户，以及连接期间必须持有的取消注册。
+pub struct Handshake {
+    pub user: String,
+    pub cancel: Option<CancelRegistration>,
+}
+
+fn register_cancel(stream: &TcpStream, secret: u32) -> Option<CancelRegistration> {
+    let target = stream.try_clone().ok()?;
+    let key = (std::process::id() as i32, secret);
+    cancel_targets()
+        .lock()
+        .expect("cancel registry poisoned")
+        .insert(key, target);
+    Some(CancelRegistration { key })
+}
+
 pub fn serve_client(
     stream: TcpStream,
     auth: &AuthConfig,
@@ -2057,14 +2293,19 @@ pub fn serve_client(
     hub: Arc<NotifyHub>,
     tls: Option<Arc<rustls::ServerConfig>>,
 ) -> io::Result<()> {
+    let client = stream.peer_addr().ok().map(|address| address.to_string());
     let Some(config) = tls else {
         let mut stream = stream;
-        let Some(user) = handshake(&mut stream, auth)? else {
+        let Some(handshake) = handshake(&mut stream, auth)? else {
             return Ok(());
         };
         let reader = ConnectionReader::Plain(stream.try_clone()?);
         let writer = WireWriter::new_plain(stream);
-        return serve_connection_io(reader, writer, database, hub, Some(user));
+        let user = handshake.user.clone();
+        let result = serve_connection_io(reader, writer, database, hub, Some(user), client.clone());
+        // 连接结束后注销取消注册，释放被注册表持有的 socket。
+        drop(handshake);
+        return result;
     };
 
     let mut stream = stream;
@@ -2081,11 +2322,13 @@ pub fn serve_client(
             let Some(startup) = read_startup_message(&mut tls_stream)? else {
                 return Ok(());
             };
-            let (ok, _, user) = startup_handshake(&mut tls_stream, auth, &startup[4..])?;
+            let (ok, cancel_secret, user) =
+                startup_handshake(&mut tls_stream, auth, &startup[4..])?;
             if !ok {
                 return Ok(());
             }
             let rustls::StreamOwned { conn, sock } = tls_stream;
+            let registration = cancel_secret.and_then(|secret| register_cancel(&sock, secret));
             let connection = Arc::new(Mutex::new(conn));
             let write_stream = sock.try_clone()?;
             let reader = ConnectionReader::Tls(spawn_tls_reader(Arc::clone(&connection), sock)?);
@@ -2093,7 +2336,10 @@ pub fn serve_client(
                 connection,
                 stream: write_stream,
             })));
-            serve_connection_io(reader, writer, database, hub, Some(user))
+            let result =
+                serve_connection_io(reader, writer, database, hub, Some(user), client.clone());
+            drop(registration);
+            result
         }
         80877102 => {
             if payload.len() >= 8 {
@@ -2114,17 +2360,13 @@ pub fn serve_client(
             if !ok {
                 return Ok(());
             }
-            if let Some(secret) = secret {
-                if let Ok(target) = stream.try_clone() {
-                    cancel_targets()
-                        .lock()
-                        .expect("cancel registry poisoned")
-                        .insert((std::process::id() as i32, secret), target);
-                }
-            }
+            let registration = secret.and_then(|secret| register_cancel(&stream, secret));
             let reader = ConnectionReader::Plain(stream.try_clone()?);
             let writer = WireWriter::new_plain(stream);
-            serve_connection_io(reader, writer, database, hub, Some(user))
+            let result =
+                serve_connection_io(reader, writer, database, hub, Some(user), client.clone());
+            drop(registration);
+            result
         }
         _ => {
             write_error_raw(&mut stream, "08P01", "unsupported protocol version", None)?;
@@ -2133,7 +2375,7 @@ pub fn serve_client(
     }
 }
 
-pub fn handshake(stream: &mut TcpStream, auth: &AuthConfig) -> io::Result<Option<String>> {
+pub fn handshake(stream: &mut TcpStream, auth: &AuthConfig) -> io::Result<Option<Handshake>> {
     loop {
         let mut length = [0u8; 4];
         if stream.read_exact(&mut length).is_err() {
@@ -2172,15 +2414,8 @@ pub fn handshake(stream: &mut TcpStream, auth: &AuthConfig) -> io::Result<Option
                 if !ok {
                     return Ok(None);
                 }
-                if let Some(secret) = secret {
-                    if let Ok(target) = stream.try_clone() {
-                        cancel_targets()
-                            .lock()
-                            .expect("cancel registry poisoned")
-                            .insert((std::process::id() as i32, secret), target);
-                    }
-                }
-                return Ok(Some(user));
+                let cancel = secret.and_then(|secret| register_cancel(stream, secret));
+                return Ok(Some(Handshake { user, cancel }));
             }
             _ => {
                 write_error_raw(stream, "08P01", "unsupported protocol version", None)?;

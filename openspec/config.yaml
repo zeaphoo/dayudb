@@ -6,31 +6,37 @@ context: |
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
 
   ## 项目
-  dayudb（大鱼数据库）：纯 Rust 编写的单机关系型数据库，目标能力对标 PostgreSQL，
-  部分企业特性参考 Oracle。项目定位、能力矩阵与里程碑见仓库根目录 `PLAN.md`。
+  dayudb（大鱼数据库）：纯 Rust 编写的单机关系型数据库，嵌入式与服务端共用同一内核。
+  定位是「**PostgreSQL 线协议兼容 + 自有内核**」，不是 PostgreSQL 的替代实现：
+  兼容协议与客户端，不兼容 PG 的实现、全部特性与运维生态。
+  定位与工作流见 `PLAN.md`；兼容边界见 `docs/compatibility.md`。
 
   - 两种部署形态共用同一套内核：嵌入式 Rust 库；独立服务端（pgwire，psql/JDBC 可连）。
   - 存储层只使用 Fjall（纯 Rust LSM）作为唯一生产后端，另保留仅测试用的内存后端。
-  - 明确不做：分布式、Raft、复制、自研 LSM/B+Tree、多模型、WASM。
+  - 明确不做：分布式、Raft、复制、自研 LSM/B+Tree、多模型、WASM、
+    `pg_dump` 级生态兼容、`SERIALIZABLE`、Oracle 兼容语法。
 
   ## 架构约束
-  - 依赖方向：dayudb-cli / dayudb-server → dayudb-sql → dayudb-exec → dayudb-txn →
-    dayudb-catalog → dayudb-storage（trait）→ dayudb-storage-fjall。
-  - 存储与执行核心保持同步；只有 server 边界使用 tokio + spawn_blocking。
+  - 依赖方向（`scripts/check-deps`）：dayudb-cli / dayudb-server → dayudb →
+    dayudb-sql → dayudb-catalog → dayudb-storage（trait）→ dayudb-encoding；
+    dayudb-storage-fjall 是唯一允许接触 `fjall` 的 crate。
+  - 实际只有 8 个 crate；parser / exec / planner / catalog_views / txn / value 都在
+    `dayudb-sql` 内。不要把未存在的 crate（dayudb-types / dayudb-exec / dayudb-txn /
+    dayudb-client）写进设计文档。
+  - 存储与执行核心保持同步；只有 server 边界使用线程/阻塞 IO。
   - 库 crate 不使用 anyhow；错误用 thiserror 定义并携带 SQLSTATE。
   - SQL 层只依赖 Engine / Transaction 抽象，不直接接触 Fjall 类型。
   - 磁盘格式：有序 key 编码 + revisioned value 编码（magic + type_tag + version + payload）；
     任何格式变更 MUST 提供向后兼容解码。
+  - 执行器当前是全物化 `Relation`，没有流式、spill、并行；涉及性能的设计 MUST 正视这一点。
   - 所有测试与文档使用中文注释与说明；代码标识符、关键词使用英文。
 
   ## 当前阶段
-  阶段 M5/M6（部分完成）：M0–M4 已归档；M5 已交付 schema 演进、外键、角色与表级权限、
-  RLS、`RETURNING`/`ON CONFLICT`、`MERGE`、用户函数与触发器、生成列、物化视图；
-  M6 已交付逻辑备份/恢复、监控视图、变更日志 CDC 与 PITR 重放；
-  M3 已补齐采样 `ANALYZE` 与 MCV/等深直方图。
-  仍缺：分区表/`JSONB`/新类型（M5）、在线物理备份、审计与在线 DDL（M6）、
-  连接重排/MergeJoin/位图扫描（M3）、向量化与并行执行（M7）。
-  进度表见 `PLAN.md` 的「当前进度」。
+  R0（文档校准）、R1（协议与 SQL 语义）、R2（客户端矩阵）、R3（类型保真）、
+  R4（流式执行）、R5 标量函数、R6（运维）、R7（性能基线 + 主键点查）已完成。
+  仍缺：CTE、`generate_series`、数组列/运算符、文件级物理拷贝、向量化/并行/列存。
+  M0–M6 的历史交付见 `openspec/changes/archive/`，但**不再按 M 里程碑排期**。
+  兼容性由 `./scripts/compat` 的真实客户端矩阵验证；详见 `docs/compatibility.md`。
 
   ## 硬约束（持续有效）
   - 唯一生产 KV 后端是 Fjall，版本精确 pin `=3.1.13`。
@@ -38,3 +44,6 @@ context: |
   - 已提交事务在进程被 kill -9 后 MUST 可恢复；未提交事务 MUST NOT 可见。
   - SQL 单语句执行由 parser 保证；服务端 Simple Query 的多语句拆分在 server 边界完成。
   - 磁盘格式变更 MUST 保持向后兼容解码；行 key 与表名、索引名绑定，改名类 DDL 必须同步重写。
+  - **不支持的能力 MUST 报错**（`0A000` / `42601` / `42883`），MUST NOT 静默忽略子句或返回近似结果。
+  - 任何改变 SQL 能力或类型行为的变更，MUST 在同一个提交里更新 `docs/sql-surface.md`、
+    `docs/type-mapping.md` 或 `docs/compatibility.md` 中对应条目。

@@ -12,8 +12,10 @@ fn start_server() -> (tempfile::TempDir, String) {
     let address = listener.local_addr().unwrap().to_string();
     thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let _ = dayudb_server::handshake(&mut stream, &dayudb_server::AuthConfig::default());
+            let handshake =
+                dayudb_server::handshake(&mut stream, &dayudb_server::AuthConfig::default());
             let _ = dayudb_server::serve_connection(stream, database);
+            drop(handshake);
         }
     });
     (dir, address)
@@ -169,11 +171,12 @@ fn four_connections_concurrent_inserts() {
             if let Ok((mut stream, _)) = listener.accept() {
                 let db = Arc::clone(&server_db);
                 thread::spawn(move || {
-                    let _ = dayudb_server::handshake(
+                    let handshake = dayudb_server::handshake(
                         &mut stream,
                         &dayudb_server::AuthConfig::default(),
                     );
                     let _ = dayudb_server::serve_connection(stream, db);
+                    drop(handshake);
                 });
             }
         }
@@ -418,9 +421,10 @@ fn execute_max_rows_suspends_portal() {
     expect_kind(&mut stream, b'1');
     send_bind(&mut stream, "", "", &[], &[], &[]);
     expect_kind(&mut stream, b'2');
+    send_describe(&mut stream, b'P', "");
+    expect_kind(&mut stream, b'T');
 
     send_execute(&mut stream, "", 2);
-    expect_kind(&mut stream, b'T');
     expect_kind(&mut stream, b'D');
     expect_kind(&mut stream, b'D');
     expect_kind(&mut stream, b's');
@@ -454,8 +458,9 @@ fn binary_parameter_and_result_formats() {
     expect_kind(&mut stream, b'1');
     send_bind(&mut stream, "", "", &[], &[], &[1]);
     expect_kind(&mut stream, b'2');
-    send_execute(&mut stream, "", 0);
+    send_describe(&mut stream, b'P', "");
     let description = expect_kind(&mut stream, b'T');
+    send_execute(&mut stream, "", 0);
     assert_eq!(
         i16::from_be_bytes(description[description.len() - 2..].try_into().unwrap()),
         1
@@ -551,11 +556,12 @@ fn listen_notify_delivers_async_notification() {
                 let database = Arc::clone(&database);
                 let hub = Arc::clone(&hub);
                 thread::spawn(move || {
-                    let _ = dayudb_server::handshake(
+                    let handshake = dayudb_server::handshake(
                         &mut stream,
                         &dayudb_server::AuthConfig::default(),
                     );
                     let _ = dayudb_server::serve_connection_with_hub(stream, database, hub);
+                    drop(handshake);
                 });
             }
         }
@@ -617,4 +623,372 @@ fn cancel_request_closes_target_connection() {
     let mut byte = [0u8; 1];
     let result = stream.read(&mut byte);
     assert!(matches!(result, Ok(0) | Err(_)));
+}
+
+fn single_value(messages: &[(u8, Vec<u8>)]) -> String {
+    let (_, payload) = messages
+        .iter()
+        .find(|(kind, _)| *kind == b'D')
+        .expect("expected a DataRow");
+    let length = i32::from_be_bytes(payload[2..6].try_into().unwrap()) as usize;
+    String::from_utf8(payload[6..6 + length].to_vec()).unwrap()
+}
+
+fn ready_status(messages: &[(u8, Vec<u8>)]) -> u8 {
+    let (_, payload) = messages.last().expect("expected ReadyForQuery");
+    payload[0]
+}
+
+#[test]
+fn simple_query_batch_rolls_back_on_error() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY); INSERT INTO t VALUES (1); SELECT * FROM missing",
+    );
+    let messages = read_until_ready(&mut stream);
+    assert!(
+        messages.iter().any(|(kind, _)| *kind == b'E'),
+        "{messages:?}"
+    );
+    assert_eq!(ready_status(&messages), b'I');
+
+    // 整串回滚：建表与插入都不留下。
+    send_query(&mut stream, "SELECT count(*) FROM t");
+    let messages = read_until_ready(&mut stream);
+    assert!(messages.iter().any(|(kind, _)| *kind == b'E'));
+    assert_eq!(ready_status(&messages), b'I');
+}
+
+#[test]
+fn simple_query_batch_commits_on_success() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY); INSERT INTO t VALUES (1)",
+    );
+    let messages = read_until_ready(&mut stream);
+    assert!(!messages.iter().any(|(kind, _)| *kind == b'E'));
+    assert_eq!(ready_status(&messages), b'I');
+
+    send_query(&mut stream, "SELECT count(*) FROM t");
+    let messages = read_until_ready(&mut stream);
+    assert_eq!(single_value(&messages), "1");
+}
+
+#[test]
+fn begin_and_commit_inside_simple_batch() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(&mut stream, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    read_until_ready(&mut stream);
+
+    // COMMIT 之后的语句重新进入隐式事务，正常提交。
+    send_query(
+        &mut stream,
+        "BEGIN; INSERT INTO t VALUES (1); COMMIT; INSERT INTO t VALUES (2)",
+    );
+    let messages = read_until_ready(&mut stream);
+    assert!(!messages.iter().any(|(kind, _)| *kind == b'E'));
+    assert_eq!(ready_status(&messages), b'I');
+
+    // ROLLBACK 之后的查询在同一个串里仍可执行。
+    send_query(
+        &mut stream,
+        "BEGIN; INSERT INTO t VALUES (3); ROLLBACK; SELECT count(*) FROM t",
+    );
+    let messages = read_until_ready(&mut stream);
+    assert!(!messages.iter().any(|(kind, _)| *kind == b'E'));
+    assert_eq!(single_value(&messages), "2");
+}
+
+#[test]
+fn extended_query_cycle_rolls_back_on_error() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(&mut stream, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    read_until_ready(&mut stream);
+
+    // 周期 A：插入 1，Sync 提交。
+    send_parse(&mut stream, "", "INSERT INTO t VALUES (1)", &[]);
+    send_bind(&mut stream, "", "", &[], &[], &[]);
+    send_execute(&mut stream, "", 0);
+    send_sync(&mut stream);
+    let messages = read_until_ready(&mut stream);
+    assert!(!messages.iter().any(|(kind, _)| *kind == b'E'));
+
+    // 周期 B：插入 2 后失败，Sync 回滚整个周期。
+    send_parse(&mut stream, "", "INSERT INTO t VALUES (2)", &[]);
+    send_bind(&mut stream, "", "", &[], &[], &[]);
+    send_execute(&mut stream, "", 0);
+    send_parse(&mut stream, "", "SELECT * FROM missing", &[]);
+    send_bind(&mut stream, "", "", &[], &[], &[]);
+    send_execute(&mut stream, "", 0);
+    send_sync(&mut stream);
+    let messages = read_until_ready(&mut stream);
+    assert!(
+        messages.iter().any(|(kind, _)| *kind == b'E'),
+        "{messages:?}"
+    );
+
+    // 只有周期 A 的写入可见。
+    send_query(&mut stream, "SELECT count(*) FROM t");
+    let messages = read_until_ready(&mut stream);
+    assert_eq!(single_value(&messages), "1");
+}
+
+#[test]
+fn describe_does_not_execute_and_supports_returning() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(&mut stream, "CREATE SEQUENCE s");
+    read_until_ready(&mut stream);
+    send_query(&mut stream, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    read_until_ready(&mut stream);
+
+    // Describe 一条带 nextval 的 INSERT：不执行，序列不应被推进。
+    send_parse(
+        &mut stream,
+        "",
+        "INSERT INTO t (id) VALUES (nextval('s'))",
+        &[],
+    );
+    send_describe(&mut stream, b'S', "");
+    send_sync(&mut stream);
+    let messages = read_until_ready(&mut stream);
+    assert!(messages.iter().any(|(kind, _)| *kind == b't'));
+    assert!(messages.iter().any(|(kind, _)| *kind == b'n'));
+
+    send_query(&mut stream, "SELECT nextval('s')");
+    let messages = read_until_ready(&mut stream);
+    assert_eq!(single_value(&messages), "1");
+
+    // INSERT ... RETURNING 的 Describe 必须返回 RowDescription，而不是 NoData。
+    send_parse(
+        &mut stream,
+        "",
+        "INSERT INTO t (id) VALUES (1) RETURNING id",
+        &[],
+    );
+    send_describe(&mut stream, b'S', "");
+    send_sync(&mut stream);
+    let messages = read_until_ready(&mut stream);
+    let (_, payload) = messages
+        .iter()
+        .find(|(kind, _)| *kind == b'T')
+        .expect("expected RowDescription for RETURNING");
+    assert!(String::from_utf8_lossy(payload).contains("id"));
+}
+
+#[test]
+fn parameter_types_are_inferred() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY); INSERT INTO t VALUES (7)",
+    );
+    read_until_ready(&mut stream);
+
+    // 客户端不指定参数类型（OID 0），由服务端推断。
+    send_parse(&mut stream, "", "SELECT id FROM t WHERE id = $1", &[0]);
+    expect_kind(&mut stream, b'1');
+    send_describe(&mut stream, b'S', "");
+    let payload = expect_kind(&mut stream, b't');
+    assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 1);
+    assert_eq!(
+        u32::from_be_bytes(payload[2..6].try_into().unwrap()),
+        20,
+        "BIGINT parameter should be inferred as OID 20"
+    );
+    expect_kind(&mut stream, b'T');
+
+    // 按推断出的 OID 20 用二进制格式绑定。
+    send_bind(&mut stream, "", "", &[1], &[Some(&7i64.to_be_bytes())], &[]);
+    expect_kind(&mut stream, b'2');
+    send_execute(&mut stream, "", 0);
+    send_sync(&mut stream);
+    let messages = read_until_ready(&mut stream);
+    assert!(!messages.iter().any(|(kind, _)| *kind == b'E'));
+    assert_eq!(single_value(&messages), "7");
+}
+
+#[test]
+fn portal_is_dropped_when_transaction_ends() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(&mut stream, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    read_until_ready(&mut stream);
+
+    send_query(&mut stream, "BEGIN");
+    let messages = read_until_ready(&mut stream);
+    assert_eq!(ready_status(&messages), b'T');
+
+    send_parse(&mut stream, "s1", "SELECT 1", &[]);
+    expect_kind(&mut stream, b'1');
+    send_bind(&mut stream, "p1", "s1", &[], &[], &[]);
+    expect_kind(&mut stream, b'2');
+    send_sync(&mut stream);
+    expect_kind(&mut stream, b'Z');
+
+    send_query(&mut stream, "COMMIT");
+    let messages = read_until_ready(&mut stream);
+    assert_eq!(ready_status(&messages), b'I');
+
+    send_execute(&mut stream, "p1", 0);
+    send_sync(&mut stream);
+    let messages = read_until_ready(&mut stream);
+    let (_, payload) = messages
+        .iter()
+        .find(|(kind, _)| *kind == b'E')
+        .expect("portal should be dropped after COMMIT");
+    assert!(String::from_utf8_lossy(payload).contains("26000"));
+}
+
+#[test]
+fn jsonb_binary_roundtrip_has_version_byte() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE j (id BIGINT PRIMARY KEY, n JSONB)",
+    );
+    read_until_ready(&mut stream);
+
+    // 二进制参数：版本字节 1 + 文本
+    let mut param = vec![1u8];
+    param.extend_from_slice(br#"{"a": 1}"#);
+    send_parse(
+        &mut stream,
+        "",
+        "INSERT INTO j VALUES ($1, $2)",
+        &[20, 3802],
+    );
+    expect_kind(&mut stream, b'1');
+    send_bind(
+        &mut stream,
+        "",
+        "",
+        &[1],
+        &[Some(&2i64.to_be_bytes()[..]), Some(param.as_slice())],
+        &[],
+    );
+    expect_kind(&mut stream, b'2');
+    send_execute(&mut stream, "", 0);
+    expect_kind(&mut stream, b'C');
+    send_sync(&mut stream);
+    expect_kind(&mut stream, b'Z');
+
+    // 二进制结果：版本字节 + 文本
+    send_parse(&mut stream, "", "SELECT n FROM j", &[]);
+    expect_kind(&mut stream, b'1');
+    send_bind(&mut stream, "", "", &[], &[], &[1]);
+    expect_kind(&mut stream, b'2');
+    send_describe(&mut stream, b'P', "");
+    let description = expect_kind(&mut stream, b'T');
+    assert_eq!(
+        i16::from_be_bytes(description[description.len() - 2..].try_into().unwrap()),
+        1
+    );
+    send_execute(&mut stream, "", 0);
+    let data = expect_kind(&mut stream, b'D');
+    let length = i32::from_be_bytes(data[2..6].try_into().unwrap()) as usize;
+    assert_eq!(data[6], 1, "jsonb binary must start with version byte");
+    let text = std::str::from_utf8(&data[7..6 + length]).unwrap();
+    assert!(text.contains("\"a\""), "unexpected jsonb text: {text}");
+    expect_kind(&mut stream, b'C');
+    send_sync(&mut stream);
+    expect_kind(&mut stream, b'Z');
+}
+
+fn data_row_text(payload: &[u8]) -> String {
+    let length = i32::from_be_bytes(payload[2..6].try_into().unwrap()) as usize;
+    String::from_utf8(payload[6..6 + length].to_vec()).unwrap()
+}
+
+#[test]
+fn simple_select_streams_portal_batches() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(&mut stream, "CREATE TABLE s (id BIGINT PRIMARY KEY)");
+    read_until_ready(&mut stream);
+    for id in 0..5 {
+        send_query(&mut stream, &format!("INSERT INTO s VALUES ({id})"));
+        read_until_ready(&mut stream);
+    }
+
+    send_parse(&mut stream, "", "SELECT id FROM s", &[]);
+    expect_kind(&mut stream, b'1');
+    send_bind(&mut stream, "", "", &[], &[], &[]);
+    expect_kind(&mut stream, b'2');
+    send_describe(&mut stream, b'P', "");
+    expect_kind(&mut stream, b'T');
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        send_execute(&mut stream, "", 2);
+        for _ in 0..2 {
+            ids.push(data_row_text(&expect_kind(&mut stream, b'D')));
+        }
+        expect_kind(&mut stream, b's');
+    }
+    send_execute(&mut stream, "", 2);
+    ids.push(data_row_text(&expect_kind(&mut stream, b'D')));
+    let complete = expect_kind(&mut stream, b'C');
+    assert!(String::from_utf8_lossy(&complete).contains("SELECT 5"));
+
+    send_sync(&mut stream);
+    expect_kind(&mut stream, b'Z');
+    assert_eq!(ids, ["0", "1", "2", "3", "4"]);
+}
+
+#[test]
+fn ordered_select_still_uses_materialized_batches() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE s (id BIGINT PRIMARY KEY); INSERT INTO s VALUES (2); INSERT INTO s VALUES (1)",
+    );
+    read_until_ready(&mut stream);
+
+    send_parse(&mut stream, "", "SELECT id FROM s ORDER BY id", &[]);
+    expect_kind(&mut stream, b'1');
+    send_bind(&mut stream, "", "", &[], &[], &[]);
+    expect_kind(&mut stream, b'2');
+    send_describe(&mut stream, b'P', "");
+    expect_kind(&mut stream, b'T');
+
+    send_execute(&mut stream, "", 1);
+    assert_eq!(data_row_text(&expect_kind(&mut stream, b'D')), "1");
+    expect_kind(&mut stream, b's');
+
+    send_execute(&mut stream, "", 1);
+    assert_eq!(data_row_text(&expect_kind(&mut stream, b'D')), "2");
+    expect_kind(&mut stream, b'C');
+
+    send_sync(&mut stream);
+    expect_kind(&mut stream, b'Z');
 }

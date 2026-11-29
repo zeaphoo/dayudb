@@ -6,6 +6,10 @@ use crate::Value;
 
 #[derive(Debug, Clone)]
 pub enum Statement {
+    /// `BACKUP SNAPSHOT TO 'file'`：在线 KV 快照（仅超级用户）。
+    BackupSnapshot {
+        path: String,
+    },
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
@@ -451,6 +455,10 @@ pub struct ColumnDef {
     pub type_name: Option<String>,
     /// `GENERATED ALWAYS AS (expr) STORED`
     pub generated: Option<String>,
+    /// PostgreSQL 声明类型名（`int4` / `varchar` / `bpchar` ...），仅用于元数据。
+    pub declared_type: String,
+    /// PostgreSQL `atttypmod`；无修饰符时为 `-1`。
+    pub type_modifier: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -496,6 +504,8 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
         star: bool,
+        /// 聚合函数内部的 `ORDER BY`（如 `array_agg(x ORDER BY y)`）。
+        order_by: Vec<OrderBy>,
     },
     Subquery(Box<Query>),
     Exists(Box<Query>),

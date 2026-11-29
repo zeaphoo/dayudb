@@ -36,6 +36,7 @@ anyhow = "1"
 tempfile = "3"
 proptest = "1"
 regex = "1"
+sha2 = "0.10"
 
 [profile.release]
 lto = "thin"

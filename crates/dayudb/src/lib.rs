@@ -7,10 +7,14 @@ mod backup;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use dayudb_storage::{Durability, Engine, EngineOptions};
+pub use dayudb_storage::Durability;
+use dayudb_storage::{Engine, EngineOptions};
 use dayudb_storage_fjall::FjallEngine;
 
-pub use backup::{apply_changes, changes, current_csn, dump, restore, BackupError};
+pub use backup::{
+    apply_changes, changes, current_csn, dump, export_changes, physical_backup, physical_restore,
+    prune_changes, replay_changes, restore, verify_backup, BackupError, ChangesInfo, SnapshotInfo,
+};
 
 /// `e:<enum>` / `d:<domain>` → 用于 SQL 的类型名。
 #[must_use]
@@ -20,11 +24,16 @@ pub fn quote_type_name(reference: &str) -> String {
         .map_or(reference, |(_, name)| name)
         .to_string()
 }
-pub use dayudb_catalog::{ChangeEntry, ColumnType};
+pub use dayudb_catalog::{ArrayKind, ChangeEntry, ColumnType};
+pub use dayudb_sql::audit::{format_time as format_audit_time, parse_time as parse_audit_time};
+pub use dayudb_sql::json::Json;
 pub use dayudb_sql::value::{
-    parse_bytea, parse_date, parse_interval, parse_numeric, parse_time, parse_timestamp,
+    parse_bytea, parse_date, parse_interval, parse_numeric, parse_time, parse_timestamp, parse_uuid,
 };
-pub use dayudb_sql::{ColumnInfo, Error, LockManager, QueryResult, Session, Value};
+pub use dayudb_sql::{
+    AuditEvent, AuditMode, AuditVerification, ColumnInfo, Error, LockManager, QueryResult, Session,
+    StreamBatch, Value,
+};
 
 /// 打开数据库时的错误。
 #[derive(Debug, thiserror::Error)]
@@ -38,12 +47,18 @@ pub type Result<T> = std::result::Result<T, OpenError>;
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
     pub durability: Durability,
+    /// 长事务上限；超过后下一条语句返回 `25P03` 并回滚，释放存储快照。
+    pub max_txn_age: Option<std::time::Duration>,
+    /// 审计模式；默认关闭。
+    pub audit: AuditMode,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             durability: Durability::Sync,
+            max_txn_age: None,
+            audit: AuditMode::Off,
         }
     }
 }
@@ -54,6 +69,7 @@ pub struct Database {
     engine: Arc<dyn Engine>,
     locks: Arc<LockManager>,
     path: PathBuf,
+    audit: AuditMode,
 }
 
 impl Database {
@@ -69,16 +85,22 @@ impl Database {
                 durability: options.durability,
             },
         )?;
+        let locks = Arc::new(LockManager::new());
+        locks.set_max_txn_age(options.max_txn_age);
         Ok(Self {
             engine: Arc::new(engine),
-            locks: Arc::new(LockManager::new()),
+            locks,
             path,
+            audit: options.audit,
         })
     }
 
     #[must_use]
     pub fn connect(&self) -> Session {
-        Session::with_lock_manager(Arc::clone(&self.engine), Arc::clone(&self.locks))
+        let mut session =
+            Session::with_lock_manager(Arc::clone(&self.engine), Arc::clone(&self.locks));
+        session.set_audit_mode(self.audit);
+        session
     }
 
     /// 以指定角色连接；权限判定基于该角色。
@@ -86,6 +108,7 @@ impl Database {
     pub fn connect_as(&self, user: impl Into<String>) -> Session {
         let mut session =
             Session::with_lock_manager(Arc::clone(&self.engine), Arc::clone(&self.locks));
+        session.set_audit_mode(self.audit);
         session.set_user(user);
         session
     }
@@ -99,4 +122,48 @@ impl Database {
         self.engine.flush()?;
         Ok(())
     }
+
+    /// 设置长事务上限；`None` 表示不限制。
+    pub fn set_max_txn_age(&self, age: Option<std::time::Duration>) {
+        self.locks.set_max_txn_age(age);
+    }
+
+    /// 当前活跃事务数与最老事务的持续时间。
+    #[must_use]
+    pub fn active_transactions(&self) -> (usize, Option<std::time::Duration>) {
+        self.locks.active_transactions()
+    }
+
+    /// 按时间升序读取审计事件；`since_micros` 为下界。
+    pub fn audit_events(
+        &self,
+        since_micros: Option<i64>,
+        limit: usize,
+    ) -> AuditResult<Vec<AuditEvent>> {
+        Ok(dayudb_sql::audit::list(&*self.engine, since_micros, limit)?)
+    }
+
+    /// 删除早于 `before_micros` 的审计事件。
+    pub fn prune_audit(&self, before_micros: i64) -> AuditResult<u64> {
+        Ok(dayudb_sql::audit::prune(&*self.engine, before_micros)?)
+    }
+
+    /// 校验审计哈希链。
+    pub fn verify_audit(&self) -> AuditResult<AuditVerification> {
+        Ok(dayudb_sql::audit::verify(&*self.engine)?)
+    }
+
+    #[must_use]
+    pub fn audit_mode(&self) -> AuditMode {
+        self.audit
+    }
 }
+
+/// 审计接口错误。
+#[derive(Debug, thiserror::Error)]
+pub enum AuditError {
+    #[error(transparent)]
+    Sql(#[from] dayudb_sql::Error),
+}
+
+pub type AuditResult<T> = std::result::Result<T, AuditError>;

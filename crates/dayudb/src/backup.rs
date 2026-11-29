@@ -6,7 +6,11 @@
 
 use std::fmt::Write as _;
 
+use std::path::Path;
+
 use dayudb_catalog as catalog;
+use dayudb_storage::{Engine, EngineOptions};
+use dayudb_storage_fjall::FjallEngine;
 
 use crate::{ColumnType, Database, Value};
 
@@ -19,6 +23,10 @@ pub enum BackupError {
     Catalog(#[from] catalog::Error),
     #[error(transparent)]
     Storage(#[from] dayudb_storage::Error),
+    #[error("backup format error: {0}")]
+    Format(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 pub type BackupResult<T> = std::result::Result<T, BackupError>;
@@ -558,6 +566,14 @@ pub fn current_csn(database: &Database) -> BackupResult<u64> {
     Ok(catalog::read_csn(&*read))
 }
 
+/// 删除 CSN 小于 `before_csn` 的变更日志；返回删除条数。
+pub fn prune_changes(database: &Database, before_csn: u64) -> BackupResult<u64> {
+    let mut write = database.engine.begin_write()?;
+    let removed = catalog::prune_changes(&mut *write, before_csn)?;
+    write.commit()?;
+    Ok(removed)
+}
+
 /// 把变更日志按顺序重放到当前库（用于 PITR：物理基线 + 变更重放）。
 pub fn apply_changes(database: &Database, entries: &[catalog::ChangeEntry]) -> BackupResult<()> {
     let mut write = database.engine.begin_write()?;
@@ -569,4 +585,89 @@ pub fn apply_changes(database: &Database, entries: &[catalog::ChangeEntry]) -> B
     }
     write.commit()?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// KV 级物理快照（在线，单读快照）与变更导出/重放
+// ---------------------------------------------------------------------------
+
+pub use dayudb_sql::snapshot::{ChangesInfo, SnapshotInfo};
+
+/// 在线导出 KV 快照（服务端可用 SQL `BACKUP SNAPSHOT TO '...'`；CLI 在实例关闭时使用）。
+pub fn physical_backup(database: &Database, path: &Path) -> BackupResult<SnapshotInfo> {
+    Ok(dayudb_sql::snapshot::backup(&*database.engine, path)?)
+}
+
+/// 只校验快照文件。
+pub fn verify_backup(path: &Path) -> BackupResult<SnapshotInfo> {
+    Ok(dayudb_sql::snapshot::verify(path)?)
+}
+
+/// 把快照恢复到空目录：先写临时目录，成功后原子改名。
+pub fn physical_restore(target: &Path, path: &Path) -> BackupResult<SnapshotInfo> {
+    if target.exists() {
+        if !target.is_dir() {
+            return Err(BackupError::Format(format!(
+                "target {} is not a directory",
+                target.display()
+            )));
+        }
+        if std::fs::read_dir(target)?.next().is_some() {
+            return Err(BackupError::Format(format!(
+                "target {} is not empty",
+                target.display()
+            )));
+        }
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("data");
+    let temporary = target.with_file_name(format!("{name}.restore-{}", std::process::id()));
+    if temporary.exists() {
+        std::fs::remove_dir_all(&temporary)?;
+    }
+    let engine = FjallEngine::open(&temporary, EngineOptions::default())?;
+    let restored = dayudb_sql::snapshot::restore_into(&engine as &dyn Engine, path);
+    drop(engine);
+    match restored {
+        Ok(info) => {
+            if target.exists() {
+                std::fs::remove_dir_all(target)?;
+            }
+            std::fs::rename(&temporary, target)?;
+            Ok(info)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&temporary);
+            Err(BackupError::Sql(error))
+        }
+    }
+}
+
+/// 导出 CSN 大于 `since_csn` 的变更。
+pub fn export_changes(
+    database: &Database,
+    path: &Path,
+    since_csn: u64,
+    to_csn: u64,
+) -> BackupResult<ChangesInfo> {
+    Ok(dayudb_sql::snapshot::export_changes(
+        &*database.engine,
+        path,
+        since_csn,
+        to_csn,
+    )?)
+}
+
+/// 重放变更文件；返回实际写入条数。
+pub fn replay_changes(database: &Database, path: &Path, to_csn: u64) -> BackupResult<u64> {
+    Ok(dayudb_sql::snapshot::replay_changes(
+        &*database.engine,
+        path,
+        to_csn,
+    )?)
 }

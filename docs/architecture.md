@@ -1,5 +1,8 @@
 # 架构
 
+> 本文件描述**代码实际是什么**。容量承诺与兼容性边界见 `docs/compatibility.md`、
+> `docs/sql-surface.md`、`docs/type-mapping.md`；规划见 `PLAN.md`。
+
 ## 目标
 
 单机关系型数据库，嵌入式与服务端共用同一内核。M0 只实现最小闭环，但 crate 边界与磁盘格式
@@ -50,7 +53,8 @@ dayudb-cli ──────────────┐
 - M0 使用 Fjall 乐观事务（SSI）：提交冲突映射为 SQLSTATE `40001`。
 - 显式事务内语句失败后会话进入 aborted 状态，除 `ROLLBACK` 外返回 `25P02`。
 - 单进程内多会话可并发；数据目录由 Fjall lockfile 独占，第二个进程打开返回 `55006`。
-- 长事务会钉住 LSM 快照，后续里程碑引入 `max_txn_age`。
+- 长事务会钉住 LSM 快照；`max_txn_age` 在语句边界强制回滚超限事务（`25P03`）。
+- 并发提交共享一次 `persist(SyncAll)`（组提交），提交延迟不再被逐个 fsync 串行化。
 
 ## 错误模型
 
@@ -96,7 +100,8 @@ M1 在存储抽象之上增加事务管理器与锁管理器：
 - 代价：顺序扫描、索引扫描、哈希/嵌套循环、聚合；索引与全表取最低代价。
 - 访问路径：单表过滤可选择真实 `IndexScan`（索引前缀迭代 + 回表 + 残留过滤）。
 - `EXPLAIN` 输出 `rows=`/`cost=`，无统计标注 `no stats`；`EXPLAIN ANALYZE` 执行 SELECT 并追加实际行数与耗时。
-- 计划缓存：会话级 SQL 文本缓存，DDL/ANALYZE 后清空。
+- 解析缓存：会话级 SQL 文本 → AST，上限 64 条，DDL/`ANALYZE` 后清空；**这不是计划缓存**
+  （没有物理计划树、没有参数化），对应代码 `Session::cache`。
 
 ## M4 服务端
 
@@ -104,8 +109,14 @@ M1 在存储抽象之上增加事务管理器与锁管理器：
   共享 `Database` 与 `LockManager`。
 - pgwire v3：SSLRequest 回复 `N`；Startup 后 trust 认证、ParameterStatus、BackendKeyData、ReadyForQuery。
 - 简单查询按词法切分（引号/注释/美元引号），逐条执行并返回 RowDescription/DataRow/CommandComplete；错误返回 SQLSTATE。
+  整串是一个隐式事务（`Session::begin_implicit/commit_implicit/rollback_implicit`），
+  串内 `BEGIN` 把隐式事务升级为显式；失败整串回滚。
 - 扩展查询维护 statement/portal 映射，支持 Parse/Bind/Describe/Execute/Sync/Close；
-  参数支持文本与常用二进制格式，Describe 返回真实列元数据，portal 支持 `max_rows` 分批。
+  一个 `Parse`→`Sync` 周期是一个隐式事务，`Sync` 时提交或回滚。
+  `Describe` 只从 Catalog 推断列（`describe_statement`），不执行语句，支持 `RETURNING`；
+  `Parse` 在 OID 为 `0` 时按上下文推断参数类型（`infer_parameter_types`）。
+  事务结束时清空 portal；语句保留到 `DEALLOCATE`。
+  但结果集仍全量物化，见 `docs/compatibility.md` 4.2.1。
 - `ReadyForQuery` 状态来自 `Session::transaction_status()`（I/T/E）。
 - Catalog 兼容视图由 `catalog_views` 模块按需从存储 Catalog 投影：`pg_class`、
   `pg_attribute`、`pg_index`、`pg_constraint`、`pg_database`、`pg_proc` 与
@@ -114,3 +125,69 @@ M1 在存储抽象之上增加事务管理器与锁管理器：
   `NotificationResponse` 异步写入；TLS 使用 rustls，读线程解密后通过通道交给协议层。
 - `CancelRequest` 通过 BackendKeyData 的 `(pid, secret)` 注册表关闭目标连接；
   SIGINT/SIGTERM 后关闭活跃连接并 join 线程。
+
+## M5 企业特性的实现要点
+
+- 权限与 RLS 在 `exec.rs` 的扫描/写入路径上按会话身份求值；Catalog 里存角色、属主、
+  表级 ACL 与策略表达式文本。
+- 外键校验在写入路径内同步完成，级联在同一写事务里递归执行；父表删改靠扫描子表，
+  子表外键列没有隐式反向索引。
+- 用户函数与触发器：函数体以 SQL 文本存 Catalog，调用时解析执行；PL/pgSQL 是一个小的
+  解释器（`BEGIN/END`、`RETURN`、`IF/ELSIF/ELSE`、DML），没有独立编译产物。
+- 分区表：父表保存分区键与范围/列表边界，插入时路由到子表，读取时并集扫描父表；
+  `pg_class.relkind='p'`、`pg_inherits` 由 `catalog_views` 投影。目前**没有分区裁剪**。
+- 物化视图：`REFRESH` 重跑定义 SQL 并覆盖物化行前缀；没有增量刷新。
+- 生成列：写入时求值后按普通列落盘；显式写入返回 `428C9`。
+- `JSONB` 存规范化文本，`->`/`->>`/`@>`/`?` 在 `json.rs` 中按值解析；没有二进制 jsonb，
+  也没有 GIN 索引。
+- `ENUM`/`DOMAIN` 是 Catalog 对象，列的存储类型固定为 `TEXT`（见 `docs/type-mapping.md`）。
+
+## M6 备份与运维
+
+- 逻辑备份在单个读快照内遍历 Catalog 与行前缀，输出为 SQL；恢复在一个写事务内重放。
+- 变更日志与数据同事务写入 `/ns/main/db/main/!chg/{csn}/{seq}`，原始 key/value；
+  重放即按 CSN 顺序重新 `set`。没有日志清理与归档。
+- 监控视图（`pg_stat_activity`、`pg_stat_user_tables`）来自进程内全局状态，重启清零。
+
+## 执行器形态（决定性能边界）
+
+- **混合形态**：简单单表查询走流式扫描；其余算子仍把中间结果物化成
+  `Relation { columns, rows, keys }`。
+  - 流式路径（`scan_table_rows`）：单表、无聚合/分组/`DISTINCT`/`ORDER BY`/行锁、
+    非相关子查询。逐行读存储 + RLS + 过滤 + 投影，`LIMIT` 命中即停，`OFFSET` 逐行跳过。
+  - 物化路径：连接、聚合、`DISTINCT`、`ORDER BY`、集合运算、子查询、`FOR UPDATE`。
+- portal 分批：简单查询用 **keyset 分页**（上一批最后一行键）逐批读取，
+  每批内存与 `max_rows` 相关；物化查询仍在第一批把结果算完再切片。
+- 连接是嵌套循环；聚合是内存 `HashMap` 分组；`ORDER BY` 是全量排序；
+  子查询随表达式逐行递归执行。
+- 扫描：**主键等值**（过滤条件覆盖全部主键列）走一次键查找（`point_lookup_key`），
+  `SELECT`/`UPDATE`/`DELETE` 共用；索引路径是前缀迭代 + 回表，只在单表过滤时按代价选择；
+  物化路径的 `scan_rows` / `load_relation` 仍会把整表读进内存。
+- 性能基线：`scripts/bench`（point/scan/insert/mixed），见 `tests/bench/README.md`。
+- `Session::scan_rows()` 暴露最近一条语句读取的存储行数，便于诊断是否命中提前终止。
+- 没有独立的计划器：`exec.rs` 里 `execute_select` 直接按
+  `FROM → WHERE → 聚合/分组 → 投影 → DISTINCT → ORDER BY → LIMIT` 走一遍；
+  `EXPLAIN` 输出的是对同一段逻辑的估算，不是可复用的物理计划树。
+- `Session` 里的 `cache` 是 **AST 解析缓存**（key = 原始 SQL 文本，上限 64 条），
+  不是计划缓存，也没有参数化与统计失效逻辑。
+
+这意味着：无排序的简单查询内存与「返回行数」相关（`LIMIT` 可提前终止）；
+排序/聚合/连接的内存仍与中间结果大小线性相关；大表 `COUNT(*)` 仍是全扫。
+没有 spill、并行、向量化，PG 级别的分析型负载不在当前能力范围。
+
+## 与 PostgreSQL 的架构差异
+
+| 维度 | PostgreSQL | dayudb |
+| --- | --- | --- |
+| 存储 | 堆表 + 页 + buffer pool | Fjall LSM，key/value 前缀扫描 |
+| 版本可见性 | `xmin`/`xmax` + 快照 | 事务写缓冲 + 提交冲突检测（无元组版本链） |
+| 回收 | VACUUM / autovacuum | 无：靠 LSM compaction；长快照会钉住旧版本 |
+| WAL | 物理日志 + 归档 | Fjall journal；变更日志是逻辑层附加物 |
+| 进程模型 | 每连接一个后端进程 + 共享内存 | 单进程多线程，所有会话共享 `Database` |
+| 执行 | 火山模型/向量化算子 + 并行 | 全物化 `Relation`，串行 |
+| 系统目录 | 真表，可写 | 查询时投影的只读视图 |
+| 扩展 | `CREATE EXTENSION` / FDW | 无扩展 ABI |
+| 复制 | 物理/逻辑复制 | 不做 |
+
+结论：`pg_catalog` 是**兼容投影**，不是系统目录；凡是依赖「读真实目录并反推出 DDL」的工具
+（`pg_dump`、结构比对）都不在支持范围。

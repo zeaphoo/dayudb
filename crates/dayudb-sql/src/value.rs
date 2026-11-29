@@ -168,6 +168,7 @@ impl Value {
             ColumnType::Bytea => 11,
             ColumnType::Jsonb => 12,
             ColumnType::Uuid => 13,
+            ColumnType::Array(_) => 14,
         };
         if tag != expected {
             return Err(Error::internal(format!(
@@ -394,6 +395,129 @@ const EPOCH_JULIAN: i64 = 2_440_588;
 fn days_to_date(days: i32) -> Result<Date> {
     Date::from_julian_day(EPOCH_JULIAN as i32 + days)
         .map_err(|_| Error::sql("22008", "date out of range"))
+}
+
+/// 当前 UTC 时间（epoch 微秒）。
+#[must_use]
+pub fn now_micros() -> i64 {
+    let now = time::OffsetDateTime::now_utc();
+    now.unix_timestamp() * 1_000_000 + i64::from(now.microsecond())
+}
+
+/// `extract(field from value)`：与 PostgreSQL 一样返回 `NUMERIC`。
+pub fn extract_field(field: &str, value: &Value) -> Result<Value> {
+    use bigdecimal::BigDecimal;
+
+    let (date, time_of_day) = match value {
+        Value::TimestampTz(micros) | Value::Timestamp(micros) => {
+            let nanos = i128::from(*micros) * 1_000;
+            let datetime = time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
+                .map_err(|_| Error::sql("22008", "timestamp out of range"))?;
+            (Some(datetime.date()), Some(datetime.time()))
+        }
+        Value::Date(days) => {
+            let date = Date::from_julian_day(EPOCH_JULIAN as i32 + *days)
+                .map_err(|_| Error::sql("22008", "date out of range"))?;
+            (Some(date), None)
+        }
+        Value::Time(micros) => {
+            let micros = *micros;
+            let seconds = micros.div_euclid(1_000_000);
+            let fraction = micros.rem_euclid(1_000_000) as u32;
+            let time = Time::from_hms_micro(
+                (seconds / 3600) as u8,
+                ((seconds / 60) % 60) as u8,
+                (seconds % 60) as u8,
+                fraction,
+            )
+            .map_err(|_| Error::sql("22008", "time out of range"))?;
+            (None, Some(time))
+        }
+        Value::Null => return Ok(Value::Null),
+        other => {
+            return Err(Error::sql(
+                "42804",
+                format!(
+                    "extract expects a date/time value, got {}",
+                    other.type_name()
+                ),
+            ))
+        }
+    };
+
+    let numeric = |value: i64| Value::Numeric(BigDecimal::from(value));
+    let result = match field {
+        "year" => numeric(i64::from(
+            date.ok_or_else(|| Error::sql("42804", "extract(year) needs a date"))?
+                .year(),
+        )),
+        "month" => numeric(i64::from(u8::from(
+            date.ok_or_else(|| Error::sql("42804", "extract(month) needs a date"))?
+                .month(),
+        ))),
+        "day" => numeric(i64::from(
+            date.ok_or_else(|| Error::sql("42804", "extract(day) needs a date"))?
+                .day(),
+        )),
+        "quarter" => {
+            let month = u8::from(
+                date.ok_or_else(|| Error::sql("42804", "extract(quarter) needs a date"))?
+                    .month(),
+            );
+            numeric(i64::from((month - 1) / 3 + 1))
+        }
+        "doy" => numeric(i64::from(
+            date.ok_or_else(|| Error::sql("42804", "extract(doy) needs a date"))?
+                .ordinal(),
+        )),
+        "dow" => numeric(i64::from(
+            date.ok_or_else(|| Error::sql("42804", "extract(dow) needs a date"))?
+                .weekday()
+                .number_days_from_sunday(),
+        )),
+        "isodow" => numeric(i64::from(
+            date.ok_or_else(|| Error::sql("42804", "extract(isodow) needs a date"))?
+                .weekday()
+                .number_days_from_monday()
+                + 1,
+        )),
+        "hour" => numeric(i64::from(
+            time_of_day
+                .ok_or_else(|| Error::sql("42804", "extract(hour) needs a time"))?
+                .hour(),
+        )),
+        "minute" => numeric(i64::from(
+            time_of_day
+                .ok_or_else(|| Error::sql("42804", "extract(minute) needs a time"))?
+                .minute(),
+        )),
+        "second" => {
+            let time =
+                time_of_day.ok_or_else(|| Error::sql("42804", "extract(second) needs a time"))?;
+            let seconds = BigDecimal::from(i64::from(time.second()));
+            let fraction =
+                BigDecimal::from(i64::from(time.nanosecond())) / BigDecimal::from(1_000_000_000);
+            Value::Numeric(seconds + fraction)
+        }
+        "epoch" => {
+            let micros = match value {
+                Value::TimestampTz(micros) | Value::Timestamp(micros) => *micros,
+                Value::Date(days) => i64::from(*days) * MICROS_PER_DAY,
+                Value::Time(micros) => *micros,
+                _ => 0,
+            };
+            let seconds = BigDecimal::from(micros / 1_000_000);
+            let fraction = BigDecimal::from(micros % 1_000_000) / BigDecimal::from(1_000_000);
+            Value::Numeric(seconds + fraction)
+        }
+        other => {
+            return Err(Error::sql(
+                "22023",
+                format!("unit \"{other}\" not recognized for extract"),
+            ))
+        }
+    };
+    Ok(result)
 }
 
 pub fn parse_date(text: &str) -> Result<i32> {

@@ -156,3 +156,59 @@ u64 row_count(f64 bits) | u64 total_bytes(f64 bits) | u16 column_count
 
 min/max 使用行编码的 cell 字节（含类型标记），按对应列类型解码。
 统计信息缺失时优化器使用默认估算，不报错。
+
+## 声明类型增量（`TABLE_TYPE=1, version=9`）
+
+v8 之后在 payload 尾部追加列级声明类型：
+
+```
+u16 count
+  每条: u16 column_index | str declared_type | i32 typmod(BE)
+```
+
+- 存储仍使用规范类型（cell tag 与 key 编码不变）；声明类型只用于 `pg_attribute` /
+  `information_schema` / `\d`。
+- v1–v8 解码时回退到规范类型的默认名（`int8`/`float8`/`text` …）与默认 typmod。
+- `typmod` 规则：`varchar(n)`/`bpchar(n)` 为 `n+4`，`numeric(p,s)` 为 `((p<<16)|s)+4`，
+  `timestamp(p)`/`time(p)` 为 `p`，其余 `-1`。
+
+## CSN 水位
+
+`/ns/main/db/main/!cat/meta/csn` 保存 8 字节大端 CSN 水位。`prune_changes` 在删除日志前写入
+当前最大 CSN；`max_csn` 同时读取该水位与日志尾部，二者取最大，保证清理 + 重启后 CSN 不复用。
+
+## 审计日志
+
+```
+/ns/main/db/main/!audit/{ts_micros:016x}/{seq:016x}   审计事件（revisioned, type_tag=15, version=1）
+/ns/main/db/main/!cat/meta/audit_head                 链头：最后一条事件的 SHA-256（32B）
+/ns/main/db/main/!cat/meta/audit_anchor               清理锚点：最后一个被删事件的 SHA-256
+```
+
+- 事件 payload：时间、用户、pid、数据库、client/application（可选）、动作类别、语句、
+  SQLSTATE（可选）、影响行数、耗时、CSN、`prev_hash`、`hash`。
+- 哈希输入包含 `prev_hash` 与全部业务字段；任何字段被改动都会导致 `--verify-audit` 失败。
+- 清理只删除时间下界之前的事件，并把最后一条被删事件的哈希写入锚点；清理后链仍可校验。
+- 审计事件不进 `!chg/` 变更日志（`append_changes` 跳过 `!audit/` 与两个元数据键）。
+
+## 物理快照与变更文件
+
+KV 级物理快照（`--physical-backup` / `BACKUP SNAPSHOT TO`）：
+
+```
+magic "DYSNAP01"(8) | version u16 | base_csn u64 | reserved u16
+条目: 0x00 | key_len u32 | key | value_len u32 | value
+尾部: 0xFF | "DYSNAPEND"(9) | count u64 | sha256(32)
+```
+
+变更导出（`--export-changes`）：
+
+```
+magic "DYCHG001"(8) | version u16 | since_csn u64 | to_csn u64
+条目: 0x00 | csn u64 | seq u16 | has_value u8 | key_len u32 | key | value_len u32 | value
+尾部: 0xFF | "DYCHGEND"(8) | count u64 | sha256(32)
+```
+
+- 全部大端；SHA-256 覆盖条目区（不含头/尾），尾部记录条数与校验和。
+- 快照是**读快照上的完整 KV 集合**，包含 Catalog、行、索引、序列、变更日志与 CSN 水位。
+- 重放变更时会补齐 `!chg/` 条目并推进 `!cat/meta/csn`，避免恢复后 CSN 回退。

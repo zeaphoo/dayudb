@@ -1,96 +1,222 @@
-# PostgreSQL 兼容性
+# PostgreSQL 兼容性契约
 
-本文件记录 dayudb 当前实际验证过的客户端与工具行为。验证环境为 Linux 上的
-PostgreSQL 17 客户端工具与 dayudb `dayudb-server`。
+dayudb **不是** PostgreSQL 的替代实现：存储、事务、执行器与 PG 完全不同。
+我们只保证一件事：**PostgreSQL v3 线协议可连，且下列行为与 PostgreSQL 一致**。
+本文件是兼容性的定义；不在本文件里的行为不做承诺。
 
-## 客户端矩阵
+状态标记：✅ 已实现并有测试 · ◐ 部分实现 · ❌ 未实现（**必须报错**） · ⚠️ 会返回错误结果（缺陷）
 
-| 客户端 | 状态 | 已验证能力 |
+## 0. 一句话边界
+
+| 兼容 | 不兼容，也不打算兼容 |
+| --- | --- |
+| 线协议（Startup/SSL/Cancel/Simple/Extended/COPY/Notify） | 存储格式、页结构、`xmin/xmax`、VACUUM |
+| 客户端握手、认证（trust/SCRAM-SHA-256）、TLS | PostgreSQL 扩展（`CREATE EXTENSION`）、FDW |
+| 错误结构与 SQLSTATE | 复制、逻辑复制、两阶段提交 |
+| 受控的 `pg_catalog` / `information_schema` 只读子集 | 可写的系统目录、`pg_upgrade` |
+| 已文档化的 SQL/类型子集（见 `sql-surface.md`、`type-mapping.md`） | 全部 PostgreSQL 函数与类型 |
+| `COPY` 文本格式、游标、预处理语句、`LISTEN/NOTIFY` | `pg_dump`/`pg_basebackup`/`pgbench` 完整语义 |
+| 单机、单进程、单数据库（`main`） | 多数据库、表空间、`SERIALIZABLE` |
+
+## 1. 五层契约
+
+| 层 | 内容 | 承诺 | 验收方式 |
+| --- | --- | --- | --- |
+| **L1 线协议** | 报文格式、认证、TLS、消息序列 | 必须 | `crates/dayudb-server/tests/protocol.rs` + 真实客户端 |
+| **L2 会话与事务语义** | 隐式事务块、`ReadyForQuery`、错误恢复、portal 生命周期、取消 | 必须 | `psql -f`、JDBC batch、驱动脚本 |
+| **L3 目录与元数据** | `pg_catalog`/`information_schema` 子集、`RowDescription` 字段信息、`ParameterDescription` | 必须（子集） | ORM 元数据调用 |
+| **L4 SQL 与类型** | 语句、表达式、函数、类型、隐式转换 | 必须（子集，逐条列明） | sqllogictest + 实测清单 |
+| **L5 工具与生态** | `pg_dump`/`pg_restore`/`pgbench`/扩展/复制 | **不承诺** | 文档声明 + 明确报错 |
+
+**L5 不是"还没做"**。这是架构差异导致的结论：没有 `ARRAY`、没有真系统目录、没有 WAL 归档，
+就不可能支持 `pg_dump` 与 `pg_basebackup`。替代方案见第 7 节。
+
+## 2. 客户端分级
+
+矩阵由 `./scripts/compat` 生成，并接入 `scripts/ci`（`--fast` 子集）。**没有进矩阵的能力不算已验证。**
+
+| 级别 | 客户端 | 要求 | 当前状态 |
+| --- | --- | --- | --- |
+| **A（发版门禁）** | `psql` | 连接、DDL/DML、事务、`RETURNING`、`\d`、多语句整串原子性 | ✅ `scripts/compat` |
+| | `psycopg2` / `psycopg3` | 参数化、事务、回滚、错误后恢复 | ✅ `scripts/compat` |
+| | PostgreSQL JDBC | 连接、`Statement`、`PreparedStatement`、事务 | ✅ `scripts/compat --online` |
+| | SQLAlchemy | 连接、DML、`get_table_names`/`get_columns`/`get_pk_constraint`/`get_indexes` | ✅ `scripts/compat` |
+| **B（尽力）** | `asyncpg` | 二进制参数、`transaction()`、`Describe` 推断 | ✅ `scripts/compat` |
+| | node-postgres | 参数化查询、行解码、正常关闭 | ✅ `scripts/compat --online` |
+| | Npgsql / dotnet | 二进制参数、连接池 | ❌ 未接入 |
+| | DBeaver / DataGrip | 元数据树、结果集 | ❌ 未系统验证 |
+| | `pgbench -i` / 简单模式 | 初始化脚本与简单事务 | ❌ 初始化脚本含 `\set`/函数依赖 |
+| **C（明确不做）** | `pg_dump` / `pg_restore` / `pg_basebackup` | — | ❌ 见第 7 节 |
+| | 复制 / 逻辑复制 / 扩展 / FDW | — | ❌ 架构不提供 |
+
+SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属于 SQL 面缺口，
+不在当前矩阵承诺内（见 `docs/sql-surface.md` 第 3 节）。
+
+## 3. L1：已实现的协议能力
+
+- 版本：v3（196608）；`SSLRequest` → `N` 或 TLS 升级；`CancelRequest` → `BackendKeyData` 注册表。
+- 认证：trust；SCRAM-SHA-256（RFC 7677 测试向量在 `dayudb-server/src/lib.rs` 单测）；
+  单用户模式（`--user`/`--password`），见第 8 节。
+- 简单查询：`RowDescription`/`DataRow`/`CommandComplete`/空查询 `EmptyQueryResponse`。
+- 扩展查询：`Parse`/`Bind`/`Describe`/`Execute`/`Sync`/`Close`/`Flush`，
+  `ParseComplete`/`BindComplete`/`CloseComplete`/`ParameterDescription`/`RowDescription`/`NoData`、
+  `PortalSuspended` + `max_rows` 分批、错误后忽略到 `Sync`。
+- `COPY`：`CopyInResponse`/`CopyData`/`CopyDone`/`CopyFail`、`CopyOutResponse`（文本格式）。
+- `NotificationResponse`（异步）、`ReadyForQuery` 状态 `I`/`T`/`E`。
+- 结果格式：文本 + 常用二进制（见 `type-mapping.md`）。
+- 启动参数：`user`、`application_name` 等；`server_version = 16.0`（见 8.4 的风险）。
+
+## 4. L2：会话与事务语义
+
+### 4.1 已完成（2026-11-29）
+
+- **隐式事务块**：Simple Query 的整串、Extended Query 的一个 `Parse`→`Sync` 周期，
+  各自是一个事务单元。成功统一提交，任一步失败统一回滚。
+  串内出现 `BEGIN` 时把隐式事务**升级为显式**，`COMMIT`/`ROLLBACK` 之后的语句重新进入
+  新的隐式事务。
+- **显式事务内任何语句失败都进入 aborted（`E`）**，除事务控制语句外后续语句返回 `25P02`，
+  直到 `ROLLBACK`。
+- 隐式事务对客户端不可见：`ReadyForQuery` 仍报 `I`。
+- **`Describe` 不执行语句**：只从 Catalog 推断列；`SELECT`、`VIEW`、派生表、`USING` 连接、
+  聚合、`UNION` 均可用；带 `RETURNING` 的 DML 返回真实列而不是 `NoData`。
+- **参数类型推断**：`Parse` 里客户端给 `oid = 0` 时，按比较、赋值、`CAST`、`IN` 列表推断，
+  `ParameterDescription` 返回真实 OID（例如 `WHERE id = $1` → `20`）；`Bind` 按该 OID 解析。
+- **portal 生命周期**：事务结束时销毁 portal，之后 `Execute` 返回 `26000`；语句保留到 `DEALLOCATE`。
+- **`RowDescription` 只在 `Describe` 时发送**，`Execute` 不重复发送（asyncpg 严格要求）。
+- **连接关闭**：收到 `Terminate` 后关闭 socket，客户端能观察到 EOF；取消注册表在连接结束时释放
+  socket，不再泄漏 FD。
+- **流式扫描**：单表简单查询逐行读取，`LIMIT` 命中即停；portal 分批用 keyset 增量读取。
+- **类型保真**：`SMALLINT`/`INTEGER`/`REAL`/`VARCHAR(n)`/`CHAR(n)`/`NUMERIC(p,s)`/
+  `TIMESTAMP(p)` 的声明类型与 typmod 存入 Catalog；`pg_attribute`、`format_type`、
+  `information_schema.columns` 与 `psql \d` 按声明类型输出。存储仍是规范类型。
+- **`JSONB` 二进制**：结果带 PG 的版本字节 `1`，支持二进制参数输入。
+- **KV 级物理快照**：`BACKUP SNAPSHOT TO 'file'`（超级用户）、`--physical-restore`、
+  `--export-changes`/`--replay-changes` 支持 PITR。
+- **数组与 SRF**：`unnest`/`generate_subscripts` 在 SELECT 列表展开、`array_agg`（含 `ORDER BY`）、
+  `bool_and`/`bool_or`、`= ANY(array)`/`<> ALL(array)`、`pg_opclass`；
+  SQLAlchemy 的 `get_pk_constraint`/`get_indexes` 可用（见 `tests/compat`）。
+- 回归：`crates/dayudb/tests/implicit_txn.rs`、`describe.rs`、`params.rs`；
+  `crates/dayudb-server/tests/protocol.rs`（`simple_query_batch_*`、
+  `begin_and_commit_inside_simple_batch`、`extended_query_cycle_rolls_back_on_error`、
+  `describe_does_not_execute_and_supports_returning`、`parameter_types_are_inferred`、
+  `portal_is_dropped_when_transaction_ends`）；客户端矩阵见 `tests/compat/`。
+
+### 4.2 仍存在的缺口
+
+#### 4.2.1 portal 只对简单查询流式
+
+单表、无聚合/分组/`DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET` 的查询用 keyset 分批，
+`Execute max_rows=N` 每次只读 N 行。其余查询（`ORDER BY`、聚合、连接、集合运算）仍在
+第一次 `Execute` 物化整个结果集再切片，`max_rows=1` 时内存仍与结果集大小相关。
+
+#### 4.2.2 其它
+
+- `Describe` 的语义分析不完整：结果列的列引用会被校验，但 `WHERE`/`GROUP BY`/`HAVING`
+  里的错误列只在 `Execute` 时报错（PG 在 Parse 阶段报）。
+- 参数类型推断只覆盖比较、赋值、`CAST`、`IN` 列表；推断不出的参数（例如仅出现在函数参数里）
+  回落为 `text`，此时 `Bind` 仍走文本启发式。
+- `RowDescription` 的类型 OID 仍按**规范类型**返回：`SELECT int4col` 报 `int8`（20）而不是 `int4`
+  （23）。值本身正确，驱动可能映射成更宽的类型。
+- 声明类型不改变语义：`VARCHAR(n)` 不截断、`CHAR(n)` 不补空格、`SMALLINT` 不做 16 位范围检查。
+
+| 项 | 现状 | PostgreSQL |
 | --- | --- | --- |
-| psql | ✅ | 连接、SELECT/DML/DDL、事务、`\d`、`\dt`、`\di`、`\dv`、`\dn`、`\l`、`\df`、`COPY` |
-| psycopg2 | ✅ | 参数化查询、事务、`LISTEN/NOTIFY`、TLS |
-| SQLAlchemy | ✅ | 连接、DML、`get_table_names`、`get_columns` |
-| PostgreSQL JDBC | ✅ | 连接、Statement、PreparedStatement、`DatabaseMetaData.getTables/getColumns/getPrimaryKeys` |
-| pg_regress | ✅ | 适配子集 `tests/pg_regress` 通过 |
+| `LISTEN/NOTIFY` 投递时机 | 语句执行时立即投递 | 事务提交时投递，回滚则丢弃 |
+| 取消请求 | 关闭连接 | `CancelRequest` + 算子级中断点 |
+| `RowDescription` 的 table OID / attnum | 恒为 `0` | 真实 OID 与列号 |
+| 未知类型（`unknown`，OID 705） | 用 `text` 代替 | 独立类型 |
 
-## SQL 元数据
+## 5. L3：目录与元数据
 
-已提供只读 `pg_catalog` 视图：
+提供只读 `pg_catalog` 视图（`catalog_views.rs` 按查询投影，**不是**真系统目录）：
 
-- `pg_class`、`pg_namespace`、`pg_am`
-- `pg_attribute`、`pg_attrdef`
-- `pg_type`、`pg_index`、`pg_constraint`
-- `pg_database`、`pg_proc`、`pg_roles`
-- `pg_collation`、`pg_policy`、`pg_enum`
-- `pg_description`、`pg_shdescription`
-- `pg_sequence`、`pg_statistic_ext`、`pg_publication*`、`pg_inherits`
-- `pg_settings`、`pg_tablespace`
+`pg_class`、`pg_namespace`、`pg_am`、`pg_attribute`、`pg_attrdef`、`pg_type`、`pg_collation`、
+`pg_index`、`pg_constraint`、`pg_policy`、`pg_policies`、`pg_matviews`、`pg_stat_activity`、
+`pg_stat_user_tables`、`pg_roles`、`pg_statistic_ext`、`pg_inherits`、`pg_database`、`pg_proc`、
+`pg_settings`、`pg_tablespace`、`pg_sequence`、`pg_description`、`pg_shdescription`、`pg_tables`、
+`pg_publication*`（空集）、`pg_enum`。
 
-已提供只读 `information_schema` 视图：
+`information_schema`：`tables`、`columns`、`schemata`、`views`、`sequences`、
+`table_constraints`、`key_column_usage`、`referential_constraints`。
 
-- `tables`、`columns`、`schemata`
-- `views`、`sequences`
-- `table_constraints`、`key_column_usage`、`referential_constraints`
+规则：
 
-高级对象（RLS 策略、发布订阅、继承/分区、外部表）返回空集，但查询不会报错。
+- 写这些视图返回错误（不是静默忽略）。
+- 查询未列出的 `pg_*` 视图返回 `42P01`，**不会**假装存在空集。
+- 高级对象（发布订阅、外部表）返回空集但可查询，避免客户端探测失败。
+- 视图内容是**每次查询时从 Catalog 投影**，没有缓存；`pg_stat_*` 是进程内状态，重启清零。
 
-## 协议能力
+## 6. L4：SQL 与类型
 
-- pgwire v3 Startup、SSLRequest、CancelRequest、Terminate
-- trust 与 SCRAM-SHA-256 认证
-- Simple Query、Extended Query（Parse/Bind/Describe/Execute/Sync/Close）
-- 文本与常用二进制格式码
-- `PortalSuspended` 与 `max_rows`
-- `CopyInResponse` / `CopyOutResponse` / `CopyData` / `CopyDone`
-- 异步 `NotificationResponse`
-- TLS（rustls）
+逐条清单见：
 
-## 已知差异
+- `docs/sql-surface.md`：语句、表达式、函数，以及「不支持必须报错」的验收基线。
+- `docs/type-mapping.md`：类型折叠、OID、二进制格式、隐式转换。
 
-- `COPY` 仅支持文本格式，不支持 `CSV` / `BINARY`。
-- 取消请求通过关闭连接实现，不保证正在执行的算子立即中断。
-- `LISTEN/NOTIFY` 是单机内存实现，不持久化；服务重启后监听注册清空。
-- 没有复制、逻辑复制、两阶段提交。
-- `pg_regress` 仅包含适配 dayudb 的小子集，不代表完整 PostgreSQL 回归套件。
-- RLS 已支持开关、PERMISSIVE/RESTRICTIVE 策略、`TO role`、`USING`/`WITH CHECK`；
-  不支持 `ALTER POLICY`、`leakproof`、安全屏障视图。外键级联等完整性维护路径不施加策略
-  （与 PostgreSQL 的 RI 触发器行为一致）。
-- 函数/触发器已支持 SQL 与 PL/pgSQL 子集（`BEGIN/END`、`RETURN`、`IF/ELSIF/ELSE`、触发器内 DML）；
-  不支持 `DECLARE` 变量、循环、异常、`RAISE`、`SECURITY DEFINER`、`INSTEAD OF`、
-  `FOR EACH STATEMENT` 触发器；`DROP FUNCTION` 不检查触发器依赖。
-- 物化视图已支持（非并发 `REFRESH`）；生成列已支持（`STORED`）。
-- `ANALYZE` 使用固定步长采样并保存 MCV/等深直方图；不支持扩展统计对象、`EXPLAIN (BUFFERS)`。
-- `JSONB` 已支持规范化文本、`->`/`->>`/`@>`/`?` 与常用函数；不支持 `#>`/`#>>`（依赖 `text[]`）、
-  `jsonb_set`/`jsonb_insert`、`jsonpath`、GIN 路径索引。
-- `UUID`、`ENUM`、`DOMAIN` 已支持（域约束在 DDL 时折叠，不支持 `ALTER DOMAIN`/`ALTER TYPE`；
-  枚举按文本排序而非标签声明顺序；不支持 `CAST(x AS <enum|domain>)`）。
-- 分区表已支持 RANGE/LIST、插入路由与元数据；不支持分区裁剪、`ATTACH/DETACH PARTITION`、
-  `DEFAULT` 分区、HASH 分区与分区级索引自动创建。
-- 未实现 M5 的 `ARRAY`。
-- `RETURNING`、`ON CONFLICT DO NOTHING/DO UPDATE`、`MERGE` 已支持；不支持
-  `ON CONFLICT ON CONSTRAINT`、`RETURNING OLD/NEW`、`WHEN MATCHED AND ...`、
-  `WHEN NOT MATCHED BY SOURCE`。
-- 权限只支持表级 `GRANT/REVOKE`：不支持列级权限、`WITH GRANT OPTION`、`GRANT role TO role`、
-  `ON ALL TABLES IN SCHEMA`（均返回 `0A000`）；视图按调用者对基表的权限检查，
-  比 PostgreSQL 的「视图属主」语义更严格。
-- 外键已支持 `REFERENCES` / `FOREIGN KEY ... ON DELETE|UPDATE`（`NO ACTION`/`RESTRICT`/
-  `CASCADE`/`SET NULL`/`SET DEFAULT`）。`NO ACTION` 与 `RESTRICT` 行为等价（无语句级延迟检查），
-  不支持 `DEFERRABLE`、`MATCH FULL/PARTIAL`；父表删改通过扫描子表实现，子表外键列没有隐式反向索引。
-- `ALTER TABLE` 支持改名、增删列、默认值与 `NOT NULL`、`UNIQUE`/`CHECK` 约束；
-  不支持 `ALTER COLUMN ... TYPE`、主键增删、外键。视图 SQL 文本不随表/列改名重写。
+这两份文件由实测产生，改动 SQL 能力时**必须同步更新**，否则视为文档缺陷。
 
-## 复现命令
+## 7. L5：明确不做，以及替代方案
+
+| 不做 | 原因 | 替代 |
+| --- | --- | --- |
+| `pg_dump` / `pg_restore` | 需要真系统目录、`ARRAY`、`pg_get_*` 完整语义 | `dayudb <dir> --backup dump.sql` / `--restore` |
+| `pg_basebackup` / WAL 归档 | Fjall 无 checkpoint API、无 WAL 流 | KV 级物理快照 + 变更重放（`BACKUP SNAPSHOT TO`，非 `pg_basebackup` 兼容） |
+| 逻辑复制 / 物理复制 | 单机架构，不做分布式 | 变更日志（CDC）可对接外部同步 |
+| `CREATE EXTENSION` | 无扩展 ABI | 内置函数按需补充 |
+| `SERIALIZABLE` / SSI | 未实现 | `REPEATABLE READ` + 行锁；并发冲突返回 `40001` |
+| VACUUM / `shared_buffers` / `pg_stat_statements` | 存储与执行模型不同 | 无对应物；`ANALYZE` 仅更新统计信息 |
+| 多数据库 / 表空间 | 单库 `main` | 多实例（多数据目录） |
+
+## 8. 其它已知限制
+
+### 8.1 认证
+
+- 只有单用户模式：`--user` / `--password`。`CREATE ROLE` 创建的角色**不能用于登录**，
+  只用于权限与 RLS 判定。
+- SCRAM 的凭据来自命令行，不落盘。
+
+### 8.2 单数据库
+
+启动包里的 `database` 参数被忽略，始终是 `main`；`pg_database` 只有一行。
+`psql -d other` 不会报错，但仍然是同一库。
+
+### 8.3 复制与通知
+
+`LISTEN/NOTIFY` 是进程内内存实现，重启后监听注册与历史丢失；不支持跨节点。
+
+### 8.4 版本号伪装
+
+`server_version` 报 `16.0`，`version()` 报 `PostgreSQL 16.0 (dayudb 0.1.0)`。
+这是为了让客户端/驱动走 PG16 的协议路径；**代价**是某些工具会启用我们没实现的 PG16 特性。
+遇到这类报错，看 `version()` 里的 `dayudb` 后缀。
+
+### 8.5 并发与资源
+
+线程-连接模型，无连接池、无并发上限、无 `statement_timeout` 的算子级中断。
+简单查询可用 `LIMIT` 提前终止；排序/聚合/连接仍全量物化，内存占用与中间结果大小线性相关。
+
+## 9. 复现与验证
 
 ```bash
-# psql
-psql "host=127.0.0.1 port=7890 user=test dbname=test"
+# 协议 + 语义单测
+cargo test -p dayudb-server
 
-# TLS
-openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout key.pem -out cert.pem -days 1 -subj "/CN=localhost"
-dayudb-server --data ./data --tls-cert cert.pem --tls-key key.pem
-psql "host=127.0.0.1 port=7890 user=test dbname=test sslmode=require"
+# 客户端矩阵（第 2 节的依据）
+./scripts/compat                 # 本机已安装的客户端
+./scripts/compat --fast          # 只跑 psql（CI 使用）
+./scripts/compat --full --online # 额外拉取 JDBC 驱动与 node-postgres
+./scripts/compat --require psql  # 缺 psql 或失败时退出非零
 
-# pg_regress 子集
+# pg_regress 适配子集（参考，不作为门禁）
 ./scripts/pg-regress
+
+# 逻辑备份往返
+dayudb ./data --backup dump.sql && dayudb ./data2 --restore dump.sql
 ```
+
+## 10. 新增兼容性条目的规则
+
+1. 先在本文件或 `sql-surface.md` / `type-mapping.md` 增加一行，写明 Postgres 参照行为。
+2. 加测试（协议层用 `tests/protocol.rs`，语义层用 sqllogictest）。
+3. 若实现与原文档冲突，**改文档与改代码在同一个提交里**。
+4. 不允许「静默降级」：不支持就报 `0A000` / `42601` / `42883`，不能返回近似结果。

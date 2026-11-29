@@ -402,6 +402,7 @@ dependencies = [
  "dayudb-encoding",
  "dayudb-storage",
  "regex",
+ "sha2",
  "tempfile",
  "thiserror",
  "time",

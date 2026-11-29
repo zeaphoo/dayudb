@@ -14,6 +14,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "==> cargo test"
 cargo test --workspace
 
+echo "==> scripts/compat --fast"
+if command -v psql >/dev/null; then
+    ./scripts/compat --fast
+else
+    echo "SKIP: psql not found; 跳过客户端兼容冒烟"
+fi
+
 echo "==> openspec validate"
 openspec validate --changes --strict
 openspec validate --specs --strict

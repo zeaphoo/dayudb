@@ -1,0 +1,78 @@
+# 位置序号、未支持构造与字面量解析
+#
+# 覆盖 pg-compat-semantics 的 1.x 与 2.x：
+# - GROUP BY / ORDER BY 的整数序号按输出列解析
+# - 窗口函数必须报错，不能返回恒为 1 的假结果
+# - 字符串字面量按目标类型解析
+
+statement ok
+CREATE TABLE s (id BIGINT PRIMARY KEY, name TEXT, d DATE, b BOOLEAN)
+
+statement ok
+INSERT INTO s VALUES (1, 'alice', '2020-01-01', 't')
+
+statement ok
+INSERT INTO s VALUES (2, 'alice', '2020-02-02', 'f')
+
+statement ok
+INSERT INTO s VALUES (3, 'bob', '2021-03-03', 't')
+
+query
+SELECT name, count(*) FROM s GROUP BY 1 ORDER BY 1
+----
+alice	2
+bob	1
+
+query
+SELECT name, id FROM s ORDER BY 2 DESC
+----
+bob	3
+alice	2
+alice	1
+
+statement error 42P10
+SELECT id FROM s ORDER BY 2
+
+statement error 42P10
+SELECT id FROM s GROUP BY 2
+
+statement error 42803
+SELECT count(*) FROM s GROUP BY count(*)
+
+statement error 0A000
+SELECT row_number() OVER (ORDER BY id) FROM s
+
+statement error 0A000
+SELECT row_number() FROM s
+
+query
+SELECT id FROM s WHERE d = '2020-01-01'
+----
+1
+
+query
+SELECT id FROM s WHERE b = 't' ORDER BY id
+----
+1
+3
+
+query
+SELECT id FROM s WHERE d IN ('2020-01-01')
+----
+1
+
+query
+SELECT id FROM s WHERE d IN (SELECT d FROM s) ORDER BY id
+----
+1
+2
+3
+
+statement error 42804
+SELECT id FROM s WHERE d IN (1, 2)
+
+statement error 22007
+INSERT INTO s VALUES (4, 'dave', '2020-13-01', 't')
+
+statement error 22P02
+INSERT INTO s VALUES (5, 'erin', '2020-01-01', 'maybe')

@@ -1,0 +1,164 @@
+# SQL 覆盖面
+
+本文件是 dayudb 支持范围的**唯一事实来源**。每条都经过实测（`dayudb <dir> -c '<sql>'`），
+状态分三档：
+
+- ✅ 支持
+- ◐ 部分支持（有语义差异，见备注）
+- ❌ 不支持（**必须是报错**；标 ⚠️ 的表示当前会返回错误结果，属于缺陷）
+
+> 原则：不支持可以，但**不能猜**。返回错误优于返回错结果。⚠️ 项在 R1 中优先修成报错。
+
+## 1. 语句
+
+| 类别 | 语句 | 状态 | 备注 |
+| --- | --- | --- | --- |
+| 表 | `CREATE TABLE` | ✅ | **必须带主键**，否则 `0A000` |
+| | `CREATE TABLE IF NOT EXISTS` | ✅ | |
+| | `DROP TABLE [IF EXISTS] [CASCADE]` | ✅ | |
+| | `TRUNCATE` | ✅ | 被外键引用时拒绝 |
+| | `ALTER TABLE RENAME TO` / `RENAME COLUMN` | ✅ | |
+| | `ALTER TABLE ADD/DROP COLUMN` | ✅ | |
+| | `ALTER TABLE ALTER COLUMN SET/DROP DEFAULT` | ✅ | |
+| | `ALTER TABLE ALTER COLUMN SET/DROP NOT NULL` | ✅ | |
+| | `ALTER TABLE ADD CONSTRAINT`（`UNIQUE`/`CHECK`/`FOREIGN KEY`） | ✅ | |
+| | `ALTER TABLE DROP CONSTRAINT` | ✅ | |
+| | `ALTER TABLE OWNER TO` | ✅ | |
+| | `ALTER TABLE ... TYPE` / 增删主键 | ❌ `0A000` | |
+| 索引 | `CREATE [UNIQUE] INDEX`（复合、`ASC`/`DESC`） | ✅ | |
+| | `DROP INDEX` | ✅ | |
+| 数据 | `INSERT ... VALUES` | ✅ | |
+| | `INSERT ... SELECT` | ❌ `42601` | 只接受 `VALUES` |
+| | `INSERT ... RETURNING` | ✅ | |
+| | `INSERT ... ON CONFLICT DO NOTHING/DO UPDATE` | ✅ | 不支持 `ON CONSTRAINT` |
+| | `INSERT ... DEFAULT VALUES` | ❌ | |
+| | `UPDATE ... [RETURNING]` | ✅ | |
+| | `DELETE ... [RETURNING]` | ✅ | |
+| | `MERGE INTO ... USING ...` | ✅ | 不支持 `WHEN MATCHED AND`、`BY SOURCE` |
+| 查询 | `SELECT`（`WHERE`/`GROUP BY`/`HAVING`/`DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`） | ✅ | 见第 2、3 节限制 |
+| | `FOR UPDATE` / `FOR SHARE` | ✅ | |
+| | `INNER/LEFT/RIGHT/FULL/CROSS JOIN`、`ON`/`USING` | ✅ | 无 `NATURAL JOIN` |
+| | 派生表 `FROM (SELECT ...) alias` | ✅ | |
+| | 标量/`IN`/`EXISTS`/相关子查询 | ✅ | |
+| | `UNION/INTERSECT/EXCEPT [ALL]` | ✅ | |
+| | `VALUES (...)` 作为查询体 | ✅ | |
+| | CTE（`WITH ... AS`） | ❌ `42601` | 递归/非递归都不支持 |
+| | `LATERAL` | ❌ `42601` | |
+| | 窗口函数（`OVER`） | ❌ `0A000` | 尚未实现；必须报错，不得返回假结果 |
+| | `DISTINCT ON` | ❌ `42601` | |
+| 事务 | `BEGIN [ISOLATION LEVEL ...]` / `COMMIT` / `ROLLBACK` | ✅ | `SERIALIZABLE` → `0A000` |
+| | `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` | ✅ | |
+| | `SET TRANSACTION ISOLATION LEVEL` | ✅ | |
+| 对象 | `CREATE/DROP VIEW` | ✅ | |
+| | `CREATE/DROP MATERIALIZED VIEW`、`REFRESH` | ✅ | 非并发 `REFRESH` |
+| | `CREATE/DROP SEQUENCE`、`nextval`/`currval`/`setval` | ✅ | |
+| | `CREATE [OR REPLACE] FUNCTION`（`sql`/`plpgsql` 子集） | ✅ | 无 `DECLARE`/循环/异常/`RAISE` |
+| | `CREATE/DROP TRIGGER` | ✅ | 仅 `FOR EACH ROW`；BEFORE 不能改写行 |
+| | `CREATE TYPE ... AS ENUM` / `CREATE DOMAIN` | ◐ | 存储为 `TEXT`；无 `ALTER TYPE/DOMAIN` |
+| | `CREATE/DROP POLICY` | ✅ | 无 `ALTER POLICY` |
+| | `CREATE/DROP ROLE`、`GRANT`/`REVOKE` | ◐ | 仅表级权限；`CREATE ROLE` 的角色不能用于登录（见运维文档） |
+| 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES` | ◐ | 无裁剪、无 `ATTACH/DETACH`、无 `DEFAULT`/`HASH` 分区 |
+| 优化 | `ANALYZE`、`EXPLAIN`、`EXPLAIN ANALYZE` | ✅ | 无 `EXPLAIN (BUFFERS)` |
+| 会话 | `SET`/`SHOW`/`RESET` | ◐ | 参数白名单有限 |
+| `PREPARE`/`EXECUTE`/`DEALLOCATE` | ✅ | 会话级，跨连接不保留 |
+| | `DECLARE CURSOR`/`FETCH`/`MOVE`/`CLOSE` | ✅ | |
+| | `LISTEN`/`UNLISTEN`/`NOTIFY` | ◐ | 内存实现，不持久化；投递时机与 PG 不同 |
+| | `COPY ... FROM STDIN` / `TO STDOUT` | ◐ | 仅文本格式，无 `CSV`/`BINARY` |
+| 其它 | `SET` 事务特性、加锁语句 | ✅ | 无 `LOCK TABLE` |
+
+## 2. 表达式与运算符
+
+| 能力 | 状态 | 备注 |
+| --- | --- | --- |
+| 比较 `= <> < <= > >=` | ✅ | 要求两侧同类型（见第 4 节） |
+| 算术 `+ - * / %` | ✅ | |
+| `AND`/`OR`/`NOT`、三值逻辑 | ✅ | |
+| `IS [NOT] NULL` | ✅ | |
+| `IN (list)` / `IN (subquery)` | ✅ | 两侧类型不匹配返回 `42804`，不静默返回空集 |
+| `= ANY (array)` / `<> ALL (array)` | ✅ | 三值逻辑；数组元素按文本数组或 `1 2` 形式解析 |
+| `BETWEEN` | ❌ `42601` | 会被当作新语句 |
+| `LIKE` / `NOT LIKE` | ✅ | |
+| `ILIKE` | ❌ `42601` | |
+| `~` / `!~`（正则） | ✅ | |
+| `\|\|`（字符串拼接） | ❌ 词法错误 | |
+| `CASE`（简单/搜索） | ✅ | |
+| `CAST(x AS t)` / `x::t` | ✅ | |
+| `DEFAULT` | ◐ | 仅 `INSERT`/`UPDATE` 赋值位置 |
+| `ORDER BY` 位置序号 | ✅ | 按输出列解析；越界 `42P10` |
+| `ORDER BY ... NULLS FIRST/LAST` | ❌ `42601` | |
+| `GROUP BY` 位置序号 | ✅ | 按输出列解析；越界 `42P10`；引用聚合 `42803` |
+| `LIMIT ALL` | ❌ | |
+| 列通配 `t.*` | ❌ `42601` | 仅支持 `*` |
+| `ANY(array)` / `ALL(array)` | ❌ | 无 `ARRAY` 类型 |
+
+## 3. 函数
+
+实测存在的函数（`exec.rs::eval_scalar_function` 与 `eval_function`）：
+
+| 类别 | 函数 |
+| --- | --- |
+| 聚合 | `count`（含 `count(*)`）、`sum`、`avg`、`min`、`max`、`array_agg`、`json_agg`、`jsonb_agg` |
+| 条件 | `coalesce`、`greatest`、`least`、`nullif` |
+| 数组/集合 | `array[...]`、`unnest`、`generate_subscripts`、`array_agg`（含 `ORDER BY`）、`bool_and`、`bool_or` |
+| 字符串 | `length`/`char_length`/`character_length`、`octet_length`、`upper`、`lower`、`substr`/`substring`、`replace`、`trim`/`btrim`/`ltrim`/`rtrim`、`concat`、`left`、`right`、`strpos`/`position`、`repeat`、`reverse`、`lpad`、`rpad` |
+| 数学 | `abs`、`mod`、`sqrt`、`power`、`round`、`floor`、`ceil`/`ceiling`、`trunc` |
+| 时间 | `now`、`current_timestamp`、`current_date`、`current_time`、`localtimestamp`、`extract(field from value)`（`year`/`month`/`day`/`hour`/`minute`/`second`/`quarter`/`doy`/`dow`/`isodow`/`epoch`） |
+| 序列 | `nextval`、`currval`、`setval` |
+| JSON | `jsonb_typeof`、`jsonb_array_length`、`jsonb_extract_path[_text]`、`jsonb_pretty`、`jsonb_strip_nulls`、`jsonb_build_object`、`json_build_object`、`to_json`、`to_jsonb` |
+| 会话 | `version`、`current_schema`、`current_database`、`current_catalog`、`current_user`、`session_user`、`user`、`current_role`、`pg_backend_pid` |
+| Catalog 辅助 | `format_type`、`pg_get_expr`、`pg_get_indexdef`、`pg_get_constraintdef`、`pg_table_is_visible`、`pg_type_is_visible`、`pg_function_is_visible`、`pg_get_userbyid`、`pg_get_serial_sequence`、`pg_encoding_to_char`、`pg_partition_ancestors`、`_pg_expandarray` |
+
+**仍不存在**（会报 `42883`）：`to_char`、`to_date`、`to_timestamp`、`date_trunc`、`age`、
+`random`、`md5`/`sha256`、`encode`/`decode`、`generate_series`、`format`、`pg_size_pretty`、
+`split_part`、`initcap`、`translate`。
+
+**语义说明**：
+
+- `round` 对 `NUMERIC` 使用「四舍五入、远离零」（`2.5 → 3`、`-2.5 → -3`），与 PG 一致；
+  对 `DOUBLE` 使用 `f64::round`。
+- `length` 按字符计数，`octet_length` 按字节。
+- `extract` 返回 `NUMERIC`，字段名不认识时返回 `22023`。
+- 字符串函数遇到 `NULL` 返回 `NULL`（`concat` 例外，跳过 `NULL`）；非文本参数报 `42804`。
+- 数组只存在于运行期（`array[...]`、`array_agg`），不能作为列类型存储；只支持文本数组格式，
+  `generate_series` 与数组运算符（`@>`/`&&`/下标）未实现。
+- `unnest` 可接受 `{a,b}` 或 int2vector 风格 `1 2`；`generate_subscripts` 只支持一维。
+
+`DEFAULT now()` 这类写法在 DDL 阶段不报错，到 `INSERT` 时才会求值。
+
+## 4. 静默错误
+
+### 4.1 已修复（2026-11-29，回归：`crates/dayudb/tests/sqllogictest/strictness.slt`）
+
+| 场景 | 原行为 | 现行为 |
+| --- | --- | --- |
+| 窗口函数 `OVER` | 子句被丢弃，`row_number` 恒为 1 | `0A000` |
+| `GROUP BY <序号>` | 序号当常量，只产出一组 | 按输出列解析 |
+| `ORDER BY <序号>` | 序号 ≥2 时排序被忽略 | 按输出列解析 |
+| 日期/时间/布尔字面量 | `42804` | 按目标类型解析 |
+| `IN` 列表类型不匹配 | 静默返回空集 | `42804` |
+
+### 4.2 仍需注意
+
+- `unknown` 语义尚未覆盖函数参数与 `BETWEEN`：`some_date_col IN ('xxx')` 与比较位置已支持，
+  但 `f('2020-01-01')` 这类参数仍按 `TEXT` 传。
+- 未支持的构造一律按第 1、3 节报错；发现新问题时的验收标准是「报错，而不是近似结果」。
+
+## 5. 与 PostgreSQL 的语法差异
+
+| 差异 | 说明 |
+| --- | --- |
+| 表必须有主键 | `CREATE TABLE` 无主键返回 `0A000`；PG 允许无主键表 |
+| 声明类型的语义 | `VARCHAR(n)` 不截断、`CHAR(n)` 不补空格、`SMALLINT` 不做范围检查；只影响元数据 |
+| `VARCHAR(n)` / `CHAR(n)` | 已支持；声明类型与 typmod 进入元数据（见 `type-mapping.md`） |
+| 单语句 | 嵌入式 API 一次只能一条语句；多语句只在服务端 Simple Query 中拆分 |
+| 标识符大小写 | 未加引号折叠为小写，与 PG 一致 |
+| `$n` 参数 | 支持，位置从 1 开始 |
+| 注释 | `--` 与 `/* */`；**块注释不支持嵌套** |
+| 美元引号 | `$$ ... $$`、`$tag$ ... $tag$` |
+
+## 6. 相关测试
+
+- SQL 金标：`crates/dayudb/tests/sqllogictest.rs`（runner + 内联用例）
+- 分里程碑：`crates/dayudb/tests/m1.rs` … `m6.rs`、`merge.rs`、`pitr.rs`、`persistence.rs`
+- 协议：`crates/dayudb-server/tests/protocol.rs`
+- pg_regress 适配子集：`tests/pg_regress/sql/dayudb_basic.sql`
