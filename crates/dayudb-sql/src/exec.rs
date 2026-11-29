@@ -472,7 +472,7 @@ fn execute_select(
         rows.push(row.clone());
     }
 
-    let output_exprs = output_expressions(select, &from.columns);
+    let output_exprs = output_expressions(select, &from.columns)?;
     let group_by = resolve_group_by(&select.group_by, &output_exprs)?;
 
     let aggregate = !group_by.is_empty()
@@ -570,6 +570,11 @@ fn execute_select(
                         output_columns.push(column.clone());
                     }
                 }
+                SelectItem::QualifiedStar(qualifier) => {
+                    for index in qualified_indices(&from.columns, qualifier)? {
+                        output_columns.push(from.columns[index].clone());
+                    }
+                }
                 SelectItem::Expr(expr, alias) => {
                     let name = alias.clone().unwrap_or_else(|| match expr {
                         Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
@@ -608,6 +613,15 @@ fn execute_select(
                             .enumerate()
                             .map(|(index, _)| Ok(row[index].clone()))
                             .collect::<Vec<Result<Value>>>(),
+                        SelectItem::QualifiedStar(qualifier) => {
+                            match qualified_indices(&from.columns, qualifier) {
+                                Ok(indices) => indices
+                                    .into_iter()
+                                    .map(|index| Ok(row[index].clone()))
+                                    .collect(),
+                                Err(error) => vec![Err(error)],
+                            }
+                        }
                         SelectItem::Expr(expr, _) => vec![eval(expr, &env, ctx, params)],
                     })
                     .collect::<Result<Vec<_>>>()?]
@@ -923,6 +937,11 @@ fn project_row(
     for item in &select.items {
         match item {
             SelectItem::Star => values.extend(env.row.iter().cloned()),
+            SelectItem::QualifiedStar(qualifier) => {
+                for index in qualified_indices(env.columns, qualifier)? {
+                    values.push(env.row[index].clone());
+                }
+            }
             SelectItem::Expr(expr, _) => values.push(eval(expr, env, ctx, params)?),
         }
     }
@@ -932,22 +951,46 @@ fn project_row(
 fn item_expr(item: &SelectItem) -> &Expr {
     match item {
         SelectItem::Expr(expr, _) => expr,
-        SelectItem::Star => unreachable!("star is expanded before aggregation"),
+        SelectItem::Star | SelectItem::QualifiedStar(_) => {
+            unreachable!("star is expanded before aggregation")
+        }
     }
 }
 
+/// `t.*` 命中的列下标；没有匹配返回 `42P01`。
+fn qualified_indices(from: &[ColumnMeta], qualifier: &str) -> Result<Vec<usize>> {
+    let indices: Vec<usize> = from
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.qualifier.as_deref() == Some(qualifier))
+        .map(|(index, _)| index)
+        .collect();
+    if indices.is_empty() {
+        return Err(Error::sql(
+            "42P01",
+            format!("missing FROM-clause entry for table \"{qualifier}\""),
+        ));
+    }
+    Ok(indices)
+}
+
 /// 把 SELECT 列表展开成输出表达式序列；`*` 按来源列展开。
-fn output_expressions(select: &Select, from: &[ColumnMeta]) -> Vec<Expr> {
+fn output_expressions(select: &Select, from: &[ColumnMeta]) -> Result<Vec<Expr>> {
     let mut expressions = Vec::new();
     for item in &select.items {
         match item {
             SelectItem::Star => {
                 expressions.extend(from.iter().map(|column| Expr::Column(column.name.clone())));
             }
+            SelectItem::QualifiedStar(qualifier) => {
+                for index in qualified_indices(from, qualifier)? {
+                    expressions.push(Expr::Column(from[index].name.clone()));
+                }
+            }
             SelectItem::Expr(expr, _) => expressions.push(expr.clone()),
         }
     }
-    expressions
+    Ok(expressions)
 }
 
 /// `GROUP BY <序号>` 按输出列位置解析；其余表达式原样返回。
@@ -988,7 +1031,9 @@ fn output_meta(
     tx: Option<&dyn ReadTransaction>,
 ) -> Result<ColumnMeta> {
     match item {
-        SelectItem::Star => Err(Error::internal("star cannot appear here")),
+        SelectItem::Star | SelectItem::QualifiedStar(_) => {
+            Err(Error::internal("star cannot appear here"))
+        }
         SelectItem::Expr(expr, alias) => {
             let name = alias.clone().unwrap_or_else(|| match expr {
                 Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
@@ -1206,7 +1251,7 @@ fn project_rows(
     let mut saw_srf = false;
     for item in &select.items {
         match item {
-            SelectItem::Star => expansions.push(None),
+            SelectItem::Star | SelectItem::QualifiedStar(_) => expansions.push(None),
             SelectItem::Expr(expr, _) => match srf_name(expr) {
                 Some(name) => {
                     let items = eval_srf(name, expr, env, ctx, params)?;
@@ -1230,6 +1275,11 @@ fn project_rows(
                     values.push(items.get(index).cloned().unwrap_or(Value::Null));
                 }
                 (None, SelectItem::Star) => values.extend(env.row.iter().cloned()),
+                (None, SelectItem::QualifiedStar(qualifier)) => {
+                    for index in qualified_indices(env.columns, qualifier)? {
+                        values.push(env.row[index].clone());
+                    }
+                }
                 (None, SelectItem::Expr(expr, _)) => {
                     values.push(eval(expr, env, ctx, params)?);
                 }
@@ -3761,6 +3811,11 @@ fn select_output_columns(
     for item in &select.items {
         match item {
             SelectItem::Star => columns.extend(from.iter().cloned()),
+            SelectItem::QualifiedStar(qualifier) => {
+                for index in qualified_indices(from, qualifier)? {
+                    columns.push(from[index].clone());
+                }
+            }
             SelectItem::Expr(_, _) => columns.push(output_meta(item, from, params, tx)?),
         }
     }
@@ -6155,6 +6210,21 @@ fn returning_columns(
                     });
                 }
             }
+            SelectItem::QualifiedStar(qualifier) => {
+                if qualifier != &table.name {
+                    return Err(Error::sql(
+                        "42P01",
+                        format!("missing FROM-clause entry for table \"{qualifier}\""),
+                    ));
+                }
+                for column in &columns {
+                    result.push(ColumnInfo {
+                        name: column.name.clone(),
+                        ty: column.ty,
+                        declared: DeclaredColumn::default(),
+                    });
+                }
+            }
             SelectItem::Expr(expression, alias) => {
                 let name = alias.clone().unwrap_or_else(|| match expression {
                     Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
@@ -6194,6 +6264,15 @@ fn push_returning(
     for item in items {
         match item {
             SelectItem::Star => values.extend_from_slice(row),
+            SelectItem::QualifiedStar(qualifier) => {
+                if qualifier != &table.name {
+                    return Err(Error::sql(
+                        "42P01",
+                        format!("missing FROM-clause entry for table \"{qualifier}\""),
+                    ));
+                }
+                values.extend_from_slice(row);
+            }
             SelectItem::Expr(expression, _) => values.push(eval(expression, &env, ctx, params)?),
         }
     }

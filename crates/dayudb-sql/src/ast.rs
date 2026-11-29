@@ -516,6 +516,8 @@ pub struct IndexColumnDef {
 #[derive(Debug, Clone)]
 pub enum SelectItem {
     Star,
+    /// `t.*`：按来源列限定符展开。
+    QualifiedStar(String),
     Expr(Expr, Option<String>),
 }
 

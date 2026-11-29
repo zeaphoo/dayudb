@@ -173,7 +173,7 @@
   - spec：`sql-core`
   - DoD：常见 ORM 过滤条件不再 `42601`
 
-- [ ] 2.5 限定星号 `t.*`（`qualified-star`）
+- [x] 2.5 限定星号 `t.*`（`qualified-star` → `2026-12-02-qualified-star`，已归档）
   - 依赖：无
   - 范围：`SELECT t.*`、`SELECT t.*, u.x`、`schema.t.*`（与 1.2 一致）；
     列顺序按表定义；与 `JOIN`/别名/派生表组合；歧义列报 `42702`（`USING` 合并列不重复）。

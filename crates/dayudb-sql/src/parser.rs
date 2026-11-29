@@ -2515,6 +2515,14 @@ impl Parser<'_> {
             if self.tokens[self.pos].is_symbol("*") && !self.peek_at(1).is_symbol(".") {
                 self.next();
                 items.push(SelectItem::Star);
+            } else if matches!(self.peek(), TokenKind::Word(_) | TokenKind::QuotedIdent(_))
+                && self.peek_at(1).is_symbol(".")
+                && self.peek_at(2).is_symbol("*")
+            {
+                let qualifier = self.ident()?;
+                self.expect_symbol(".")?;
+                self.expect_symbol("*")?;
+                items.push(SelectItem::QualifiedStar(qualifier));
             } else {
                 let expr = self.parse_expr()?;
                 let alias = if self.eat_word("as") {
@@ -2836,6 +2844,14 @@ impl Parser<'_> {
         loop {
             if self.eat_symbol("*") {
                 items.push(SelectItem::Star);
+            } else if matches!(self.peek(), TokenKind::Word(_) | TokenKind::QuotedIdent(_))
+                && self.peek_at(1).is_symbol(".")
+                && self.peek_at(2).is_symbol("*")
+            {
+                let qualifier = self.ident()?;
+                self.expect_symbol(".")?;
+                self.expect_symbol("*")?;
+                items.push(SelectItem::QualifiedStar(qualifier));
             } else {
                 let expression = self.parse_expr()?;
                 let alias = if self.eat_word("as") {

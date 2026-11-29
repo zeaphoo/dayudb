@@ -100,3 +100,50 @@ fn like_escape_is_rejected() {
         .unwrap_err();
     assert_eq!(error.sqlstate(), "0A000");
 }
+
+#[test]
+fn qualified_star_expands_one_relation() {
+    let (_dir, database) = open();
+    let mut session = database.connect();
+    session
+        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1, 'a')", &[])
+        .unwrap();
+    let result = session.execute("SELECT t.* FROM t", &[]).unwrap();
+    assert_eq!(result.columns.len(), 2);
+    assert_eq!(result.rows[0][1].format(), "a");
+
+    let result = session.execute("SELECT x.* FROM t AS x", &[]).unwrap();
+    assert_eq!(result.columns.len(), 2);
+
+    let result = session.execute("SELECT t.*, t.id FROM t", &[]).unwrap();
+    assert_eq!(result.columns.len(), 3);
+
+    let error = session.execute("SELECT missing.* FROM t", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "42P01");
+}
+
+#[test]
+fn qualified_star_in_join() {
+    let (_dir, database) = open();
+    let mut session = database.connect();
+    session
+        .execute("CREATE TABLE a (id BIGINT PRIMARY KEY, x TEXT)", &[])
+        .unwrap();
+    session
+        .execute("CREATE TABLE b (id BIGINT PRIMARY KEY, y TEXT)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO a VALUES (1, 'ax')", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO b VALUES (1, 'by')", &[])
+        .unwrap();
+    let result = session
+        .execute("SELECT a.*, b.y FROM a JOIN b ON a.id = b.id", &[])
+        .unwrap();
+    assert_eq!(result.columns.len(), 3);
+    assert_eq!(result.rows[0][2].format(), "by");
+}

@@ -41,6 +41,7 @@
 | 查询 | `SELECT`（`WHERE`/`GROUP BY`/`HAVING`/`DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`） | ✅ | 见第 2、3 节限制 |
 | | `FOR UPDATE` / `FOR SHARE` | ✅ | |
 | | `INNER/LEFT/RIGHT/FULL/CROSS JOIN`、`ON`/`USING` | ✅ | 无 `NATURAL JOIN` |
+| | `SELECT t.*` / `RETURNING t.*` | ✅ | 按别名或表名展开；未知限定符 `42P01` |
 | | 派生表 `FROM (SELECT ...) alias` | ✅ | |
 | | 标量/`IN`/`EXISTS`/相关子查询 | ✅ | |
 | | `UNION/INTERSECT/EXCEPT [ALL]` | ✅ | |
