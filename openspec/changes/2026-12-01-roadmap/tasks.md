@@ -95,7 +95,7 @@
   - spec：`sql-core`、`pgwire-protocol`
   - DoD：矩阵 100% 行有测试且非“接受但无效”
 
-- [ ] 1.7 冻结项报错矩阵（`freeze-error-matrix`）
+- [x] 1.7 冻结项报错矩阵（`quality-gates` → `2026-12-02-quality-gates`，已归档）
   - 依赖：1.6
   - 范围：冻结清单逐项验证“必须报错而非近似”：窗口函数、`ARRAY` 列与运算符、递归 CTE、
     `SERIALIZABLE`、`COPY`、`pg_dump` 依赖的系统函数；错误码统一 `0A000`（语法不存在用
@@ -105,20 +105,20 @@
   - spec：`sql-core`
   - DoD：冻结清单与测试一一对应
 
-- [ ] 1.8 文档同步门禁（`docs-sync`，横切）
+- [x] 1.8 文档同步门禁（`quality-gates` → `scripts/check-docs`，已接入 CI）
   - 依赖：无（随每项执行）
   - 范围：SQL 面/类型/协议行为变更必须同 commit 更新 `docs/sql-surface.md`、
     `docs/type-mapping.md`、`docs/compatibility.md`；`scripts/ci` 增加检查：三项涉及行为
     变更的 change 若未 touch 三份文档则失败（按 `tasks.md` 标注判定）。
   - DoD：阶段 1 结束时三份文档与实测逐行一致
 
-- [ ] 1.9 性能护栏（`perf-guard`，横切）
+- [x] 1.9 性能护栏（`quality-gates` → `scripts/check-perf`）
   - 依赖：无
   - 范围：每项合入前后跑 `scripts/bench --check`；point/insert/scan 退化 >10% 阻断合入，
     基线更新必须在 change 内解释原因；类型检查（1.3）需给出开销测量。
   - DoD：阶段 1 期间无未解释的性能回退
 
-- [ ] 1.10 嵌入式回归（`embedded-regression`，横切）
+- [x] 1.10 嵌入式回归（`quality-gates` → `tests/embedded_api.rs`）
   - 依赖：无
   - 范围：`dayudb` 门面与 `embedded-api` spec 的用例在每项后保持通过；服务端专用改动
     不得进入 `dayudb-sql` 公共 API；`Database::connect` 不依赖服务端状态。

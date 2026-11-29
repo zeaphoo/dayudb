@@ -11,6 +11,9 @@ echo "==> scripts/check-deps"
 echo "==> scripts/check-silent"
 ./scripts/check-silent
 
+echo "==> scripts/check-docs"
+./scripts/check-docs
+
 echo "==> cargo clippy"
 cargo clippy --workspace --all-targets -- -D warnings
 

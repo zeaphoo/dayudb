@@ -1897,7 +1897,8 @@ impl Parser<'_> {
     }
 
     fn cast_type(&mut self) -> Result<CastType> {
-        let spec = self.parse_type_spec()?;
+        // 显式 CAST 允许数组后缀（psql 等客户端会写 `x::int2[]`）；仅丢弃后缀。
+        let spec = self.parse_type_spec_impl(true)?;
         Ok(CastType {
             ty: spec.ty,
             declared: spec.declared.to_string(),
@@ -1907,6 +1908,10 @@ impl Parser<'_> {
 
     /// 解析类型并保留 PostgreSQL 声明名与 typmod（供列元数据使用）。
     fn parse_type_spec(&mut self) -> Result<TypeSpec> {
+        self.parse_type_spec_impl(false)
+    }
+
+    fn parse_type_spec_impl(&mut self, allow_array_suffix: bool) -> Result<TypeSpec> {
         let pos = self.pos();
         let mut word = match self.next() {
             TokenKind::Word(word) => word.to_ascii_lowercase(),
@@ -2049,8 +2054,18 @@ impl Parser<'_> {
                 ))
             }
         };
-        while self.eat_symbol("[") {
+        if self.eat_symbol("[") {
             self.expect_symbol("]")?;
+            if !allow_array_suffix {
+                return Err(Error::at(
+                    "0A000",
+                    "ARRAY column types are not supported",
+                    pos,
+                ));
+            }
+            while self.eat_symbol("[") {
+                self.expect_symbol("]")?;
+            }
         }
         Ok(spec)
     }
@@ -3278,6 +3293,8 @@ impl Parser<'_> {
             let target = self.cast_type()?;
             expr = Expr::Cast(Box::new(expr), target);
         }
+        // 下标与字段访问：客户端 introspection（psql `\d` 的 int2vector 查询）依赖这些
+        // 语法能被解析；dayudb 不支持用户级数组下标，按原值返回（已知宽松行为）。
         while self.eat_symbol("[") {
             let _ = self.parse_expr()?;
             self.expect_symbol("]")?;

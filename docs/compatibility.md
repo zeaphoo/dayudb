@@ -281,6 +281,7 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | `REFRESH ... CONCURRENTLY`、`DECLARE ... BINARY CURSOR`、非默认 `COLLATE`、`EXPLAIN VERBOSE`、`ANALYZE VERBOSE`、`CREATE SEQUENCE ... AS <type>`、`PREPARE (types)` | 报错（`0A000`） |
 | 启动包 `options`、`replication`、非 UTF8 `client_encoding` | 握手报错（`0A000`） |
 | `CREATE TABLE ... WITH (...)`、`UNLOGGED`、`TRUNCATE ... RESTART IDENTITY`、`FOR UPDATE NOWAIT`、`SET TRANSACTION READ ONLY` | 报错（`42601`） |
+| `INT[]` 列类型 | 报错（`0A000`）；表达式下标/字段访问保留解析（psql `\d` 依赖） |
 | `DROP FUNCTION f(types)` 的签名列表 | 接受（无函数重载，名字唯一） |
 
 维护规则：新增语法选项时，实现或报错 → 加矩阵测试 → 更新本表；解析器里被丢弃的

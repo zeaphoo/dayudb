@@ -1,0 +1,45 @@
+//! 冻结清单：这些构造必须明确报错，不能返回近似结果（docs/compatibility.md 8.8）。
+
+use dayudb::{AuditMode, Database, Durability, Options};
+
+fn open() -> (tempfile::TempDir, Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::open_with(
+        dir.path(),
+        Options {
+            durability: Durability::Buffered,
+            max_txn_age: None,
+            audit: AuditMode::Off,
+        },
+    )
+    .unwrap();
+    (dir, database)
+}
+
+#[test]
+fn frozen_constructs_error() {
+    let (_dir, database) = open();
+    let mut session = database.connect();
+    session
+        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)", &[])
+        .unwrap();
+
+    let cases: &[(&str, &str)] = &[
+        // 窗口函数
+        ("SELECT row_number() OVER () FROM t", "0A000"),
+        // ARRAY 列与下标运算
+        ("CREATE TABLE arr (id BIGINT PRIMARY KEY, v INT[])", "0A000"),
+        // 递归 CTE
+        ("WITH RECURSIVE c AS (SELECT 1) SELECT * FROM c", "0A000"),
+        // SERIALIZABLE
+        ("BEGIN ISOLATION LEVEL SERIALIZABLE", "0A000"),
+        // 依赖 pg_dump 的系统函数
+        ("SELECT pg_get_functiondef(1)", "42883"),
+    ];
+    for (sql, expected) in cases {
+        match session.execute(sql, &[]) {
+            Ok(_) => panic!("expected error for {sql}, got success"),
+            Err(error) => assert_eq!(error.sqlstate(), *expected, "statement: {sql}"),
+        }
+    }
+}

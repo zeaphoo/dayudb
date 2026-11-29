@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# 性能护栏：与 tests/bench/baseline.jsonl 比较，退化超过阈值则失败。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+./scripts/bench --check tests/bench/baseline.jsonl

@@ -86,6 +86,7 @@
 | `ILIKE` / `NOT ILIKE` | ✅ | 大小写折叠后按 LIKE 匹配 |
 | `~` / `!~`（正则） | ✅ | |
 | `\|\|`（字符串拼接） | ✅ | NULL 传播；非文本 → `42883` |
+| 数组列 `INT[]` | ❌ `0A000` | 运行期数组仅来自 `array[...]`/`array_agg`；表达式下标/字段访问按原值解析（psql introspection 依赖） |
 | `CASE`（简单/搜索） | ✅ | |
 | `CAST(x AS t)` / `x::t` | ✅ | |
 | `DEFAULT` | ◐ | 仅 `INSERT`/`UPDATE` 赋值位置 |

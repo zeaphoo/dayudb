@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# 文档同步门禁：改动 SQL 行为源码时，必须同步更新 sql-surface 与 compatibility。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+changed="$(git diff --name-only HEAD 2>/dev/null || true)
+$(git diff --cached --name-only 2>/dev/null || true)"
+
+if echo "$changed" | grep -Eq '^crates/dayudb-sql/src/(parser|exec|value|settings)\.rs$'; then
+  for doc in docs/sql-surface.md docs/compatibility.md; do
+    if ! echo "$changed" | grep -qx "$doc"; then
+      echo "ERROR: 修改了 SQL 行为源码，但未更新 $doc（见 docs/compatibility.md 第 10 节）" >&2
+      exit 1
+    fi
+  done
+fi
+echo "文档同步检查通过"
