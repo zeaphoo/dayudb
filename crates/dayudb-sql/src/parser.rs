@@ -1803,6 +1803,15 @@ impl Parser<'_> {
         Ok(self.parse_type_spec()?.ty)
     }
 
+    fn cast_type(&mut self) -> Result<CastType> {
+        let spec = self.parse_type_spec()?;
+        Ok(CastType {
+            ty: spec.ty,
+            declared: spec.declared.to_string(),
+            modifier: spec.modifier,
+        })
+    }
+
     /// 解析类型并保留 PostgreSQL 声明名与 typmod（供列元数据使用）。
     fn parse_type_spec(&mut self) -> Result<TypeSpec> {
         let pos = self.pos();
@@ -2971,8 +2980,8 @@ impl Parser<'_> {
         }
         let mut expr = self.parse_primary()?;
         while self.eat_symbol("::") {
-            let ty = self.parse_type()?;
-            expr = Expr::Cast(Box::new(expr), ty);
+            let target = self.cast_type()?;
+            expr = Expr::Cast(Box::new(expr), target);
         }
         while self.eat_symbol("[") {
             let _ = self.parse_expr()?;
@@ -3060,9 +3069,9 @@ impl Parser<'_> {
                 if lower == "cast" && self.eat_symbol("(") {
                     let inner = self.parse_expr()?;
                     self.expect_word("as")?;
-                    let ty = self.parse_type()?;
+                    let target = self.cast_type()?;
                     self.expect_symbol(")")?;
-                    return Ok(Expr::Cast(Box::new(inner), ty));
+                    return Ok(Expr::Cast(Box::new(inner), target));
                 }
                 if lower == "exists" {
                     self.expect_symbol("(")?;

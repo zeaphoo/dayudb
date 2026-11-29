@@ -43,7 +43,8 @@
   - spec：`sql-core`、`catalog-compat`
   - DoD：不再出现“限定符被忽略、静默读 `main` 下同名表”
 
-- [ ] 1.3 类型语义执行约束（`type-enforcement`，BREAKING）
+- [x] 1.3 类型语义执行约束（Option A；`CHAR(n)` 不补齐、比较按 TEXT，文档标注偏离）
+      （`type-enforcement` → `2026-12-02-type-enforcement`，已归档）
   - 依赖：无（`declared_type`/`type_modifier` 已入库）
   - 范围：`VARCHAR(n)` 写入超长 `22001`，显式 `CAST(... AS VARCHAR(n))` 按 PG 截断；
     `CHAR(n)` 写入补齐、比较忽略尾随空格、输出保留补齐；`NUMERIC(p,s)` 按 PG 舍入/溢出；

@@ -149,8 +149,8 @@
 | 差异 | 说明 |
 | --- | --- |
 | 表必须有主键 | `CREATE TABLE` 无主键返回 `0A000`；PG 允许无主键表 |
-| 声明类型的语义 | `VARCHAR(n)` 不截断、`CHAR(n)` 不补空格、`SMALLINT` 不做范围检查；只影响元数据 |
-| `VARCHAR(n)` / `CHAR(n)` | 已支持；声明类型与 typmod 进入元数据（见 `type-mapping.md`） |
+| 声明类型的语义 | 写入按声明校验：`VARCHAR(n)`/`CHAR(n)` 超长 `22001`、`SMALLINT`/`INTEGER` 越界 `22003`、`REAL` 溢出 `22003`；显式 `CAST` 按 PG 截断 |
+| `CHAR(n)` | 去尾随空格、不补齐、比较按文本语义（偏离；见 `type-mapping.md`） |
 | 单语句 | 嵌入式 API 一次只能一条语句；多语句只在服务端 Simple Query 中拆分 |
 | 标识符大小写 | 未加引号折叠为小写，与 PG 一致 |
 | `$n` 参数 | 支持，位置从 1 开始 |

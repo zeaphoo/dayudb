@@ -1405,7 +1405,9 @@ fn eval_with_aggs(
             let value = eval_with_aggs(inner, env, aggs, ctx, params)?;
             Ok(Value::Boolean(value.is_null() != *negated))
         }
-        Expr::Cast(inner, ty) => cast(eval_with_aggs(inner, env, aggs, ctx, params)?, *ty),
+        Expr::Cast(inner, target) => {
+            cast_typed(eval_with_aggs(inner, env, aggs, ctx, params)?, target)
+        }
         Expr::Column(name) => Ok(env.value(name)?.clone()),
         Expr::Case {
             operand,
@@ -1449,7 +1451,7 @@ fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> 
             let value = eval(inner, env, ctx, params)?;
             Ok(Value::Boolean(value.is_null() != *negated))
         }
-        Expr::Cast(inner, ty) => cast(eval(inner, env, ctx, params)?, *ty),
+        Expr::Cast(inner, target) => cast_typed(eval(inner, env, ctx, params)?, target),
         Expr::Unary(op, inner) => eval_unary(*op, eval(inner, env, ctx, params)?),
         Expr::Binary(op, left, right) => {
             if is_comparison(*op) {
@@ -3170,7 +3172,7 @@ fn static_type(
                 None => Ok(ColumnType::Text),
             }
         }
-        Expr::Cast(_, ty) => Ok(*ty),
+        Expr::Cast(_, target) => Ok(target.ty),
         Expr::Column(name) => {
             let env = Env {
                 columns,
@@ -3866,8 +3868,8 @@ fn infer_query(
 
 fn infer_expr(expr: &Expr, columns: &[ColumnMeta], types: &mut [Option<ColumnType>]) {
     match expr {
-        Expr::Cast(inner, ty) => {
-            assign_parameter(inner, *ty, types);
+        Expr::Cast(inner, target) => {
+            assign_parameter(inner, target.ty, types);
             infer_expr(inner, columns, types);
         }
         Expr::Unary(_, inner) => infer_expr(inner, columns, types),
@@ -5066,6 +5068,116 @@ fn coerce(value: Value, ty: ColumnType, column: &str) -> Result<Value> {
     Ok(result)
 }
 
+/// 写入路径：规范类型转换 + 声明类型约束（`VARCHAR(n)`/`CHAR(n)`/`int2`/`int4`/`float4`）。
+fn coerce_column(value: Value, column: &catalog::Column) -> Result<Value> {
+    let value = coerce(value, column.ty, &column.name)?;
+    enforce_declared_write(value, &column.declared_type, column.type_modifier)
+}
+
+fn enforce_declared_write(value: Value, declared: &str, modifier: i32) -> Result<Value> {
+    match (declared, &value) {
+        ("varchar", Value::Text(text)) => {
+            if let Some(limit) = declared_limit(modifier) {
+                if text.chars().count() > limit {
+                    return Err(Error::sql(
+                        "22001",
+                        format!("value too long for type character varying({limit})"),
+                    ));
+                }
+            }
+            Ok(value)
+        }
+        ("bpchar", Value::Text(text)) => {
+            let text = text.trim_end_matches(' ').to_string();
+            if let Some(limit) = declared_limit(modifier) {
+                if text.chars().count() > limit {
+                    return Err(Error::sql(
+                        "22001",
+                        format!("value too long for type character({limit})"),
+                    ));
+                }
+            }
+            Ok(Value::Text(text))
+        }
+        ("int2", Value::BigInt(number)) => {
+            if i16::try_from(*number).is_err() {
+                return Err(Error::sql(
+                    "22003",
+                    format!("value \"{number}\" is out of range for type smallint"),
+                ));
+            }
+            Ok(value)
+        }
+        ("int4", Value::BigInt(number)) => {
+            if i32::try_from(*number).is_err() {
+                return Err(Error::sql(
+                    "22003",
+                    format!("value \"{number}\" is out of range for type integer"),
+                ));
+            }
+            Ok(value)
+        }
+        ("float4", Value::Double(number)) => {
+            let narrowed = *number as f32;
+            if narrowed.is_infinite() && number.is_finite() {
+                return Err(Error::sql("22003", "value out of range for type real"));
+            }
+            Ok(Value::Double(f64::from(narrowed)))
+        }
+        _ => Ok(value),
+    }
+}
+
+/// 显式 `CAST`：先规范转换，再按 PG 语义截断/检查范围（不报长度错误）。
+fn cast_typed(value: Value, target: &crate::ast::CastType) -> Result<Value> {
+    let value = cast(value, target.ty)?;
+    match (target.declared.as_str(), &value) {
+        ("varchar", Value::Text(text)) => {
+            let Some(limit) = declared_limit(target.modifier) else {
+                return Ok(value);
+            };
+            Ok(Value::Text(text.chars().take(limit).collect()))
+        }
+        ("bpchar", Value::Text(text)) => {
+            let text = text.trim_end_matches(' ');
+            let Some(limit) = declared_limit(target.modifier) else {
+                return Ok(Value::Text(text.to_string()));
+            };
+            Ok(Value::Text(text.chars().take(limit).collect()))
+        }
+        ("int2", Value::BigInt(number)) => {
+            if i16::try_from(*number).is_err() {
+                return Err(Error::sql(
+                    "22003",
+                    format!("value \"{number}\" is out of range for type smallint"),
+                ));
+            }
+            Ok(value)
+        }
+        ("int4", Value::BigInt(number)) => {
+            if i32::try_from(*number).is_err() {
+                return Err(Error::sql(
+                    "22003",
+                    format!("value \"{number}\" is out of range for type integer"),
+                ));
+            }
+            Ok(value)
+        }
+        ("float4", Value::Double(number)) => {
+            let narrowed = *number as f32;
+            if narrowed.is_infinite() && number.is_finite() {
+                return Err(Error::sql("22003", "value out of range for type real"));
+            }
+            Ok(Value::Double(f64::from(narrowed)))
+        }
+        _ => Ok(value),
+    }
+}
+
+fn declared_limit(modifier: i32) -> Option<usize> {
+    (modifier > 4).then_some((modifier - 4) as usize)
+}
+
 fn decode_default(table: &Table, index: usize) -> Result<Option<Expr>> {
     table.columns[index]
         .default
@@ -5192,7 +5304,7 @@ fn insert(
             }
         }
         for (index, column) in table.columns.iter().enumerate() {
-            values[index] = coerce(values[index].clone(), column.ty, &column.name)?;
+            values[index] = coerce_column(values[index].clone(), column)?;
         }
         let generated_columns = table_columns(&table);
         for (index, expression) in &generated {
@@ -5202,11 +5314,7 @@ fn insert(
                 outer: None,
             };
             let column = &table.columns[*index];
-            values[*index] = coerce(
-                eval(expression, &env, ctx, params)?,
-                column.ty,
-                &column.name,
-            )?;
+            values[*index] = coerce_column(eval(expression, &env, ctx, params)?, column)?;
         }
         validate_enum_values(tx.as_read(), &table, &values)?;
         validate_row(&table, &values)?;
@@ -5277,7 +5385,7 @@ fn insert(
                             )
                         })?;
                         updated[index] =
-                            coerce(eval(expression, &env, ctx, params)?, column.ty, name)?;
+                            coerce_column(eval(expression, &env, ctx, params)?, column)?;
                     }
                     if let Some(policy) = insert_policy.as_ref() {
                         if !policy_allows(
@@ -5499,7 +5607,7 @@ fn update(
         let mut values = row.clone();
         for (name, expression) in assignments {
             let (index, column) = table.column(name).expect("validated above");
-            values[index] = coerce(eval(expression, &env, ctx, params)?, column.ty, name)?;
+            values[index] = coerce_column(eval(expression, &env, ctx, params)?, column)?;
         }
         let generated_columns = table_columns(&table);
         for (index, expression) in &generated {
@@ -5509,11 +5617,7 @@ fn update(
                 outer: None,
             };
             let column = &table.columns[*index];
-            values[*index] = coerce(
-                eval(expression, &env, ctx, params)?,
-                column.ty,
-                &column.name,
-            )?;
+            values[*index] = coerce_column(eval(expression, &env, ctx, params)?, column)?;
         }
         if !fire_triggers(
             tx,
@@ -7805,7 +7909,7 @@ fn merge(
                         ),
                     )
                 })?;
-                updated[index] = coerce(eval(expression, &env, ctx, params)?, column.ty, name)?;
+                updated[index] = coerce_column(eval(expression, &env, ctx, params)?, column)?;
             }
             update_child_row(tx, ctx, &table, &key, &row, updated, 0, params)?;
             affected += 1;
@@ -8258,7 +8362,7 @@ fn column_default(
         outer: None,
     };
     let value = eval(&expression, &env, ctx, params)?;
-    coerce(value, table.columns[index].ty, &table.columns[index].name)
+    coerce_column(value, &table.columns[index])
 }
 
 fn delete_child_row(
@@ -8703,10 +8807,10 @@ fn add_column(
                 row: &[],
                 outer: None,
             };
-            Some(coerce(
-                eval(&expression, &env, ctx, params)?,
-                def.ty,
-                &def.name,
+            Some(enforce_declared_write(
+                coerce(eval(&expression, &env, ctx, params)?, def.ty, &def.name)?,
+                &def.declared_type,
+                def.type_modifier,
             )?)
         }
         None => None,
@@ -9791,7 +9895,9 @@ fn const_value(expr: &Expr, params: &[Value]) -> Option<Value> {
     match expr {
         Expr::Literal(value) => Some(value.clone()),
         Expr::Param(index) => params.get(index.saturating_sub(1)).cloned(),
-        Expr::Cast(inner, ty) => const_value(inner, params).and_then(|value| cast(value, *ty).ok()),
+        Expr::Cast(inner, target) => {
+            const_value(inner, params).and_then(|value| cast_typed(value, target).ok())
+        }
         Expr::Unary(UnOp::Neg, inner) => match const_value(inner, params)? {
             Value::BigInt(value) => value.checked_neg().map(Value::BigInt),
             Value::Double(value) => Some(Value::Double(-value)),

@@ -493,6 +493,14 @@ pub struct OrderBy {
     pub desc: bool,
 }
 
+/// 显式类型转换的目标：规范类型 + PostgreSQL 声明名/typmod。
+#[derive(Debug, Clone)]
+pub struct CastType {
+    pub ty: ColumnType,
+    pub declared: String,
+    pub modifier: i32,
+}
+
 #[derive(Debug, Clone)]
 pub enum Expr {
     Literal(Value),
@@ -501,7 +509,7 @@ pub enum Expr {
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     IsNull(Box<Expr>, bool),
-    Cast(Box<Expr>, ColumnType),
+    Cast(Box<Expr>, CastType),
     Func {
         name: String,
         args: Vec<Expr>,

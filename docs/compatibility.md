@@ -224,6 +224,22 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 - 已知偏离：`SET LOCAL` 在**没有**活跃事务时返回 `25P01`（PG 只发 WARNING）；
   `extra_float_digits` 被接受但不改变输出（Rust 浮点输出已是最短往返表示）。
 
+### 8.7 声明类型约束（BREAKING）
+
+2026-12 起，写入按列的声明类型校验：`VARCHAR(n)`/`CHAR(n)` 超长 `22001`，
+`SMALLINT`/`INTEGER` 越界 `22003`，`REAL` 溢出 `22003`，`NUMERIC(p,s)` 舍入/溢出 `22003`。
+显式 `CAST` 与 PG 一致：转字符串类型截断，转数值类型做范围检查。
+
+迁移影响与步骤：
+
+1. 旧版本写出的越界数据仍可读取、可备份；不会在启动或 `SELECT` 时失败。
+2. 上生产前用 SQL 找出越界行，例如
+   `SELECT id, length(v) FROM t WHERE v IS NOT NULL AND length(v) > 5`。
+3. 依赖静默截断的写入改为显式 `CAST(... AS VARCHAR(n))`。
+4. 旧 schema 中的 `CHAR(n)` 值可能带尾随空格；新版本写入会去掉，读取保持原样。
+
+已知偏离：`CHAR(n)` 不补空格，比较按文本语义（PG 补齐并忽略尾随空格）。
+
 ## 9. 复现与验证
 
 ```bash
