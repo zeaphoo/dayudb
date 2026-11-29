@@ -46,6 +46,7 @@
 | | `LATERAL` | ❌ `42601` | |
 | | 窗口函数（`OVER`） | ❌ `0A000` | 尚未实现；必须报错，不得返回假结果 |
 | | `DISTINCT ON` | ❌ `42601` | |
+| 对象名 | `schema.name`（`main`/`public`） | ✅ | 其他 schema → `3F000`；`pg_catalog`/`information_schema` 只读；三段名 → `42601` |
 | 事务 | `BEGIN [ISOLATION LEVEL ...]` / `COMMIT` / `ROLLBACK` | ✅ | `SERIALIZABLE` → `0A000` |
 | | `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` | ✅ | |
 | | `SET TRANSACTION ISOLATION LEVEL` | ✅ | |

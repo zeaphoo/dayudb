@@ -125,6 +125,51 @@ impl Parser<'_> {
         }
     }
 
+    /// 解析对象名并校验 schema 前缀；返回裸对象名（`main`/`public` 归一）。
+    fn object_name(&mut self) -> Result<String> {
+        self.qualified_name(false)
+    }
+
+    /// `FROM` 中的对象名：额外允许 `pg_catalog` / `information_schema`，保留限定名。
+    fn read_object_name(&mut self) -> Result<String> {
+        self.qualified_name(true)
+    }
+
+    fn qualified_name(&mut self, allow_catalog: bool) -> Result<String> {
+        let pos = self.pos();
+        let first = self.ident()?;
+        if !self.eat_symbol(".") {
+            return Ok(first);
+        }
+        let second = self.ident()?;
+        if matches!(self.peek(), TokenKind::Symbol(".")) {
+            return Err(Error::at(
+                "42601",
+                "too many dotted names in object reference",
+                pos,
+            ));
+        }
+        match first.as_str() {
+            "main" | "public" => Ok(second),
+            "pg_catalog" | "information_schema" => {
+                if allow_catalog {
+                    Ok(format!("{first}.{second}"))
+                } else {
+                    Err(Error::at(
+                        "42501",
+                        format!("permission denied: schema \"{first}\" is read-only"),
+                        pos,
+                    ))
+                }
+            }
+            _ => Err(Error::at(
+                "3F000",
+                format!("schema \"{first}\" does not exist"),
+                pos,
+            )),
+        }
+    }
+
     fn text_between(&self, start_index: usize, end_index: usize) -> String {
         let start = self
             .tokens
@@ -168,7 +213,7 @@ impl Parser<'_> {
             self.eat_word("only");
             let mut tables = Vec::new();
             loop {
-                tables.push(self.ident()?);
+                tables.push(self.object_name()?);
                 if !self.eat_symbol(",") {
                     break;
                 }
@@ -518,7 +563,7 @@ impl Parser<'_> {
             return self.parse_create_role(true);
         }
         if self.eat_word("type") {
-            let name = self.ident()?;
+            let name = self.object_name()?;
             self.expect_word("as")?;
             self.expect_word("enum")?;
             self.expect_symbol("(")?;
@@ -536,7 +581,7 @@ impl Parser<'_> {
             return Ok(Statement::CreateEnum { name, labels });
         }
         if self.eat_word("domain") {
-            let name = self.ident()?;
+            let name = self.object_name()?;
             self.eat_word("as");
             let base = self.parse_type()?;
             let mut not_null = false;
@@ -612,10 +657,10 @@ impl Parser<'_> {
 
     fn parse_create_table(&mut self) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.ident()?;
+        let name = self.object_name()?;
         if self.eat_word("partition") {
             self.expect_word("of")?;
-            let parent = self.ident()?;
+            let parent = self.object_name()?;
             self.expect_word("for")?;
             self.expect_word("values")?;
             let bounds = if self.eat_word("from") {
@@ -819,7 +864,7 @@ impl Parser<'_> {
 
     fn parse_create_materialized_view(&mut self) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.ident()?;
+        let name = self.object_name()?;
         let columns = if matches!(self.peek(), TokenKind::Symbol("(")) {
             self.parse_column_list()?
         } else {
@@ -874,7 +919,7 @@ impl Parser<'_> {
             }
         }
         self.expect_word("on")?;
-        let table = self.ident()?;
+        let table = self.object_name()?;
         if self.eat_word("for") {
             self.expect_word("each")?;
             if !self.eat_word("row") {
@@ -1023,7 +1068,7 @@ impl Parser<'_> {
     fn parse_create_policy(&mut self) -> Result<Statement> {
         let name = self.ident()?;
         self.expect_word("on")?;
-        let table = self.ident()?;
+        let table = self.object_name()?;
         let mut permissive = true;
         let mut command = PolicyCommand::All;
         let mut roles = Vec::new();
@@ -1310,7 +1355,7 @@ impl Parser<'_> {
                 modifier: spec.modifier,
             });
         }
-        let name = self.ident()?;
+        let name = self.object_name()?;
         Ok(DeclaredColumnType {
             canonical: ColumnType::Text,
             named: Some(name),
@@ -1325,7 +1370,7 @@ impl Parser<'_> {
     }
 
     fn parse_reference_tail(&mut self) -> Result<ReferenceClause> {
-        let table = self.ident()?;
+        let table = self.object_name()?;
         let columns = if matches!(self.peek(), TokenKind::Symbol("(")) {
             self.parse_column_list()?
         } else {
@@ -1423,7 +1468,7 @@ impl Parser<'_> {
     fn parse_alter(&mut self) -> Result<Statement> {
         if self.eat_word("table") {
             self.eat_word("only");
-            let table = self.ident()?;
+            let table = self.object_name()?;
             let action = self.parse_alter_table_action()?;
             return Ok(Statement::AlterTable { table, action });
         }
@@ -1492,7 +1537,7 @@ impl Parser<'_> {
                 });
             }
             self.eat_word("column");
-            let name = self.ident()?;
+            let name = self.object_name()?;
             let cascade = self.parse_drop_behavior();
             return Ok(AlterTableAction::DropColumn { name, cascade });
         }
@@ -1633,7 +1678,7 @@ impl Parser<'_> {
     }
 
     fn parse_create_view(&mut self, or_replace: bool) -> Result<Statement> {
-        let name = self.ident()?;
+        let name = self.object_name()?;
         let columns = if self.eat_symbol("(") {
             let mut columns = Vec::new();
             loop {
@@ -1662,7 +1707,7 @@ impl Parser<'_> {
 
     fn parse_create_sequence(&mut self) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.ident()?;
+        let name = self.object_name()?;
         let mut start = 1i64;
         let mut increment = 1i64;
         let mut min = None;
@@ -1726,9 +1771,9 @@ impl Parser<'_> {
 
     fn parse_create_index(&mut self, unique: bool) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.ident()?;
+        let name = self.object_name()?;
         self.expect_word("on")?;
-        let table = self.ident()?;
+        let table = self.object_name()?;
         self.expect_symbol("(")?;
         let mut columns = Vec::new();
         loop {
@@ -1766,6 +1811,13 @@ impl Parser<'_> {
             _ => return Err(Error::at("42601", "expected a type name", pos)),
         };
         if self.eat_symbol(".") {
+            if !matches!(word.as_str(), "main" | "public" | "pg_catalog") {
+                return Err(Error::at(
+                    "3F000",
+                    format!("schema \"{word}\" does not exist"),
+                    pos,
+                ));
+            }
             word = match self.next() {
                 TokenKind::Word(word) => word.to_ascii_lowercase(),
                 _ => return Err(Error::at("42601", "expected a type name", pos)),
@@ -2021,7 +2073,7 @@ impl Parser<'_> {
             self.expect_word("view")?;
             let if_exists = self.parse_if_exists()?;
             return Ok(Statement::DropMaterializedView {
-                name: self.ident()?,
+                name: self.object_name()?,
                 if_exists,
             });
         }
@@ -2031,7 +2083,7 @@ impl Parser<'_> {
             self.expect_word("on")?;
             return Ok(Statement::DropTrigger {
                 name,
-                table: self.ident()?,
+                table: self.object_name()?,
                 if_exists,
             });
         }
@@ -2041,7 +2093,7 @@ impl Parser<'_> {
             self.expect_word("on")?;
             return Ok(Statement::DropPolicy {
                 name,
-                table: self.ident()?,
+                table: self.object_name()?,
                 if_exists,
             });
         }
@@ -2054,7 +2106,7 @@ impl Parser<'_> {
         }
         if self.eat_word("table") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.ident()?;
+            let name = self.object_name()?;
             let cascade = self.parse_drop_behavior();
             return Ok(Statement::DropTable {
                 name,
@@ -2065,21 +2117,21 @@ impl Parser<'_> {
         if self.eat_word("index") {
             let if_exists = self.parse_if_exists()?;
             return Ok(Statement::DropIndex {
-                name: self.ident()?,
+                name: self.object_name()?,
                 if_exists,
             });
         }
         if self.eat_word("view") {
             let if_exists = self.parse_if_exists()?;
             return Ok(Statement::DropView {
-                name: self.ident()?,
+                name: self.object_name()?,
                 if_exists,
             });
         }
         if self.eat_word("sequence") {
             let if_exists = self.parse_if_exists()?;
             return Ok(Statement::DropSequence {
-                name: self.ident()?,
+                name: self.object_name()?,
                 if_exists,
             });
         }
@@ -2092,7 +2144,7 @@ impl Parser<'_> {
 
     fn parse_insert(&mut self) -> Result<Statement> {
         self.expect_word("into")?;
-        let table = self.ident()?;
+        let table = self.object_name()?;
         let columns = if self.eat_symbol("(") {
             let mut columns = Vec::new();
             loop {
@@ -2399,10 +2451,7 @@ impl Parser<'_> {
                 alias,
             });
         }
-        let mut name = self.ident()?;
-        if self.eat_symbol(".") {
-            name = self.ident()?;
-        }
+        let name = self.read_object_name()?;
         if self.eat_symbol("(") {
             if !self.eat_symbol(")") {
                 loop {
@@ -2466,7 +2515,7 @@ impl Parser<'_> {
     }
 
     fn parse_update(&mut self) -> Result<Statement> {
-        let table = self.ident()?;
+        let table = self.object_name()?;
         self.expect_word("set")?;
         let mut assignments = Vec::new();
         loop {
@@ -2493,7 +2542,7 @@ impl Parser<'_> {
 
     fn parse_delete(&mut self) -> Result<Statement> {
         self.expect_word("from")?;
-        let table = self.ident()?;
+        let table = self.object_name()?;
         let filter = if self.eat_word("where") {
             Some(self.parse_expr()?)
         } else {
@@ -2509,7 +2558,7 @@ impl Parser<'_> {
 
     fn parse_merge(&mut self) -> Result<Statement> {
         self.expect_word("into")?;
-        let target = self.ident()?;
+        let target = self.object_name()?;
         let target_alias = self.parse_optional_alias()?;
         self.expect_word("using")?;
         let source = if self.eat_symbol("(") {
@@ -2523,7 +2572,7 @@ impl Parser<'_> {
                 alias,
             }
         } else {
-            let name = self.ident()?;
+            let name = self.read_object_name()?;
             let alias = self.parse_optional_alias()?;
             FromItem::Table { name, alias }
         };

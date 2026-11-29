@@ -1054,3 +1054,21 @@ fn error_field(payload: &[u8], tag: u8) -> String {
     }
     String::new()
 }
+
+#[test]
+fn unknown_schema_is_reported_instead_of_falling_back() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(&mut stream, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    read_until_ready(&mut stream);
+    send_query(&mut stream, "SELECT * FROM other.t");
+    let messages = read_until_ready(&mut stream);
+    let error = messages
+        .iter()
+        .find(|(kind, _)| *kind == b'E')
+        .expect("expected ErrorResponse");
+    assert_eq!(error_field(&error.1, b'C'), "3F000");
+    assert!(error_field(&error.1, b'M').contains("other"));
+}

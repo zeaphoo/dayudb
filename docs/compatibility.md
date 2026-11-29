@@ -126,6 +126,16 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | `RowDescription` 的 table OID / attnum | 恒为 `0` | 真实 OID 与列号 |
 | 未知类型（`unknown`，OID 705） | 用 `text` 代替 | 独立类型 |
 
+### 4.3 schema 限定符
+
+- `main` 与 `public` 是同一个 schema：`public.t`、`main.t`、`t` 指向同一对象。
+- 其他前缀（如 `other.t`）一律返回 `3F000`，**不会**回落到 `main` 下的同名对象；
+  读、写、DDL 行为一致。
+- `pg_catalog.*` 与 `information_schema.*` 可用于读目录视图；对它们写入或 DDL 返回 `42501`。
+- 三段名（`db.schema.table`）返回 `42601`；单库，没有跨库限定。
+- `SET search_path` 只接受 `main`/`public`（1.1 的白名单），二者等价，因此当前没有
+  schema 优先级差异。
+
 ## 5. L3：目录与元数据
 
 提供只读 `pg_catalog` 视图（`catalog_views.rs` 按查询投影，**不是**真系统目录）：

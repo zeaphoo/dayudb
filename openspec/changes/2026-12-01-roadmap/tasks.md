@@ -30,7 +30,7 @@
   - spec：`pgwire-protocol`、`sql-core`
   - DoD：`SET` 不再存在“成功但无效果”；参数表逐行标注实现状态
 
-- [ ] 1.2 schema 限定符（`schema-qualifier`）
+- [x] 1.2 schema 限定符（`schema-qualifier` → `2026-12-02-schema-qualifier`，已归档）
   - 依赖：1.1（`search_path` 的语义边界）
   - 范围：`main` 与 `public` 等价；其他前缀一律 `3F000`；`CREATE`/`DROP`/`ALTER`/`SELECT`/
     `INSERT`/`UPDATE`/`DELETE` 读写一致；`pg_catalog`/`information_schema` 限定名只读可查；

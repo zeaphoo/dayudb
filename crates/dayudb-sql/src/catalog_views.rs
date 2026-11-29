@@ -67,6 +67,8 @@ pub(crate) fn relation(
     name: &str,
     alias: Option<&str>,
 ) -> Result<Option<Relation>> {
+    // `pg_catalog.pg_class` 与 `pg_class` 等价；`information_schema.*` 由下面的分支匹配。
+    let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
     let information_schema_name = matches!(
         name,
         "tables"
