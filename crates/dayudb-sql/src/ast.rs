@@ -178,6 +178,8 @@ pub enum Statement {
         returning: Vec<SelectItem>,
         /// `OVERRIDING SYSTEM/USER VALUE`。
         overriding: Option<Overriding>,
+        /// `INSERT ... SELECT` 的源查询；`VALUES` 时为 `None`。
+        query: Option<Box<Query>>,
     },
     Select(Query),
     Update {

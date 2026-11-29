@@ -2270,6 +2270,22 @@ impl Parser<'_> {
                 on_conflict,
                 returning,
                 overriding,
+                query: None,
+            });
+        }
+        if self.eat_word("select") {
+            self.pos -= 1;
+            let query = self.parse_query()?;
+            let on_conflict = self.parse_on_conflict()?;
+            let returning = self.parse_returning()?;
+            return Ok(Statement::Insert {
+                table,
+                columns,
+                rows: Vec::new(),
+                on_conflict,
+                returning,
+                overriding,
+                query: Some(Box::new(query)),
             });
         }
         self.expect_word("values")?;
@@ -2300,6 +2316,7 @@ impl Parser<'_> {
             on_conflict,
             returning,
             overriding,
+            query: None,
         })
     }
 

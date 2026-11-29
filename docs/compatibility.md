@@ -181,6 +181,9 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 这两份文件由实测产生，改动 SQL 能力时**必须同步更新**，否则视为文档缺陷。
 
+`INSERT ... SELECT` 自 2026-12 起支持：源查询在写入前物化（自引用不会膨胀），
+列数不匹配 `42601`，`ON CONFLICT`/`RETURNING`/identity 规则与 `VALUES` 一致。
+
 ## 7. L5：明确不做，以及替代方案
 
 | 不做 | 原因 | 替代 |

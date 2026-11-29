@@ -139,7 +139,7 @@
   - spec：`sql-core`、`views-and-sequences`、`catalog-compat`
   - DoD：`SERIAL` 建表不再 `42704`，ORM 自增主键可用
 
-- [ ] 2.2 `INSERT ... SELECT`（`insert-select`）
+- [x] 2.2 `INSERT ... SELECT`（`insert-select` → `2026-12-02-insert-select`，已归档）
   - 依赖：无（CTE 后可组合）
   - 范围：`INSERT INTO t [(cols)] SELECT ...`；按位置做类型转换，列数/类型不符
     `42601`/`42804`；`ON CONFLICT`、`RETURNING` 可与 `SELECT` 组合；

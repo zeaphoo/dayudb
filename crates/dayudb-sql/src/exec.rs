@@ -4431,12 +4431,14 @@ pub(crate) fn execute_mutation(
             on_conflict,
             returning,
             overriding,
+            query,
         } => insert(
             tx,
             ctx,
             &table,
             columns.as_deref(),
             &rows,
+            query.as_deref(),
             on_conflict.as_ref(),
             &returning,
             overriding,
@@ -5354,6 +5356,7 @@ fn insert(
     table_name: &str,
     columns: Option<&[String]>,
     rows: &[Vec<Expr>],
+    query: Option<&Query>,
     on_conflict: Option<&OnConflict>,
     returning: &[SelectItem],
     overriding: Option<Overriding>,
@@ -5379,6 +5382,24 @@ fn insert(
         .collect::<Result<Vec<_>>>()?;
     let mut result_columns: Vec<ColumnInfo> = Vec::new();
     let mut result_rows: Vec<Vec<Value>> = Vec::new();
+    // `INSERT ... SELECT`：先物化源查询（读取快照），再复用逐行写入路径。
+    let query_rows: Vec<Vec<Expr>> = match query {
+        Some(query) => {
+            let relation = execute_query(tx.as_read(), ctx, query, params)?;
+            relation
+                .rows
+                .into_iter()
+                .map(|row| row.into_iter().map(Expr::Literal).collect())
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let rows: Vec<&Vec<Expr>> = if query.is_some() {
+        query_rows.iter().collect()
+    } else {
+        rows.iter().collect()
+    };
+
     let targets: Vec<usize> = match columns {
         Some(names) => {
             let mut seen = std::collections::HashSet::new();
@@ -5638,6 +5659,7 @@ fn insert(
                 &target,
                 Some(columns.as_slice()),
                 &[literals],
+                None,
                 None,
                 &[],
                 None,
@@ -8181,6 +8203,7 @@ fn merge(
             target,
             column_slice,
             &[literals],
+            None,
             None,
             &[],
             None,
