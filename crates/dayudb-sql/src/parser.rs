@@ -249,6 +249,10 @@ impl Parser<'_> {
         if self.eat_word("insert") {
             return self.parse_insert();
         }
+        if self.eat_word("with") {
+            self.pos -= 1;
+            return Ok(Statement::Select(self.parse_query()?));
+        }
         if self.eat_word("select") {
             // `select` 已被消费，回退一格交给 parse_query。
             self.pos -= 1;
@@ -2340,6 +2344,11 @@ impl Parser<'_> {
     }
 
     fn parse_query(&mut self) -> Result<Query> {
+        let with = if self.eat_word("with") {
+            self.parse_cte_list()?
+        } else {
+            Vec::new()
+        };
         let mut body = self.parse_query_body()?;
         loop {
             let op = if self.eat_word("union") {
@@ -2358,6 +2367,7 @@ impl Parser<'_> {
                 op,
                 all,
                 left: Box::new(Query {
+                    with: Vec::new(),
                     body,
                     order_by: Vec::new(),
                     limit: None,
@@ -2365,6 +2375,7 @@ impl Parser<'_> {
                     lock: None,
                 }),
                 right: Box::new(Query {
+                    with: Vec::new(),
                     body: right,
                     order_by: Vec::new(),
                     limit: None,
@@ -2415,12 +2426,55 @@ impl Parser<'_> {
             None
         };
         Ok(Query {
+            with,
             body,
             order_by,
             limit,
             offset,
             lock,
         })
+    }
+
+    fn parse_cte_list(&mut self) -> Result<Vec<Cte>> {
+        if self.eat_word("recursive") {
+            return Err(Error::at(
+                "0A000",
+                "WITH RECURSIVE is not supported",
+                self.pos(),
+            ));
+        }
+        let mut ctes = Vec::new();
+        loop {
+            let name = self.ident()?;
+            let columns = if matches!(self.peek(), TokenKind::Symbol("(")) {
+                Some(self.parse_column_list()?)
+            } else {
+                None
+            };
+            self.expect_word("as")?;
+            if self.eat_word("materialized") {
+                return Err(Error::at(
+                    "0A000",
+                    "MATERIALIZED CTE is not supported",
+                    self.pos(),
+                ));
+            }
+            if self.eat_word("not") {
+                self.expect_word("materialized")?;
+            }
+            self.expect_symbol("(")?;
+            let query = self.parse_query()?;
+            self.expect_symbol(")")?;
+            ctes.push(Cte {
+                name,
+                columns,
+                query: Box::new(query),
+            });
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        Ok(ctes)
     }
 
     fn parse_query_body(&mut self) -> Result<QueryBody> {

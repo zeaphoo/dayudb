@@ -150,7 +150,7 @@
   - spec：`sql-core`、`dml-extensions`
   - DoD：ORM 批量插入/归档 SQL 可执行
 
-- [ ] 2.3 非递归 CTE（`cte`）
+- [x] 2.3 非递归 CTE（`cte` → `2026-12-02-cte`，已归档）
   - 依赖：无（`TableRef::Derived` 已存在，可直接改写）
   - 范围：`WITH [RECURSIVE] name [(cols)] AS [MATERIALIZED] (query)`；非递归改写成派生表；
     **多次引用语义定为每次重算**（与 PG 12+ 内联一致，文档写明）；显式 `MATERIALIZED`

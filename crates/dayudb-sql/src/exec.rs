@@ -86,6 +86,10 @@ pub struct ExecContext {
     trigger_depth: usize,
     /// 最近一条语句从存储读取的行数（诊断用）。
     pub(crate) scanned_rows: u64,
+    /// 当前查询作用域内的 CTE；每次引用重新执行。
+    pub(crate) ctes: Vec<(String, crate::ast::Cte)>,
+    /// 正在执行的 CTE（检测自引用）。
+    active_ctes: Vec<String>,
 }
 
 impl ExecContext {
@@ -99,6 +103,8 @@ impl ExecContext {
             user: catalog::BOOTSTRAP_USER.to_string(),
             trigger_depth: 0,
             scanned_rows: 0,
+            ctes: Vec::new(),
+            active_ctes: Vec::new(),
         }
     }
 
@@ -240,6 +246,69 @@ pub(crate) fn execute_query(
 }
 
 fn execute_query_inner(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    query: &Query,
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<Relation> {
+    if query.with.is_empty() {
+        return execute_query_body(rt, ctx, query, params, outer);
+    }
+    let saved = ctx.ctes.len();
+    for cte in &query.with {
+        ctx.ctes.push((cte.name.clone(), cte.clone()));
+    }
+    let result = execute_query_body(rt, ctx, query, params, outer);
+    ctx.ctes.truncate(saved);
+    result
+}
+
+/// CTE 解析：命中当前作用域时执行其查询（每次引用重新执行）。
+fn cte_relation(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    name: &str,
+    alias: Option<&str>,
+    params: &[Value],
+) -> Result<Option<Relation>> {
+    let Some(position) = ctx.ctes.iter().rposition(|(cte_name, _)| cte_name == name) else {
+        return Ok(None);
+    };
+    if ctx.active_ctes.iter().any(|active| active == name) {
+        return Err(Error::sql(
+            "42P01",
+            format!("relation \"{name}\" does not exist"),
+        ));
+    }
+    let cte = ctx.ctes[position].1.clone();
+    ctx.active_ctes.push(name.to_string());
+    let result = execute_query_inner(rt, ctx, &cte.query, params, None);
+    ctx.active_ctes.pop();
+    let mut relation = result?;
+    if let Some(columns) = &cte.columns {
+        if columns.len() != relation.columns.len() {
+            return Err(Error::sql(
+                "42601",
+                format!(
+                    "WITH query \"{name}\" has {} columns available but {} columns specified",
+                    relation.columns.len(),
+                    columns.len()
+                ),
+            ));
+        }
+        for (column, alias_name) in relation.columns.iter_mut().zip(columns) {
+            column.name = alias_name.clone();
+        }
+    }
+    let qualifier = alias.unwrap_or(name).to_string();
+    for column in &mut relation.columns {
+        column.qualifier = Some(qualifier.clone());
+    }
+    Ok(Some(relation))
+}
+
+fn execute_query_body(
     rt: &dyn ReadTransaction,
     ctx: &mut ExecContext,
     query: &Query,
@@ -3443,6 +3512,9 @@ fn load_relation(
     params: &[Value],
     outer: Option<&Env<'_>>,
 ) -> Result<Relation> {
+    if let Some(relation) = cte_relation(rt, ctx, name, alias, params)? {
+        return Ok(relation);
+    }
     if let Some(relation) = crate::catalog_views::relation(rt, name, alias)? {
         return Ok(relation);
     }
@@ -3712,6 +3784,9 @@ fn relation_columns(
     alias: Option<&str>,
     params: &[Value],
 ) -> Result<Vec<ColumnMeta>> {
+    if let Some(relation) = cte_relation(rt, ctx, name, alias, params)? {
+        return Ok(relation.columns);
+    }
     if let Some(relation) = crate::catalog_views::relation(rt, name, alias)? {
         return Ok(relation.columns);
     }

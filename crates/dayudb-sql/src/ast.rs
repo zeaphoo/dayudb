@@ -296,8 +296,17 @@ pub enum OnConflict {
     },
 }
 
+/// 非递归公用表表达式；每次引用重新执行（与 PG12+ 内联语义一致）。
+#[derive(Debug, Clone)]
+pub struct Cte {
+    pub name: String,
+    pub columns: Option<Vec<String>>,
+    pub query: Box<Query>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Query {
+    pub with: Vec<Cte>,
     pub body: QueryBody,
     pub order_by: Vec<OrderBy>,
     pub limit: Option<u64>,

@@ -45,7 +45,7 @@
 | | 标量/`IN`/`EXISTS`/相关子查询 | ✅ | |
 | | `UNION/INTERSECT/EXCEPT [ALL]` | ✅ | |
 | | `VALUES (...)` 作为查询体 | ✅ | |
-| | CTE（`WITH ... AS`） | ❌ `42601` | 递归/非递归都不支持 |
+| | CTE（`WITH ... AS`） | ✅ | 非递归；每次引用重新执行；`RECURSIVE`/`MATERIALIZED` → `0A000` |
 | | `LATERAL` | ❌ `42601` | |
 | | 窗口函数（`OVER`） | ❌ `0A000` | 尚未实现；必须报错，不得返回假结果 |
 | | `DISTINCT ON` | ❌ `42601` | |
