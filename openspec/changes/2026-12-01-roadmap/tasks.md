@@ -126,7 +126,7 @@
 
 ## 2. 阶段 1：ORM/迁移可落地（支柱 B）
 
-- [ ] 2.1 `SERIAL` / `IDENTITY`（`serial-identity`）
+- [x] 2.1 `SERIAL`/`BIGSERIAL`/`SMALLSERIAL` 与 `IDENTITY`（`serial-identity` → `2026-12-02-serial-identity`，已归档）
   - 依赖：1.3（int2/int4 范围检查）
   - 范围：`SERIAL`→int4 + 序列 + `nextval` 默认值 + `NOT NULL`；`BIGSERIAL`→int8；
     `SMALLSERIAL`→int2；`GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY` 复用

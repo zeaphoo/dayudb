@@ -176,6 +176,8 @@ pub enum Statement {
         rows: Vec<Vec<Expr>>,
         on_conflict: Option<OnConflict>,
         returning: Vec<SelectItem>,
+        /// `OVERRIDING SYSTEM/USER VALUE`。
+        overriding: Option<Overriding>,
     },
     Select(Query),
     Update {
@@ -444,6 +446,21 @@ pub struct ForeignDef {
     pub reference: ReferenceClause,
 }
 
+/// `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [( ... )]`
+#[derive(Debug, Clone)]
+pub struct IdentityClause {
+    pub always: bool,
+    pub start: Option<i64>,
+    pub increment: Option<i64>,
+}
+
+/// `INSERT ... OVERRIDING { SYSTEM | USER } VALUE`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overriding {
+    System,
+    User,
+}
+
 #[derive(Debug, Clone)]
 pub struct ColumnDef {
     pub name: String,
@@ -461,6 +478,10 @@ pub struct ColumnDef {
     pub declared_type: String,
     /// PostgreSQL `atttypmod`；无修饰符时为 `-1`。
     pub type_modifier: i32,
+    /// `SERIAL` / `BIGSERIAL` / `SMALLSERIAL`：建表时创建序列并设为默认值。
+    pub serial: bool,
+    /// `GENERATED ... AS IDENTITY`。
+    pub identity: Option<IdentityClause>,
 }
 
 #[derive(Debug, Clone)]

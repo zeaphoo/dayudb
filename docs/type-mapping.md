@@ -8,14 +8,15 @@ dayudb 只有 **13 种规范类型**（canonical type）参与存储与计算。
 
 | 层 | 含义 | 现状 |
 | --- | --- | --- |
-| 声明类型 | `CREATE TABLE` 里写的类型名、长度、精度 | 保存在 Catalog（表元数据 v9），如 `int4` / `varchar` + typmod |
+| 声明类型 | `CREATE TABLE` 里写的类型名、长度、精度 | 保存在 Catalog（表元数据 v10），如 `int4` / `varchar` + typmod |
 | 目录类型 | `pg_attribute.atttypid`、`information_schema.columns.data_type` | 按声明类型输出 |
 | 存储类型 | cell tag（行值）与 key 编码（主键/索引） | 始终是 13 种规范类型之一 |
 
 例：`CREATE TABLE t (a INTEGER, b VARCHAR(20))` 存储都按规范类型（`BIGINT` / `TEXT`），
 但 `pg_attribute` 报 `atttypid = 23` / `1043`，`\d` 显示 `integer` / `character varying(20)`。
 
-**旧数据**：version 9 之前写入的表没有声明类型，按规范类型的默认名与 typmod 回报。
+**旧数据**：version 9 之前写入的表没有声明类型，按规范类型的默认名与 typmod 回报；
+version 9 的表没有自有序列，解码为 `sequence = None`。
 
 ## 2. 规范类型与线协议
 
@@ -71,6 +72,8 @@ OID 1009/1016/1000），由 `array[...]` 与 `array_agg` 产生，只用于表�
 | `JSON` | `json` | `JSONB` | -1 |
 | `UUID` | `uuid` | `UUID` | -1 |
 | `ENUM` / `DOMAIN` | 用户类型名 | `TEXT` | -1 |
+| `SMALLSERIAL` / `SERIAL` / `BIGSERIAL` | `int2` / `int4` / `int8` | `BIGINT` | -1（附自有序列 `<table>_<column>_seq`） |
+| `GENERATED ... AS IDENTITY` | 列声明的整数类型 | `BIGINT` | -1（附自有序列与 `attidentity`） |
 
 不存在的类型：`ARRAY`（`int[]` 会被静默当成 `int`）、`money`、`bit`、`xml`、
 `inet`/`cidr`/`macaddr`、`tsvector`、`range`/`multirange`、`composite`。

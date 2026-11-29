@@ -843,6 +843,8 @@ impl Parser<'_> {
             type_name: declared.named,
             declared_type: declared.declared.to_string(),
             type_modifier: declared.modifier,
+            serial: declared.serial,
+            identity: None,
         };
         loop {
             if self.eat_word("primary") {
@@ -856,11 +858,26 @@ impl Parser<'_> {
             } else if self.eat_word("default") {
                 column.default = Some(self.parse_expression_text()?);
             } else if self.eat_word("generated") {
-                self.expect_word("always")?;
+                let always = if self.eat_word("always") {
+                    true
+                } else if self.eat_word("by") {
+                    self.expect_word("default")?;
+                    false
+                } else {
+                    return Err(Error::at(
+                        "42601",
+                        "expected ALWAYS or BY DEFAULT after GENERATED",
+                        self.pos(),
+                    ));
+                };
                 self.expect_word("as")?;
-                let expression = self.parse_parenthesized_expression_text()?;
-                self.expect_word("stored")?;
-                column.generated = Some(expression);
+                if self.eat_word("identity") {
+                    column.identity = Some(self.parse_identity_clause(always)?);
+                } else {
+                    let expression = self.parse_parenthesized_expression_text()?;
+                    self.expect_word("stored")?;
+                    column.generated = Some(expression);
+                }
             } else if self.eat_word("references") {
                 column.references = Some(self.parse_reference_tail()?);
             } else if self.eat_word("constraint") {
@@ -1354,11 +1371,64 @@ impl Parser<'_> {
     }
 
     /// 已知类型按内建类型解析；未知标识符当成命名类型（ENUM / DOMAIN），由执行阶段解析。
+    fn parse_identity_clause(&mut self, always: bool) -> Result<IdentityClause> {
+        let mut clause = IdentityClause {
+            always,
+            start: None,
+            increment: None,
+        };
+        if !self.eat_symbol("(") {
+            return Ok(clause);
+        }
+        loop {
+            if self.eat_word("start") {
+                self.eat_word("with");
+                clause.start = Some(self.parse_i64_literal()?);
+            } else if self.eat_word("increment") {
+                self.eat_word("by");
+                clause.increment = Some(self.parse_i64_literal()?);
+            } else if self.eat_word("minvalue")
+                || self.eat_word("maxvalue")
+                || self.eat_word("cycle")
+                || self.eat_word("cache")
+                || self.eat_word("sequence")
+                || self.eat_word("no")
+            {
+                return Err(Error::at(
+                    "0A000",
+                    "identity sequence option is not supported",
+                    self.pos(),
+                ));
+            } else {
+                break;
+            }
+            // 选项之间允许用空格或逗号分隔。
+            self.eat_symbol(",");
+        }
+        self.expect_symbol(")")?;
+        Ok(clause)
+    }
+
     fn parse_declared_type(&mut self) -> Result<DeclaredColumnType> {
         let word = match self.peek() {
             TokenKind::Word(word) => word.to_ascii_lowercase(),
             _ => String::new(),
         };
+        if let Some((declared, canonical)) = match word.as_str() {
+            "smallserial" => Some(("int2", ColumnType::BigInt)),
+            "serial" => Some(("int4", ColumnType::BigInt)),
+            "bigserial" => Some(("int8", ColumnType::BigInt)),
+            _ => None,
+        } {
+            self.next();
+            return Ok(DeclaredColumnType {
+                canonical,
+                named: None,
+                declared,
+                modifier: -1,
+                serial: true,
+            });
+        }
         if word.is_empty() || is_builtin_type(&word) {
             let spec = self.parse_type_spec()?;
             return Ok(DeclaredColumnType {
@@ -1366,6 +1436,7 @@ impl Parser<'_> {
                 named: None,
                 declared: spec.declared,
                 modifier: spec.modifier,
+                serial: false,
             });
         }
         let name = self.object_name()?;
@@ -1374,6 +1445,7 @@ impl Parser<'_> {
             named: Some(name),
             declared: "text",
             modifier: -1,
+            serial: false,
         })
     }
 
@@ -2186,6 +2258,7 @@ impl Parser<'_> {
         } else {
             None
         };
+        let overriding = self.parse_overriding()?;
         if self.eat_word("default") {
             self.expect_word("values")?;
             let on_conflict = self.parse_on_conflict()?;
@@ -2196,6 +2269,7 @@ impl Parser<'_> {
                 rows: vec![Vec::new()],
                 on_conflict,
                 returning,
+                overriding,
             });
         }
         self.expect_word("values")?;
@@ -2225,7 +2299,27 @@ impl Parser<'_> {
             rows,
             on_conflict,
             returning,
+            overriding,
         })
+    }
+
+    fn parse_overriding(&mut self) -> Result<Option<Overriding>> {
+        if !self.eat_word("overriding") {
+            return Ok(None);
+        }
+        let kind = if self.eat_word("system") {
+            Overriding::System
+        } else if self.eat_word("user") {
+            Overriding::User
+        } else {
+            return Err(Error::at(
+                "42601",
+                "expected SYSTEM or USER after OVERRIDING",
+                self.pos(),
+            ));
+        };
+        self.expect_word("value")?;
+        Ok(Some(kind))
     }
 
     fn parse_query(&mut self) -> Result<Query> {
@@ -3364,6 +3458,7 @@ struct DeclaredColumnType {
     named: Option<String>,
     declared: &'static str,
     modifier: i32,
+    serial: bool,
 }
 
 fn is_builtin_type(word: &str) -> bool {

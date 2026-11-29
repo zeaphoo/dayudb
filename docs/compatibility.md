@@ -275,6 +275,16 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 维护规则：新增语法选项时，实现或报错 → 加矩阵测试 → 更新本表；解析器里被丢弃的
 `eat_word` 会被 `scripts/check-silent` 拦截（`// silent-ok:` 可豁免）。
 
+### 8.9 自增列
+
+- `SMALLSERIAL`/`SERIAL`/`BIGSERIAL` 与 `GENERATED ... AS IDENTITY` 均已支持；
+  序列名为 `<table>_<column>_seq`，随 `DROP TABLE`/`DROP COLUMN` 删除。
+- `pg_get_serial_sequence('t','id')` 返回 `main.t_id_seq`（PG 返回 `public.t_id_seq`）。
+- identity 仅支持 `START WITH`/`INCREMENT BY`；`MINVALUE`/`MAXVALUE`/`CYCLE`/`CACHE` 返回 `0A000`。
+- `ALTER TABLE ... ALTER COLUMN ... ADD GENERATED` 未实现。
+- `information_schema.columns.is_identity/identity_generation` 与
+  `pg_attribute.attidentity` 已按声明类型投影。
+
 ## 9. 复现与验证
 
 ```bash

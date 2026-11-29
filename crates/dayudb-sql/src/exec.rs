@@ -18,8 +18,8 @@ use regex::Regex;
 
 use crate::ast::{
     AlterTableAction, BinOp, CheckDef, ColumnDef, Expr, ForeignDef, FromItem, IndexColumnDef,
-    JoinKind, MergeWhen, OnConflict, OrderBy, PartitionBounds, Query, QueryBody, Select,
-    SelectItem, SetOp, Statement, UnOp, UniqueDef,
+    JoinKind, MergeWhen, OnConflict, OrderBy, Overriding, PartitionBounds, Query, QueryBody,
+    Select, SelectItem, SetOp, Statement, UnOp, UniqueDef,
 };
 use crate::value::{add_interval, coerce_numeric, parse_interval};
 use crate::{ColumnInfo, DeclaredColumn, Error, QueryResult, Result, Value};
@@ -2302,7 +2302,41 @@ fn eval_function(
             None => Ok(Value::Null),
         },
         "pg_encoding_to_char" => Ok(Value::Text("UTF8".into())),
-        "pg_get_serial_sequence" => Ok(Value::Null),
+        "pg_get_serial_sequence" => {
+            let table = match args.first() {
+                Some(expr) => eval(expr, env, ctx, params)?,
+                None => Value::Null,
+            };
+            let column = match args.get(1) {
+                Some(expr) => eval(expr, env, ctx, params)?,
+                None => Value::Null,
+            };
+            match (table, column) {
+                (Value::Text(table), Value::Text(column)) => {
+                    let table_name = table
+                        .trim_matches('"')
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&table)
+                        .trim_matches('"')
+                        .to_string();
+                    let column_name = column.trim_matches('"').to_string();
+                    let engine = Arc::clone(&ctx.engine);
+                    let read = engine.begin_read()?;
+                    let Some(table) = catalog::get_table(&*read, &table_name)? else {
+                        return Ok(Value::Null);
+                    };
+                    match table
+                        .column(&column_name)
+                        .and_then(|(_, column)| column.sequence.as_ref())
+                    {
+                        Some(sequence) => Ok(Value::Text(format!("main.{}", sequence.name))),
+                        None => Ok(Value::Null),
+                    }
+                }
+                _ => Ok(Value::Null),
+            }
+        }
         "json_build_object" => Ok(Value::Text("{}".into())),
         "array_agg" | "json_agg" | "jsonb_agg" => Ok(Value::Text("[]".into())),
         "row_number" | "rank" | "dense_rank" => Ok(Value::BigInt(1)),
@@ -4396,6 +4430,7 @@ pub(crate) fn execute_mutation(
             rows,
             on_conflict,
             returning,
+            overriding,
         } => insert(
             tx,
             ctx,
@@ -4404,6 +4439,7 @@ pub(crate) fn execute_mutation(
             &rows,
             on_conflict.as_ref(),
             &returning,
+            overriding,
             params,
         ),
         Statement::Update {
@@ -4700,6 +4736,7 @@ fn create_table(
                     type_ref,
                     declared_type: column.declared_type,
                     type_modifier: column.type_modifier,
+                    sequence: None,
                 },
             )
             .collect(),
@@ -4713,6 +4750,61 @@ fn create_table(
         policies: Vec::new(),
     };
     table.foreign_keys = build_foreign_keys(tx.as_read(), ctx, &table, foreign_defs)?;
+
+    // SERIAL / GENERATED ... AS IDENTITY：创建自有序列，并把默认值设为 nextval。
+    for (index, def) in columns.iter().enumerate() {
+        if !def.serial && def.identity.is_none() {
+            continue;
+        }
+        if def.default.is_some() {
+            return Err(Error::sql(
+                "42601",
+                format!(
+                    "column \"{}\" cannot have both DEFAULT and SERIAL/IDENTITY",
+                    def.name
+                ),
+            ));
+        }
+        if !matches!(def.declared_type.as_str(), "int2" | "int4" | "int8") {
+            return Err(Error::sql(
+                "0A000",
+                format!(
+                    "SERIAL/IDENTITY column \"{}\" must be smallint, integer or bigint",
+                    def.name
+                ),
+            ));
+        }
+        let sequence_name = format!("{}_{}_seq", table.name, def.name);
+        let (start, increment) = def.identity.as_ref().map_or((1, 1), |identity| {
+            (identity.start.unwrap_or(1), identity.increment.unwrap_or(1))
+        });
+        if increment == 0 {
+            return Err(Error::sql("22023", "sequence increment must not be zero"));
+        }
+        let sequence = Sequence {
+            name: sequence_name.clone(),
+            start,
+            increment,
+            min: if increment > 0 { 1 } else { i64::MIN },
+            max: if increment > 0 { i64::MAX } else { -1 },
+            cycle: false,
+            current: start,
+            called: false,
+        };
+        catalog::create_sequence(tx, &sequence)?;
+        let column = &mut table.columns[index];
+        column.default = Some(format!("nextval('{sequence_name}')"));
+        column.not_null = true;
+        column.sequence = Some(catalog::OwnedSequence {
+            name: sequence_name,
+            identity: def.identity.is_some(),
+            always: def
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.always),
+        });
+    }
+
     if let Some((column, kind)) = partition_by {
         if table.column(&column).is_none() {
             return Err(Error::sql(
@@ -5264,6 +5356,7 @@ fn insert(
     rows: &[Vec<Expr>],
     on_conflict: Option<&OnConflict>,
     returning: &[SelectItem],
+    overriding: Option<Overriding>,
     params: &[Value],
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
@@ -5356,12 +5449,38 @@ fn insert(
             }
         } else {
             for (expression, index) in expressions.iter().zip(&targets) {
-                values[*index] = match expression {
-                    Expr::Default => match decode_default(&table, *index)? {
+                let identity = table.columns[*index]
+                    .sequence
+                    .as_ref()
+                    .filter(|sequence| sequence.identity);
+                if let Some(sequence) = identity {
+                    let explicit = !matches!(expression, Expr::Default);
+                    if sequence.always && explicit && overriding != Some(Overriding::System) {
+                        return Err(Error::sql(
+                            "428C9",
+                            format!(
+                                "cannot insert a non-DEFAULT value into column \"{}\"",
+                                table.columns[*index].name
+                            ),
+                        )
+                        .with_detail(format!(
+                            "Column \"{}\" is an identity column defined as GENERATED ALWAYS.",
+                            table.columns[*index].name
+                        ))
+                        .with_hint("Use OVERRIDING SYSTEM VALUE to override."));
+                    }
+                }
+                let use_default = matches!(expression, Expr::Default)
+                    || (identity.is_some_and(|sequence| !sequence.always)
+                        && overriding == Some(Overriding::User)
+                        && !matches!(expression, Expr::Default));
+                values[*index] = if use_default {
+                    match decode_default(&table, *index)? {
                         Some(default) => eval(&default, &env, ctx, params)?,
                         None => Value::Null,
-                    },
-                    other => eval(other, &env, ctx, params)?,
+                    }
+                } else {
+                    eval(expression, &env, ctx, params)?
                 };
             }
             for (index, _) in table.columns.iter().enumerate() {
@@ -5521,6 +5640,7 @@ fn insert(
                 &[literals],
                 None,
                 &[],
+                None,
                 params,
             )?;
             if !returning.is_empty() {
@@ -5607,7 +5727,7 @@ fn update(
     tx.lock(&table_lock_key(table_name), false)?;
 
     let mut seen = std::collections::HashSet::new();
-    for (name, _) in assignments {
+    for (name, expression) in assignments {
         if !seen.insert(name.clone()) {
             return Err(Error::sql(
                 "42601",
@@ -5620,6 +5740,20 @@ fn update(
                     "428C9",
                     format!("column \"{name}\" can only be updated to DEFAULT"),
                 ));
+            }
+            if column
+                .sequence
+                .as_ref()
+                .is_some_and(|sequence| sequence.identity && sequence.always)
+                && !matches!(expression, Expr::Default)
+            {
+                return Err(Error::sql(
+                    "428C9",
+                    format!("column \"{name}\" can only be updated to DEFAULT"),
+                )
+                .with_detail(format!(
+                    "Column \"{name}\" is an identity column defined as GENERATED ALWAYS."
+                )));
             }
         } else {
             return Err(Error::sql(
@@ -5680,7 +5814,14 @@ fn update(
         let mut values = row.clone();
         for (name, expression) in assignments {
             let (index, column) = table.column(name).expect("validated above");
-            values[index] = coerce_column(eval(expression, &env, ctx, params)?, column)?;
+            let value = match expression {
+                Expr::Default => match decode_default(&table, index)? {
+                    Some(default) => eval(&default, &env, ctx, params)?,
+                    None => Value::Null,
+                },
+                other => eval(other, &env, ctx, params)?,
+            };
+            values[index] = coerce_column(value, column)?;
         }
         let generated_columns = table_columns(&table);
         for (index, expression) in &generated {
@@ -8042,6 +8183,7 @@ fn merge(
             &[literals],
             None,
             &[],
+            None,
             params,
         )?;
         affected += inserted.affected;
@@ -8946,6 +9088,7 @@ fn add_column(
     }
 
     table.columns.push(catalog::Column {
+        sequence: None,
         name: def.name,
         ty: def.ty,
         not_null: def.not_null,
@@ -9523,6 +9666,13 @@ fn drop_table(
         .collect::<std::result::Result<_, _>>()?;
     for key in keys {
         tx.delete(&key)?;
+    }
+    if let Some(table) = catalog::get_table(tx.as_read(), name)? {
+        for column in &table.columns {
+            if let Some(sequence) = &column.sequence {
+                catalog::drop_sequence(tx, &sequence.name)?;
+            }
+        }
     }
     catalog::drop_table_triggers(tx, name)?;
     catalog::drop_table(tx, name)?;

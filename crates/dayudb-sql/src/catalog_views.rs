@@ -1427,8 +1427,12 @@ fn pg_attribute(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relatio
                 Value::Null,
                 boolean(column.not_null),
                 boolean(column.default.is_some()),
-                text(""),
-                text(""),
+                text(match &column.sequence {
+                    Some(sequence) if sequence.identity && sequence.always => "a",
+                    Some(sequence) if sequence.identity => "d",
+                    _ => "",
+                }),
+                text(if column.generated.is_some() { "s" } else { "" }),
                 boolean(false),
                 boolean(true),
                 integer(0),
@@ -1806,6 +1810,7 @@ fn information_schema_columns(rt: &dyn ReadTransaction, alias: Option<&str>) -> 
                 column.type_ref.as_deref().map(named_type_name),
                 column.not_null,
                 column.default.as_deref(),
+                column.sequence.as_ref(),
                 "YES",
             ));
         }
@@ -1820,6 +1825,7 @@ fn information_schema_columns(rt: &dyn ReadTransaction, alias: Option<&str>) -> 
                 -1,
                 None,
                 false,
+                None,
                 None,
                 "YES",
             ));
@@ -1843,6 +1849,7 @@ fn information_schema_column_row(
     named_type: Option<&str>,
     not_null: bool,
     default: Option<&str>,
+    sequence: Option<&catalog::OwnedSequence>,
     updatable: &str,
 ) -> Vec<Value> {
     let data_type = if named_type.is_some() {
@@ -1902,9 +1909,16 @@ fn information_schema_column_row(
         Value::Null,
         integer(position as i64),
         text("NO"),
-        text("NO"),
-        Value::Null,
-        Value::Null,
+        text(if sequence.is_some_and(|sequence| sequence.identity) {
+            "YES"
+        } else {
+            "NO"
+        }),
+        text(match sequence {
+            Some(sequence) if sequence.identity && sequence.always => "ALWAYS",
+            Some(sequence) if sequence.identity => "BY DEFAULT",
+            _ => "",
+        }),
         Value::Null,
         Value::Null,
         Value::Null,

@@ -163,6 +163,16 @@ impl ColumnType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedSequence {
+    /// 序列名（`<table>_<column>_seq`）。
+    pub name: String,
+    /// `GENERATED ... AS IDENTITY` 为 true，`SERIAL` 为 false。
+    pub identity: bool,
+    /// identity 是否为 `GENERATED ALWAYS`。
+    pub always: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     pub name: String,
     pub ty: ColumnType,
@@ -177,6 +187,8 @@ pub struct Column {
     pub declared_type: String,
     /// PostgreSQL `atttypmod`；无修饰符时为 `-1`。
     pub type_modifier: i32,
+    /// `SERIAL` / `GENERATED ... AS IDENTITY` 拥有的序列。
+    pub sequence: Option<OwnedSequence>,
 }
 
 impl Column {
@@ -192,6 +204,7 @@ impl Column {
             type_ref: None,
             declared_type: ty.default_declared_name().to_string(),
             type_modifier: ty.default_type_modifier(),
+            sequence: None,
         }
     }
 
@@ -1365,11 +1378,24 @@ fn encode_table(table: &Table) -> Vec<u8> {
         push_str(&mut payload, column.declared_name());
         payload.extend_from_slice(&(column.type_modifier as u32).to_be_bytes());
     }
-    encode_revisioned(TABLE_TYPE, 9, &payload)
+    let owned: Vec<(usize, &OwnedSequence)> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| column.sequence.as_ref().map(|sequence| (index, sequence)))
+        .collect();
+    payload.extend_from_slice(&(owned.len() as u16).to_be_bytes());
+    for (index, sequence) in owned {
+        payload.extend_from_slice(&(index as u16).to_be_bytes());
+        push_str(&mut payload, &sequence.name);
+        payload.push(u8::from(sequence.identity));
+        payload.push(u8::from(sequence.always));
+    }
+    encode_revisioned(TABLE_TYPE, 10, &payload)
 }
 
 fn decode_table(bytes: &[u8]) -> Result<Table> {
-    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 9)
+    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 10)
         .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let name = cursor.string()?;
@@ -1398,6 +1424,7 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
             type_ref: None,
             declared_type: ty.default_declared_name().to_string(),
             type_modifier: ty.default_type_modifier(),
+            sequence: None,
         });
     }
     let pk_count = cursor.u16()? as usize;
@@ -1551,6 +1578,23 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
             if let Some(column) = columns.get_mut(index) {
                 column.declared_type = name;
                 column.type_modifier = modifier;
+            }
+        }
+    }
+
+    if version >= 10 {
+        let count = cursor.u16()? as usize;
+        for _ in 0..count {
+            let index = cursor.u16()? as usize;
+            let name = cursor.string()?;
+            let identity = cursor.u8()? != 0;
+            let always = cursor.u8()? != 0;
+            if let Some(column) = columns.get_mut(index) {
+                column.sequence = Some(OwnedSequence {
+                    name,
+                    identity,
+                    always,
+                });
             }
         }
     }
@@ -2607,6 +2651,7 @@ mod tests {
                     type_ref: None,
                     declared_type: "bigint".into(),
                     type_modifier: -1,
+                    sequence: None,
                 },
                 Column {
                     name: "name".into(),
@@ -2617,6 +2662,7 @@ mod tests {
                     type_ref: None,
                     declared_type: "text".into(),
                     type_modifier: -1,
+                    sequence: None,
                 },
                 Column {
                     name: "amount".into(),
@@ -2630,6 +2676,7 @@ mod tests {
                     type_ref: None,
                     declared_type: "numeric".into(),
                     type_modifier: ((10i32 << 16) | 2) + 4,
+                    sequence: None,
                 },
             ],
             primary_key: vec!["id".into()],
