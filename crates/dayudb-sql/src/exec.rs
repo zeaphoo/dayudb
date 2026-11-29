@@ -2801,7 +2801,10 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value> {
             eval_arithmetic(op, &left, &right)
         }
         BinOp::Match | BinOp::NotMatch => eval_regex(op, &left, &right),
-        BinOp::Like | BinOp::NotLike => eval_like(op, &left, &right),
+        BinOp::Like | BinOp::NotLike | BinOp::ILike | BinOp::NotILike => {
+            eval_like(op, &left, &right)
+        }
+        BinOp::Concat => eval_concat(&left, &right),
         BinOp::Arrow | BinOp::DoubleArrow => eval_json_access(op, &left, &right),
         BinOp::Contains => eval_json_contains(&left, &right),
         BinOp::Exists => eval_json_exists(&left, &right),
@@ -2901,6 +2904,11 @@ fn eval_like(op: BinOp, left: &Value, right: &Value) -> Result<Value> {
     match (left, right) {
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         (Value::Text(text), Value::Text(pattern)) => {
+            let (text, pattern) = if matches!(op, BinOp::ILike | BinOp::NotILike) {
+                (text.to_lowercase(), pattern.to_lowercase())
+            } else {
+                (text.clone(), pattern.clone())
+            };
             let mut regex = String::from("^");
             let mut chars = pattern.chars();
             while let Some(ch) = chars.next() {
@@ -2918,12 +2926,9 @@ fn eval_like(op: BinOp, left: &Value, right: &Value) -> Result<Value> {
             regex.push('$');
             let regex = Regex::new(&regex)
                 .map_err(|error| Error::sql("2201B", format!("invalid LIKE pattern: {error}")))?;
-            let matched = regex.is_match(text);
-            Ok(Value::Boolean(if op == BinOp::NotLike {
-                !matched
-            } else {
-                matched
-            }))
+            let matched = regex.is_match(&text);
+            let negated = matches!(op, BinOp::NotLike | BinOp::NotILike);
+            Ok(Value::Boolean(if negated { !matched } else { matched }))
         }
         (left, right) => Err(Error::sql(
             "42804",
@@ -2931,6 +2936,21 @@ fn eval_like(op: BinOp, left: &Value, right: &Value) -> Result<Value> {
                 "LIKE requires TEXT, not {} and {}",
                 left.type_name(),
                 right.type_name()
+            ),
+        )),
+    }
+}
+
+fn eval_concat(left: &Value, right: &Value) -> Result<Value> {
+    match (left, right) {
+        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (Value::Text(a), Value::Text(b)) => Ok(Value::Text(format!("{a}{b}"))),
+        (a, b) => Err(Error::sql(
+            "42883",
+            format!(
+                "operator does not exist: {} || {}",
+                a.type_name(),
+                b.type_name()
             ),
         )),
     }
@@ -3424,8 +3444,11 @@ fn static_type(
             | BinOp::NotMatch
             | BinOp::Like
             | BinOp::NotLike
+            | BinOp::ILike
+            | BinOp::NotILike
             | BinOp::Contains
             | BinOp::Exists => Ok(ColumnType::Boolean),
+            BinOp::Concat => Ok(ColumnType::Text),
             BinOp::Arrow => Ok(ColumnType::Jsonb),
             BinOp::DoubleArrow => Ok(ColumnType::Text),
             _ => {

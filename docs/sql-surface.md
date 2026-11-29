@@ -80,11 +80,11 @@
 | `IS [NOT] NULL` | ✅ | |
 | `IN (list)` / `IN (subquery)` | ✅ | 两侧类型不匹配返回 `42804`，不静默返回空集 |
 | `= ANY (array)` / `<> ALL (array)` | ✅ | 三值逻辑；数组元素按文本数组或 `1 2` 形式解析 |
-| `BETWEEN` | ❌ `42601` | 会被当作新语句 |
-| `LIKE` / `NOT LIKE` | ✅ | |
-| `ILIKE` | ❌ `42601` | |
+| `BETWEEN` / `NOT BETWEEN` / `BETWEEN SYMMETRIC` | ✅ | 边界含等号 |
+| `LIKE` / `NOT LIKE` | ✅ | `ESCAPE` → `0A000` |
+| `ILIKE` / `NOT ILIKE` | ✅ | 大小写折叠后按 LIKE 匹配 |
 | `~` / `!~`（正则） | ✅ | |
-| `\|\|`（字符串拼接） | ❌ 词法错误 | |
+| `\|\|`（字符串拼接） | ✅ | NULL 传播；非文本 → `42883` |
 | `CASE`（简单/搜索） | ✅ | |
 | `CAST(x AS t)` / `x::t` | ✅ | |
 | `DEFAULT` | ◐ | 仅 `INSERT`/`UPDATE` 赋值位置 |
@@ -143,7 +143,7 @@
 
 ### 4.2 仍需注意
 
-- `unknown` 语义尚未覆盖函数参数与 `BETWEEN`：`some_date_col IN ('xxx')` 与比较位置已支持，
+- `unknown` 语义尚未覆盖函数参数：BETWEEN 已支持；`some_date_col IN ('xxx')` 与比较位置已支持，
   但 `f('2020-01-01')` 这类参数仍按 `TEXT` 传。
 - 未支持的构造一律按第 1、3 节报错；发现新问题时的验收标准是「报错，而不是近似结果」。
 

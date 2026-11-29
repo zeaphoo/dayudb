@@ -162,7 +162,7 @@
   - spec：`relational-queries`、`sql-core`
   - DoD：ORM/报表常见 `WITH` 查询可执行；递归明确报错
 
-- [ ] 2.4 `BETWEEN` / `ILIKE` / `||`（`between-ilike-concat`）
+- [x] 2.4 `BETWEEN`、`ILIKE`、`||`（`between-ilike-concat` → `2026-12-02-between-ilike-concat`，已归档）
   - 依赖：无
   - 范围：`BETWEEN [SYMMETRIC]`/`NOT BETWEEN`（等价改写，边界含等号）；
     `ILIKE`/`NOT ILIKE`（大小写折叠规则明确：ASCII 折叠，非 ASCII 行为写入文档）；

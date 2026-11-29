@@ -181,6 +181,9 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 这两份文件由实测产生，改动 SQL 能力时**必须同步更新**，否则视为文档缺陷。
 
+`BETWEEN`/`NOT BETWEEN`/`BETWEEN SYMMETRIC`、`ILIKE`/`NOT ILIKE`、`||` 已支持；
+`LIKE ... ESCAPE` 返回 `0A000`。
+
 非递归 CTE（`WITH ... AS`）同样已支持：改写成派生表，**每次引用重新执行**（PG12+ 内联语义），
 `WITH RECURSIVE` 与 `AS MATERIALIZED` 返回 `0A000`。
 

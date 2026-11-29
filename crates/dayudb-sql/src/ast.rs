@@ -598,4 +598,7 @@ pub enum BinOp {
     Exists,
     Like,
     NotLike,
+    ILike,
+    NotILike,
+    Concat,
 }

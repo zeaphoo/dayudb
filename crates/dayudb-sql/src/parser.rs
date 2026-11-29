@@ -3003,11 +3003,25 @@ impl Parser<'_> {
             self.expect_word("null")?;
             return Ok(Expr::IsNull(Box::new(left), negated));
         }
+        if self.eat_word("between") {
+            return self.parse_between(left, false);
+        }
         if self.eat_word("not") {
+            if self.eat_word("between") {
+                return self.parse_between(left, true);
+            }
             if self.eat_word("like") {
-                let right = self.parse_additive()?;
+                let right = self.parse_like_pattern()?;
                 return Ok(Expr::Binary(
                     BinOp::NotLike,
+                    Box::new(left),
+                    Box::new(right),
+                ));
+            }
+            if self.eat_word("ilike") {
+                let right = self.parse_like_pattern()?;
+                return Ok(Expr::Binary(
+                    BinOp::NotILike,
                     Box::new(left),
                     Box::new(right),
                 ));
@@ -3038,8 +3052,12 @@ impl Parser<'_> {
             });
         }
         if self.eat_word("like") {
-            let right = self.parse_additive()?;
+            let right = self.parse_like_pattern()?;
             return Ok(Expr::Binary(BinOp::Like, Box::new(left), Box::new(right)));
+        }
+        if self.eat_word("ilike") {
+            let right = self.parse_like_pattern()?;
+            return Ok(Expr::Binary(BinOp::ILike, Box::new(left), Box::new(right)));
         }
         let negated = if self.eat_word("in") {
             false
@@ -3068,6 +3086,63 @@ impl Parser<'_> {
             expr: Box::new(left),
             list,
             negated,
+        })
+    }
+
+    fn parse_like_pattern(&mut self) -> Result<Expr> {
+        let pattern = self.parse_additive()?;
+        if self.eat_word("escape") {
+            return Err(Error::at(
+                "0A000",
+                "LIKE ... ESCAPE is not supported",
+                self.pos(),
+            ));
+        }
+        Ok(pattern)
+    }
+
+    fn parse_between(&mut self, left: Expr, negated: bool) -> Result<Expr> {
+        let symmetric = self.eat_word("symmetric");
+        let low = self.parse_additive()?;
+        self.expect_word("and")?;
+        let high = self.parse_additive()?;
+        let (low, high) = if symmetric {
+            let least = Expr::Func {
+                name: "least".into(),
+                args: vec![low.clone(), high.clone()],
+                star: false,
+                order_by: Vec::new(),
+            };
+            let greatest = Expr::Func {
+                name: "greatest".into(),
+                args: vec![low, high],
+                star: false,
+                order_by: Vec::new(),
+            };
+            (least, greatest)
+        } else {
+            (low, high)
+        };
+        Ok(if negated {
+            Expr::Binary(
+                BinOp::Or,
+                Box::new(Expr::Binary(
+                    BinOp::Lt,
+                    Box::new(left.clone()),
+                    Box::new(low),
+                )),
+                Box::new(Expr::Binary(BinOp::Gt, Box::new(left), Box::new(high))),
+            )
+        } else {
+            Expr::Binary(
+                BinOp::And,
+                Box::new(Expr::Binary(
+                    BinOp::Ge,
+                    Box::new(left.clone()),
+                    Box::new(low),
+                )),
+                Box::new(Expr::Binary(BinOp::Le, Box::new(left), Box::new(high))),
+            )
         })
     }
 
@@ -3143,7 +3218,9 @@ impl Parser<'_> {
                 left = Expr::Binary(op, Box::new(left), Box::new(right));
                 continue;
             }
-            let op = if self.eat_symbol("+") {
+            let op = if self.eat_symbol("||") {
+                Some(BinOp::Concat)
+            } else if self.eat_symbol("+") {
                 Some(BinOp::Add)
             } else if self.eat_symbol("-") {
                 Some(BinOp::Sub)
