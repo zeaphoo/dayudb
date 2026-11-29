@@ -115,9 +115,10 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
   里的错误列只在 `Execute` 时报错（PG 在 Parse 阶段报）。
 - 参数类型推断只覆盖比较、赋值、`CAST`、`IN` 列表；推断不出的参数（例如仅出现在函数参数里）
   回落为 `text`，此时 `Bind` 仍走文本启发式。
-- `RowDescription` 的类型 OID 仍按**规范类型**返回：`SELECT int4col` 报 `int8`（20）而不是 `int4`
-  （23）。值本身正确，驱动可能映射成更宽的类型。
-- 声明类型不改变语义：`VARCHAR(n)` 不截断、`CHAR(n)` 不补空格、`SMALLINT` 不做 16 位范围检查。
+- `RowDescription` 按声明类型上报 OID/typlen/typmod（`int4`→23、`VARCHAR(n)`→1043+n+4、
+  `NUMERIC(p,s)`→1700），与 `pg_attribute`/`format_type` 同源；二进制格式与 OID 对齐。
+  没有声明类型的表达式仍按规范类型上报（`SELECT 1` 报 `int8`/20，PG 报 `int4`/23）。
+- 声明类型会执行约束（见 8.7）；`CHAR(n)` 不补空格是已知偏离。
 
 | 项 | 现状 | PostgreSQL |
 | --- | --- | --- |

@@ -22,7 +22,7 @@ use crate::ast::{
     SelectItem, SetOp, Statement, UnOp, UniqueDef,
 };
 use crate::value::{add_interval, coerce_numeric, parse_interval};
-use crate::{ColumnInfo, Error, QueryResult, Result, Value};
+use crate::{ColumnInfo, DeclaredColumn, Error, QueryResult, Result, Value};
 
 const ROW_TYPE: u8 = 2;
 
@@ -66,6 +66,7 @@ pub(crate) struct ColumnMeta {
     pub qualifier: Option<String>,
     pub name: String,
     pub ty: ColumnType,
+    pub declared: crate::DeclaredColumn,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -320,6 +321,7 @@ fn execute_values(
             qualifier: None,
             name: format!("column{}", index + 1),
             ty,
+            declared: DeclaredColumn::default(),
         });
     }
     Ok(Relation {
@@ -508,6 +510,7 @@ fn execute_select(
                         qualifier: None,
                         name,
                         ty: static_type(expr, &from.columns, params, Some(rt))?,
+                        declared: DeclaredColumn::default(),
                     });
                 }
             }
@@ -922,10 +925,28 @@ fn output_meta(
                 Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
                 _ => "?column?".into(),
             });
+            let declared = match expr {
+                // 直接投影列：继承声明类型（含 `t.*` 之外的 `SELECT t.c`）。
+                Expr::Column(reference) => {
+                    let column_name = reference.rsplit('.').next().unwrap_or(reference);
+                    columns
+                        .iter()
+                        .find(|column| column.name == column_name)
+                        .map(|column| column.declared.clone())
+                        .unwrap_or_default()
+                }
+                // 显式 CAST：用 CAST 目标类型（`CAST(x AS VARCHAR(5))` 报 1043）。
+                Expr::Cast(_, target) => DeclaredColumn {
+                    name: Some(target.declared.clone()),
+                    modifier: target.modifier,
+                },
+                _ => DeclaredColumn::default(),
+            };
             Ok(ColumnMeta {
                 qualifier: None,
                 name,
                 ty: static_type(expr, columns, params, tx)?,
+                declared,
             })
         }
     }
@@ -3351,6 +3372,7 @@ fn build_from(
                 qualifier: Some(alias.clone()),
                 name: "value".into(),
                 ty: ColumnType::Text,
+                declared: DeclaredColumn::default(),
             }],
             rows: Vec::new(),
             keys: Vec::new(),
@@ -3420,6 +3442,7 @@ fn load_relation(
                 qualifier: qualifier.clone(),
                 name: column.name.clone(),
                 ty: column.ty,
+                declared: DeclaredColumn::default(),
             })
             .collect::<Vec<_>>();
         let mut rows = Vec::new();
@@ -3555,6 +3578,7 @@ pub(crate) fn describe_statement(
                         qualifier: None,
                         name: column.name,
                         ty: column.ty,
+                        declared: DeclaredColumn::default(),
                     })
                     .collect(),
             ))
@@ -3588,6 +3612,7 @@ fn plan_query_columns(
                         qualifier: None,
                         name: "?column?".into(),
                         ty: static_type(expr, &[], params, Some(rt))?,
+                        declared: DeclaredColumn::default(),
                     })
                 })
                 .collect()
@@ -3634,6 +3659,7 @@ fn from_columns(
             qualifier: Some(alias.clone()),
             name: "value".into(),
             ty: ColumnType::Text,
+            declared: DeclaredColumn::default(),
         }]),
         FromItem::Join {
             left, right, using, ..
@@ -3670,6 +3696,7 @@ fn relation_columns(
                 qualifier: qualifier.clone(),
                 name: column.name.clone(),
                 ty: column.ty,
+                declared: DeclaredColumn::from_catalog(column),
             })
             .collect());
     }
@@ -3733,6 +3760,7 @@ fn pg_tables_columns(qualifier: &str) -> Vec<ColumnMeta> {
         qualifier: qualifier.clone(),
         name: name.into(),
         ty,
+        declared: DeclaredColumn::default(),
     })
     .collect()
 }
@@ -3745,6 +3773,7 @@ fn table_column_meta(table: &Table, qualifier: Option<String>) -> Vec<ColumnMeta
             qualifier: qualifier.clone(),
             name: column.name.clone(),
             ty: column.ty,
+            declared: DeclaredColumn::from_catalog(column),
         })
         .collect()
 }
@@ -4828,6 +4857,7 @@ fn table_columns(table: &Table) -> Vec<ColumnMeta> {
             qualifier: None,
             name: column.name.clone(),
             ty: column.ty,
+            declared: DeclaredColumn::default(),
         })
         .collect()
 }
@@ -4865,6 +4895,7 @@ fn evaluate_checks(
                     qualifier: None,
                     name: column.name.clone(),
                     ty: column.ty,
+                    declared: DeclaredColumn::default(),
                 })
                 .collect::<Vec<_>>(),
             row: values,
@@ -5351,6 +5382,7 @@ fn insert(
                             qualifier: Some(table.name.clone()),
                             name: column.name.clone(),
                             ty: column.ty,
+                            declared: DeclaredColumn::default(),
                         })
                         .collect();
                     let mut env_row = existing_row.clone();
@@ -5359,6 +5391,7 @@ fn insert(
                             qualifier: Some("excluded".into()),
                             name: column.name.clone(),
                             ty: column.ty,
+                            declared: DeclaredColumn::default(),
                         });
                         let index = table.column(&column.name).expect("column exists").0;
                         env_row.push(values[index].clone());
@@ -5586,6 +5619,7 @@ fn update(
                 qualifier: None,
                 name: column.name.clone(),
                 ty: column.ty,
+                declared: DeclaredColumn::default(),
             })
             .collect::<Vec<_>>();
         let env = Env {
@@ -5736,6 +5770,7 @@ fn delete(
                 qualifier: None,
                 name: column.name.clone(),
                 ty: column.ty,
+                declared: DeclaredColumn::default(),
             })
             .collect::<Vec<_>>();
         let env = Env {
@@ -5815,6 +5850,7 @@ fn returning_columns(
                     result.push(ColumnInfo {
                         name: column.name.clone(),
                         ty: column.ty,
+                        declared: DeclaredColumn::default(),
                     });
                 }
             }
@@ -5826,6 +5862,7 @@ fn returning_columns(
                 result.push(ColumnInfo {
                     name,
                     ty: static_type(expression, &columns, params, tx)?,
+                    declared: DeclaredColumn::default(),
                 });
             }
         }
@@ -6695,6 +6732,7 @@ fn materialized_rows(
         .map(|column| ColumnInfo {
             name: column.name.clone(),
             ty: column.ty,
+            declared: DeclaredColumn::default(),
         })
         .collect();
     Ok((columns, relation.rows))
@@ -7200,6 +7238,7 @@ impl PlRuntime<'_> {
                 qualifier: None,
                 name: name.clone(),
                 ty: *ty,
+                declared: DeclaredColumn::default(),
             })
             .collect();
         if let Some(table_columns) = self.table_columns {
@@ -7215,6 +7254,7 @@ impl PlRuntime<'_> {
                         qualifier: Some(qualifier.to_string()),
                         name: column.name.clone(),
                         ty: column.ty,
+                        declared: DeclaredColumn::default(),
                     });
                 }
             }
@@ -7401,6 +7441,7 @@ fn call_user_function(
                 qualifier: None,
                 name: name.clone(),
                 ty: *ty,
+                declared: DeclaredColumn::default(),
             })
             .collect();
         let env = Env {
@@ -7580,6 +7621,7 @@ fn fire_triggers(
                         qualifier: Some("new".into()),
                         name: column.name.clone(),
                         ty: column.ty,
+                        declared: DeclaredColumn::default(),
                     });
                 }
                 row.extend(values.to_vec());
@@ -7590,6 +7632,7 @@ fn fire_triggers(
                         qualifier: Some("old".into()),
                         name: column.name.clone(),
                         ty: column.ty,
+                        declared: DeclaredColumn::default(),
                     });
                 }
                 row.extend(values.to_vec());
@@ -7857,6 +7900,7 @@ fn merge(
             qualifier: Some(qualifier.clone()),
             name: column.name.clone(),
             ty: column.ty,
+            declared: DeclaredColumn::default(),
         })
         .collect();
     let source_relation = build_from(tx.as_read(), ctx, source, params, None)?;
@@ -9120,6 +9164,7 @@ fn add_check_constraint(
             qualifier: None,
             name: column.name.clone(),
             ty: column.ty,
+            declared: DeclaredColumn::default(),
         })
         .collect();
     for (_, values) in scan_rows(tx.as_read(), &table)? {
@@ -9445,6 +9490,7 @@ pub(crate) fn explain(
         columns: vec![ColumnInfo {
             name: "QUERY PLAN".into(),
             ty: ColumnType::Text,
+            declared: DeclaredColumn::default(),
         }],
         rows: lines
             .into_iter()
@@ -10009,6 +10055,7 @@ fn scan_table_index(
             qualifier: Some(alias.to_string()),
             name: column.name.clone(),
             ty: column.ty,
+            declared: DeclaredColumn::default(),
         })
         .collect::<Vec<_>>();
     let policy = row_policy(rt, ctx, table, PolicyCommand::Select, false)?;

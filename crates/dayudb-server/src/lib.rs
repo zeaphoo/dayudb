@@ -1012,9 +1012,9 @@ fn parse_binary_parameter(bytes: &[u8], oid: u32) -> Result<Value, ProtocolError
         21 if bytes.len() == 2 => Ok(Value::BigInt(i16::from_be_bytes(
             bytes.try_into().expect("length checked"),
         ) as i64)),
-        23 if bytes.len() == 4 => Ok(Value::BigInt(i32::from_be_bytes(
-            bytes.try_into().expect("length checked"),
-        ) as i64)),
+        23 | 26 | 24 | 2205 | 2206 | 4089 | 4096 if bytes.len() == 4 => Ok(Value::BigInt(
+            i32::from_be_bytes(bytes.try_into().expect("length checked")) as i64,
+        )),
         18 | 19 | 25 | 1042 | 1043 => std::str::from_utf8(bytes)
             .map(|text| Value::Text(text.to_string()))
             .map_err(|_| ProtocolError::new("22021", "invalid UTF-8 parameter")),
@@ -1851,9 +1851,9 @@ fn write_row_description(
         payload.push(0);
         payload.extend_from_slice(&0u32.to_be_bytes());
         payload.extend_from_slice(&0i16.to_be_bytes());
-        payload.extend_from_slice(&type_oid(column.ty).to_be_bytes());
-        payload.extend_from_slice(&type_size(column.ty).to_be_bytes());
-        payload.extend_from_slice(&type_modifier(column.ty).to_be_bytes());
+        payload.extend_from_slice(&column_oid(column).to_be_bytes());
+        payload.extend_from_slice(&column_size(column).to_be_bytes());
+        payload.extend_from_slice(&column_modifier(column).to_be_bytes());
         payload.extend_from_slice(&format_code(formats, index).to_be_bytes());
     }
     writer.message(b'T', &payload)
@@ -1873,7 +1873,7 @@ fn write_data_row(
             continue;
         }
         let bytes = if format_code(formats, index) == 1 {
-            encode_binary(value, columns[index].ty)?
+            encode_binary(value, columns[index].ty, column_oid(&columns[index]))?
         } else {
             value.format().into_bytes()
         };
@@ -1889,6 +1889,28 @@ fn write_parameter_description(writer: &WireWriter, oids: &[u32]) -> io::Result<
         payload.extend_from_slice(&oid.to_be_bytes());
     }
     writer.message(b't', &payload)
+}
+
+fn column_oid(column: &ColumnInfo) -> u32 {
+    match &column.declared.name {
+        Some(name) => dayudb::declared_oid(name, column.ty),
+        None => type_oid(column.ty),
+    }
+}
+
+fn column_size(column: &ColumnInfo) -> i16 {
+    match &column.declared.name {
+        Some(name) => dayudb::declared_size(name, column.ty),
+        None => type_size(column.ty),
+    }
+}
+
+fn column_modifier(column: &ColumnInfo) -> i32 {
+    if column.declared.is_declared() {
+        column.declared.modifier
+    } else {
+        type_modifier(column.ty)
+    }
 }
 
 fn type_oid(ty: ColumnType) -> u32 {
@@ -1936,6 +1958,13 @@ fn type_modifier(ty: ColumnType) -> i32 {
     }
 }
 
+fn binary_i64(value: &Value) -> i64 {
+    match value {
+        Value::BigInt(number) => *number,
+        other => parse_i64(&other.format()),
+    }
+}
+
 fn command_tag(sql: &str, result: &QueryResult) -> String {
     let mut words = sql.split_whitespace().map(str::to_ascii_uppercase);
     let keyword = words.next().unwrap_or_default();
@@ -1976,14 +2005,40 @@ fn command_tag(sql: &str, result: &QueryResult) -> String {
     }
 }
 
-fn encode_binary(value: &Value, ty: ColumnType) -> io::Result<Vec<u8>> {
+fn encode_binary(value: &Value, ty: ColumnType, oid: u32) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
+    // 声明类型优先：int2/int4/float4/oid 家族的线格式与规范类型不同。
+    match oid {
+        21 => {
+            let number = binary_i64(value);
+            let narrowed = i16::try_from(number).unwrap_or(0);
+            bytes.extend_from_slice(&narrowed.to_be_bytes());
+            return Ok(bytes);
+        }
+        23 | 26 | 24 | 2205 | 2206 | 4089 | 4096 => {
+            let number = binary_i64(value);
+            let narrowed = i32::try_from(number).unwrap_or(0);
+            bytes.extend_from_slice(&narrowed.to_be_bytes());
+            return Ok(bytes);
+        }
+        700 => {
+            let number = match value {
+                Value::Double(number) => *number,
+                Value::BigInt(number) => *number as f64,
+                other => other.format().parse::<f64>().unwrap_or(0.0),
+            };
+            bytes.extend_from_slice(&(number as f32).to_bits().to_be_bytes());
+            return Ok(bytes);
+        }
+        1042 | 1043 => {
+            bytes.extend_from_slice(value.format().as_bytes());
+            return Ok(bytes);
+        }
+        _ => {}
+    }
     match ty {
         ColumnType::BigInt => {
-            let number = match value {
-                Value::BigInt(number) => *number,
-                other => parse_i64(&other.format()),
-            };
+            let number = binary_i64(value);
             bytes.extend_from_slice(&number.to_be_bytes());
         }
         ColumnType::Double => {

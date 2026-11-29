@@ -7,7 +7,7 @@ use dayudb_catalog::{self as catalog, ArrayKind, ColumnType};
 use dayudb_storage::ReadTransaction;
 
 use crate::exec::{ColumnMeta, Relation};
-use crate::{Result, Value};
+use crate::{DeclaredColumn, Result, Value};
 
 pub(crate) const MAIN_NAMESPACE: i64 = 2200;
 pub(crate) const PG_CATALOG_NAMESPACE: i64 = 11;
@@ -197,6 +197,7 @@ fn relation_with(
                 qualifier: qualifier.clone(),
                 name: (*column).to_string(),
                 ty: *ty,
+                declared: DeclaredColumn::default(),
             })
             .collect(),
         rows,

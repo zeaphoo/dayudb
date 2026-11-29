@@ -40,8 +40,10 @@ dayudb 只有 **13 种规范类型**（canonical type）参与存储与计算。
 运行期还有一个**不可存储**的数组类型 `Array(ArrayKind)`（`text[]`/`int8[]`/`bool[]`，
 OID 1009/1016/1000），由 `array[...]` 与 `array_agg` 产生，只用于表达式与线协议文本格式。
 
-**注意**：`RowDescription` 里的类型 OID 仍按**规范类型**返回（`SELECT i4col` 报 `20`），
-只有目录视图与 `format_type` 使用声明类型。驱动拿到的值是正确的，但可能映射成 `i64` 而非 `i32`。
+**注意**：`RowDescription` 按**声明类型**上报 OID、typlen 与 typmod（`SELECT i4col` 报 `23`，
+`VARCHAR(5)` 报 `1043` + typmod `9`），与目录视图、`format_type` 同源。
+表达式结果没有声明类型，仍按规范类型上报（整数表达式为 `int8`/`20`，与 PG 的 `int4` 不同）。
+二进制结果格式与 OID 对齐：`int2` 2 字节、`int4`/`oid` 家族 4 字节、`float4` 4 字节。
 
 ## 3. DDL 类型名折叠表
 
@@ -133,7 +135,7 @@ OID 1009/1016/1000），由 `array[...]` 与 `array_agg` 产生，只用于表�
 | `format_type(oid, typmod)` | 渲染 `character varying(20)`、`numeric(10,2)`、`timestamp(3) without time zone` |
 | `information_schema.columns` | `data_type`、`character_maximum_length`、`numeric_precision/scale`、`udt_name` |
 
-`RowDescription` 仍报规范类型 OID（见第 2 节说明）。
+`RowDescription` 与上述目录视图使用同一份声明类型（见第 2 节说明）。
 
 ## 8. 相关测试
 

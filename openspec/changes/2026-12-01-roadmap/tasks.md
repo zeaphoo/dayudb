@@ -58,7 +58,7 @@
   - spec：`sql-core`、`catalog-compat`
   - DoD：声明了长度/精度的列不再接受越界值；文档与测试口径一致
 
-- [ ] 1.4 `RowDescription` 使用声明类型（`row-description-oids`）
+- [x] 1.4 `RowDescription` 使用声明类型 OID（`row-description-oids` → `2026-12-02-row-description-oids`，已归档）
   - 依赖：1.3（同一条声明类型/typmod 链路）
   - 范围：`RowDescription`/`ParameterDescription` 按 `declared_type` + `type_modifier` 上报
     OID 与 typmod（`int4` 报 `23`、`varchar(5)` 报 `1043`/typmod、`numeric(10,2)` 报 `1700`）；

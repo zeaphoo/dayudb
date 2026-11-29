@@ -21,6 +21,18 @@ use dayudb_catalog::{ColumnType, Error as CatalogError};
 use dayudb_storage::{Engine, Error as StorageError, WriteTransaction};
 
 pub use audit::{AuditEvent, AuditMode, AuditVerification};
+
+/// 声明类型名（`int4`/`varchar`…）到 PostgreSQL OID 的映射，供线协议使用。
+#[must_use]
+pub fn declared_oid(name: &str, canonical: ColumnType) -> u32 {
+    u32::try_from(catalog_views::declared_oid(name, canonical)).unwrap_or(0)
+}
+
+/// 声明类型名的 `pg_type.typlen`。
+#[must_use]
+pub fn declared_size(name: &str, canonical: ColumnType) -> i16 {
+    i16::try_from(catalog_views::declared_size(name, canonical)).unwrap_or(-1)
+}
 pub use txn::LockManager;
 pub use value::Value;
 
@@ -113,10 +125,35 @@ fn storage_sqlstate(error: &StorageError) -> &'static str {
     }
 }
 
+/// 列的 PostgreSQL 声明类型名与 typmod；`name = None` 表示按规范类型上报。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredColumn {
+    pub name: Option<String>,
+    pub modifier: i32,
+}
+
+impl DeclaredColumn {
+    /// 从 Catalog 列元数据构造；`declared_type` 为 `int4` / `varchar` 等。
+    #[must_use]
+    pub fn from_catalog(column: &dayudb_catalog::Column) -> Self {
+        Self {
+            name: Some(column.declared_type.clone()),
+            modifier: column.type_modifier,
+        }
+    }
+
+    #[must_use]
+    pub fn is_declared(&self) -> bool {
+        self.name.is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
     pub name: String,
     pub ty: ColumnType,
+    /// 来自表列时携带声明类型；表达式结果为 `None`。
+    pub declared: DeclaredColumn,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -376,6 +413,7 @@ impl Session {
                 .map(|column| ColumnInfo {
                     name: column.name,
                     ty: column.ty,
+                    declared: column.declared,
                 })
                 .collect()
         }))
@@ -417,6 +455,7 @@ impl Session {
                 .map(|column| ColumnInfo {
                     name: column.name,
                     ty: column.ty,
+                    declared: column.declared,
                 })
                 .collect(),
             rows: streamed.rows,
@@ -830,10 +869,12 @@ impl Session {
                         ColumnInfo {
                             name: "name".into(),
                             ty: dayudb_catalog::ColumnType::Text,
+                            declared: DeclaredColumn::default(),
                         },
                         ColumnInfo {
                             name: "setting".into(),
                             ty: dayudb_catalog::ColumnType::Text,
+                            declared: DeclaredColumn::default(),
                         },
                     ];
                     let mut merged: BTreeMap<String, String> = self
@@ -867,6 +908,7 @@ impl Session {
                     columns: vec![ColumnInfo {
                         name,
                         ty: dayudb_catalog::ColumnType::Text,
+                        declared: DeclaredColumn::default(),
                     }],
                     rows: vec![vec![Value::Text(value)]],
                     affected: 0,
@@ -1056,6 +1098,7 @@ fn to_result(relation: exec::Relation) -> QueryResult {
             .map(|column| ColumnInfo {
                 name: column.name,
                 ty: column.ty,
+                declared: column.declared,
             })
             .collect(),
         rows: relation.rows,

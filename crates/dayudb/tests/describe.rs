@@ -107,3 +107,26 @@ fn describe_does_not_execute() {
     let result = session.query("SELECT nextval('s')", &[]).unwrap();
     assert_eq!(result.rows[0][0], Value::BigInt(1));
 }
+
+#[test]
+fn describe_carries_declared_types() {
+    let mut session = session();
+    session
+        .execute(
+            "CREATE TABLE typed (id BIGINT PRIMARY KEY, s SMALLINT, v VARCHAR(5), n NUMERIC(10,2))",
+            &[],
+        )
+        .unwrap();
+    let columns = session
+        .describe("SELECT s, v, n, CAST(id AS VARCHAR(3)) FROM typed", &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(columns[0].declared.name.as_deref(), Some("int2"));
+    assert_eq!(columns[0].declared.modifier, -1);
+    assert_eq!(columns[1].declared.name.as_deref(), Some("varchar"));
+    assert_eq!(columns[1].declared.modifier, 9);
+    assert_eq!(columns[2].declared.name.as_deref(), Some("numeric"));
+    assert_eq!(columns[2].declared.modifier, 655_366);
+    assert_eq!(columns[3].declared.name.as_deref(), Some("varchar"));
+    assert_eq!(columns[3].declared.modifier, 7);
+}

@@ -1072,3 +1072,122 @@ fn unknown_schema_is_reported_instead_of_falling_back() {
     assert_eq!(error_field(&error.1, b'C'), "3F000");
     assert!(error_field(&error.1, b'M').contains("other"));
 }
+
+fn parse_row_fields(payload: &[u8]) -> Vec<(String, u32, i16, i32, i16)> {
+    let count = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+    let mut cursor = 2;
+    let mut fields = Vec::new();
+    for _ in 0..count {
+        let start = cursor;
+        while payload[cursor] != 0 {
+            cursor += 1;
+        }
+        let name = String::from_utf8(payload[start..cursor].to_vec()).unwrap();
+        cursor += 1;
+        cursor += 4; // table oid
+        cursor += 2; // attnum
+        let oid = u32::from_be_bytes(payload[cursor..cursor + 4].try_into().unwrap());
+        cursor += 4;
+        let size = i16::from_be_bytes(payload[cursor..cursor + 2].try_into().unwrap());
+        cursor += 2;
+        let modifier = i32::from_be_bytes(payload[cursor..cursor + 4].try_into().unwrap());
+        cursor += 4;
+        cursor += 2; // format
+        fields.push((name, oid, size, modifier, 0));
+    }
+    fields
+}
+
+#[test]
+fn row_description_uses_declared_types() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE typed (id BIGINT PRIMARY KEY, s SMALLINT, i INTEGER, b BIGINT, \
+         v VARCHAR(5), c CHAR(3), n NUMERIC(10,2), r REAL)",
+    );
+    read_until_ready(&mut stream);
+
+    send_query(&mut stream, "SELECT s, i, b, v, c, n, r FROM typed");
+    let messages = read_until_ready(&mut stream);
+    let description = messages
+        .iter()
+        .find(|(kind, _)| *kind == b'T')
+        .expect("expected RowDescription");
+    let fields = parse_row_fields(&description.1);
+    let expected = [
+        ("s", 21, 2, -1),
+        ("i", 23, 4, -1),
+        ("b", 20, 8, -1),
+        ("v", 1043, -1, 9),
+        ("c", 1042, -1, 7),
+        ("n", 1700, -1, 655_366),
+        ("r", 700, 4, -1),
+    ];
+    assert_eq!(fields.len(), expected.len());
+    for (field, (name, oid, size, modifier)) in fields.iter().zip(expected) {
+        assert_eq!(field.0, name);
+        assert_eq!(field.1, oid, "oid for {name}");
+        assert_eq!(field.2, size, "size for {name}");
+        assert_eq!(field.3, modifier, "typmod for {name}");
+    }
+
+    send_query(&mut stream, "SELECT 1");
+    let messages = read_until_ready(&mut stream);
+    let description = messages.iter().find(|(kind, _)| *kind == b'T').unwrap();
+    assert_eq!(parse_row_fields(&description.1)[0].1, 20);
+}
+
+#[test]
+fn binary_int4_uses_four_bytes() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE typed (id BIGINT PRIMARY KEY, i INTEGER); INSERT INTO typed VALUES (1, 42)",
+    );
+    read_until_ready(&mut stream);
+
+    send_parse(&mut stream, "", "SELECT i FROM typed", &[]);
+    expect_kind(&mut stream, b'1');
+    send_bind(&mut stream, "", "", &[], &[], &[1]);
+    expect_kind(&mut stream, b'2');
+    send_describe(&mut stream, b'P', "");
+    expect_kind(&mut stream, b'T');
+    send_execute(&mut stream, "", 0);
+    let data = expect_kind(&mut stream, b'D');
+    let length = i32::from_be_bytes(data[2..6].try_into().unwrap());
+    assert_eq!(length, 4);
+    assert_eq!(i32::from_be_bytes(data[6..10].try_into().unwrap()), 42);
+    expect_kind(&mut stream, b'C');
+    send_sync(&mut stream);
+    expect_kind(&mut stream, b'Z');
+}
+
+#[test]
+fn describe_reports_declared_types_without_executing() {
+    let (_dir, address) = start_server();
+    let mut stream = TcpStream::connect(address).unwrap();
+    startup(&mut stream);
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE typed (id BIGINT PRIMARY KEY, i INTEGER)",
+    );
+    read_until_ready(&mut stream);
+
+    send_parse(&mut stream, "", "SELECT i FROM typed", &[]);
+    expect_kind(&mut stream, b'1');
+    send_describe(&mut stream, b'S', "");
+    expect_kind(&mut stream, b't');
+    let fields = parse_row_fields(&expect_kind(&mut stream, b'T'));
+    assert_eq!(fields[0].1, 23);
+    assert_eq!(fields[0].2, 4);
+    send_sync(&mut stream);
+    expect_kind(&mut stream, b'Z');
+}

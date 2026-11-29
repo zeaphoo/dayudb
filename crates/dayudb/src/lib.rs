@@ -31,8 +31,8 @@ pub use dayudb_sql::value::{
     parse_bytea, parse_date, parse_interval, parse_numeric, parse_time, parse_timestamp, parse_uuid,
 };
 pub use dayudb_sql::{
-    AuditEvent, AuditMode, AuditVerification, ColumnInfo, Error, LockManager, QueryResult, Session,
-    StreamBatch, Value,
+    declared_oid, declared_size, AuditEvent, AuditMode, AuditVerification, ColumnInfo,
+    DeclaredColumn, Error, LockManager, QueryResult, Session, StreamBatch, Value,
 };
 
 /// 打开数据库时的错误。
