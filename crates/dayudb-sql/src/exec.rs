@@ -92,6 +92,8 @@ pub struct ExecContext {
     pub(crate) ctes: Vec<(String, crate::ast::Cte)>,
     /// 正在执行的 CTE（检测自引用）。
     active_ctes: Vec<String>,
+    /// 查询/函数递归深度；防止无限递归把进程栈打爆。
+    query_depth: usize,
 }
 
 impl ExecContext {
@@ -106,6 +108,7 @@ impl ExecContext {
             scanned_rows: 0,
             ctes: Vec::new(),
             active_ctes: Vec::new(),
+            query_depth: 0,
         }
     }
 
@@ -247,6 +250,22 @@ pub(crate) fn execute_query(
 }
 
 fn execute_query_inner(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    query: &Query,
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<Relation> {
+    if ctx.query_depth >= 64 {
+        return Err(Error::sql("54001", "stack depth limit exceeded"));
+    }
+    ctx.query_depth += 1;
+    let result = execute_query_scoped(rt, ctx, query, params, outer);
+    ctx.query_depth -= 1;
+    result
+}
+
+fn execute_query_scoped(
     rt: &dyn ReadTransaction,
     ctx: &mut ExecContext,
     query: &Query,
@@ -2775,7 +2794,10 @@ fn eval_unary(op: UnOp, value: Value) -> Result<Value> {
             format!("NOT requires BOOLEAN, not {}", other.type_name()),
         )),
         (UnOp::Neg, Value::Null) => Ok(Value::Null),
-        (UnOp::Neg, Value::BigInt(value)) => Ok(Value::BigInt(-value)),
+        (UnOp::Neg, Value::BigInt(value)) => value
+            .checked_neg()
+            .map(Value::BigInt)
+            .ok_or_else(|| Error::sql("22003", "bigint out of range")),
         (UnOp::Neg, Value::Double(value)) => Ok(Value::Double(-value)),
         (UnOp::Neg, Value::Numeric(value)) => Ok(Value::Numeric(-value)),
         (UnOp::Neg, other) => Err(Error::sql(

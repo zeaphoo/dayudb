@@ -27,6 +27,7 @@ impl Json {
         let mut parser = Parser {
             chars: text.chars().collect(),
             pos: 0,
+            depth: 0,
         };
         let value = parser.parse_value()?;
         parser.skip_ws();
@@ -172,6 +173,7 @@ fn write_string(out: &mut String, value: &str) {
 struct Parser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -186,6 +188,20 @@ impl Parser {
     }
 
     fn parse_value(&mut self) -> Result<Json> {
+        self.depth += 1;
+        if self.depth > 1000 {
+            self.depth -= 1;
+            return Err(Error::sql(
+                "54001",
+                "JSON nesting depth exceeds the maximum of 1000",
+            ));
+        }
+        let result = self.parse_value_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_value_inner(&mut self) -> Result<Json> {
         self.skip_ws();
         match self.peek() {
             Some('{') => self.parse_object(),

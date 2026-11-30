@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# 全量 PostgreSQL 回归 report-only：逐文件跑，按原因分类，不作为 CI 门禁。
+#
+# 用法：
+#   scripts/pg-report                     # 跑 serial_schedule 全部
+#   scripts/pg-report test_setup boolean  # 只跑指定测试（按给定顺序）
+#   PG_SRC=/path/to/postgres scripts/pg-report
+#
+# 环境：
+#   PG_SRC         PostgreSQL 源码树（默认 target/pg-reference/postgres-REL_18_6）
+#   PG_BIN         psql/pg_regress 所在 bin（默认 /usr/lib/postgresql/18/bin）
+#   TEST_TIMEOUT   单测试超时秒数（默认 120）
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+ROOT="target/pg-report"
+PG_BIN="${PG_BIN:-/usr/lib/postgresql/18/bin}"
+PG_REGRESS="${PG_REGRESS:-/usr/lib/postgresql/18/lib/pgxs/src/test/regress/pg_regress}"
+TEST_TIMEOUT="${TEST_TIMEOUT:-120}"
+PG_SRC="${PG_SRC:-target/pg-reference/postgres-REL_18_6}"
+
+if [[ ! -f "$PG_SRC/src/test/regress/sql/test_setup.sql" ]]; then
+    mkdir -p target/pg-reference
+    tar="$PWD/target/pg-reference/postgres-18.6.tar.gz"
+    if [[ ! -f "$tar" ]]; then
+        echo "==> 下载 PostgreSQL 18.6 源码"
+        curl -sSLo "$tar" https://github.com/postgres/postgres/archive/refs/tags/REL_18_6.tar.gz
+    fi
+    expected=ff9b1187e3ab120282b9f3e09a5efba2425838b3a843150c5cb2f019f47ac400
+    actual="$(sha256sum "$tar" | awk '{print $1}')"
+    if [[ "$actual" != "$expected" ]]; then
+        echo "ERROR: PostgreSQL 源码 sha256 不匹配: $actual" >&2
+        exit 1
+    fi
+    echo "==> 解压 PostgreSQL 18.6 源码"
+    tar -xzf "$tar" -C target/pg-reference
+    PG_SRC="target/pg-reference/postgres-REL_18_6"
+fi
+
+if [[ ! -x "$PG_REGRESS" ]]; then
+    echo "ERROR: pg_regress 不存在: $PG_REGRESS" >&2
+    exit 1
+fi
+
+rm -rf "$ROOT"
+mkdir -p "$ROOT"
+PORT="${PORT:-7893}"
+DATA="$ROOT/data"
+SERVER_LOG="$ROOT/server.log"
+RESULTS="$ROOT/results.tsv"
+: > "$RESULTS"
+
+echo "==> 编译 dayudb-server"
+cargo build -q -p dayudb-server
+
+start_server() {
+    ./target/debug/dayudb-server --data "$DATA" --listen "127.0.0.1:$PORT" \
+        --durability buffered >>"$SERVER_LOG" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 100); do
+        if (exec 3<>/dev/tcp/127.0.0.1/"$PORT") 2>/dev/null; then
+            exec 3>&-
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+server_alive() {
+    (exec 3<>/dev/tcp/127.0.0.1/"$PORT") 2>/dev/null && exec 3>&-
+}
+
+cleanup() {
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
+RESTARTS=0
+start_server || { echo "ERROR: server failed to start" >&2; exit 1; }
+
+if [[ $# -gt 0 ]]; then
+    tests=("$@")
+else
+    # PG 18 起只有 parallel_schedule；按组顺序展平、逐条串行执行。
+    mapfile -t tests < <(grep -hE '^test:' "$PG_SRC/src/test/regress/parallel_schedule" \
+        | sed 's/^test: *//' | tr ' ' '\n' | grep -v '^$')
+fi
+
+total=${#tests[@]}
+index=0
+for test in "${tests[@]}"; do
+    index=$((index + 1))
+    out="$ROOT/$test"
+    mkdir -p "$out"
+    if ! server_alive; then
+        RESTARTS=$((RESTARTS + 1))
+        echo "[$index/$total] $test (server restart #$RESTARTS)"
+        start_server || { echo "ERROR: server restart failed" >&2; break; }
+    else
+        echo "[$index/$total] $test"
+    fi
+    start=$(date +%s)
+    if timeout "$TEST_TIMEOUT" "$PG_REGRESS" \
+        --use-existing \
+        --host=127.0.0.1 --port="$PORT" --user=dayudb --dbname=main \
+        --bindir="$PG_BIN" \
+        --launcher="$PWD/scripts/pg-report-psql" \
+        --inputdir="$PG_SRC/src/test/regress" \
+        --expecteddir="$PG_SRC/src/test/regress/expected" \
+        --outputdir="$out" \
+        "$test" >"$out/stdout.log" 2>&1; then
+        status=ok
+    else
+        code=$?
+        if [[ $code -eq 124 ]]; then
+            status=timeout
+        elif grep -q "server closed the connection\|connection to server .* failed" "$out/stdout.log"; then
+            status=crash
+        elif [[ ! -f "$out/regression.diffs" ]]; then
+            status=no-output
+        else
+            status=fail
+        fi
+    fi
+    seconds=$(( $(date +%s) - start ))
+    printf '%s\t%s\t%s\n' "$test" "$status" "$seconds" >> "$RESULTS"
+done
+
+echo "==> server restarts: $RESTARTS"
+echo "$RESTARTS" > "$ROOT/restarts.txt"
+echo "==> 分类"
+python3 scripts/pg-report-classify.py "$ROOT" "$RESULTS"

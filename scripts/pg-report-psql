@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# pg_regress 会强制 PGTZ/PGDATESTYLE/PGOPTIONS（America/Los_Angeles、Postgres、intervalstyle）。
+# dayudb 只支持 UTC/ISO；report-only 运行时清掉这些环境，让 psql 不发送不支持的启动参数。
+unset PGTZ PGDATESTYLE PGOPTIONS PGCLIENTENCODING
+exec "$@"

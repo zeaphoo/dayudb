@@ -13,6 +13,7 @@ pub fn parse(sql: &str) -> Result<Statement> {
         sql,
         tokens,
         pos: 0,
+        depth: 0,
     };
     let statement = parser.parse_statement()?;
     parser.eat_symbol(";");
@@ -33,6 +34,7 @@ pub fn parse_expression(sql: &str) -> Result<Expr> {
         sql,
         tokens,
         pos: 0,
+        depth: 0,
     };
     let expr = parser.parse_expr()?;
     if !matches!(parser.peek(), TokenKind::Eof) {
@@ -49,6 +51,7 @@ struct Parser<'a> {
     sql: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -1125,6 +1128,7 @@ impl Parser<'_> {
             sql: text,
             tokens,
             pos: 0,
+            depth: 0,
         };
         parser.parse_type()
     }
@@ -2438,6 +2442,17 @@ impl Parser<'_> {
     }
 
     fn parse_query(&mut self) -> Result<Query> {
+        self.depth += 1;
+        if self.depth > 64 {
+            self.depth -= 1;
+            return Err(Error::at("54001", "stack depth limit exceeded", self.pos()));
+        }
+        let result = self.parse_query_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_query_inner(&mut self) -> Result<Query> {
         let with = if self.eat_word("with") {
             self.parse_cte_list()?
         } else {
@@ -3033,6 +3048,17 @@ impl Parser<'_> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {
+        self.depth += 1;
+        if self.depth > 64 {
+            self.depth -= 1;
+            return Err(Error::at("54001", "stack depth limit exceeded", self.pos()));
+        }
+        let result = self.parse_expr_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr> {
         self.parse_or()
     }
 

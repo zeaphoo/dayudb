@@ -1,0 +1,96 @@
+# PostgreSQL 回归首轮报告（2026-12，report-only）
+
+## 方法
+
+- 语料：PostgreSQL **18.6** 源码（`REL_18_6`，sha256 固定），231 个 schedule 测试。
+- 驱动：系统 `pg_regress --use-existing`，逐文件串行、单测 25s 超时；
+  `--launcher` 清掉 pg_regress 强制的 `PGTZ/PGDATESTYLE/PGOPTIONS`
+  （dayudb 只支持 UTC/ISO，否则握手阶段就会被拒绝）。
+- 用户：`dayudb`（bootstrap 超级用户），避免权限噪声。
+- 服务器崩溃后自动重启并记录；输出在 `target/pg-report/`（不提交）。
+
+复现：
+
+```bash
+scripts/pg-report                    # 全量
+scripts/pg-report test_setup boolean # 子集
+```
+
+## 首轮结果（深度守卫修复前）
+
+| 指标 | 数值 |
+| --- | --- |
+| 测试文件 | 231 |
+| 整文件通过 | **0** |
+| a 明确不支持 | 200 |
+| b 语义差异 | 1 |
+| d 超时/崩溃 | 30 |
+| 服务器崩溃重启 | 1（`sanity_check`），另一次运行中 `jsonb` 崩溃 |
+
+**注意**：整文件通过为 0 不代表语句级 0 通过——每个文件只要有一条不支持语句就会 diff。
+首轮真正的产出是下面的错误排行与崩溃清单。
+
+## Top 错误（按出现次数）
+
+| 次数 | 错误 | 根因 |
+| --- | --- | --- |
+| 10112 | `relation "..." does not exist` | `test_setup` 失败后的级联 |
+| 2256 | `only a single SQL statement is supported` | `type 'literal'` 形式（`bool 't'`、`int2 '1'`…）未支持 |
+| 1950 | `current transaction is aborted` | 上一条错误后的级联 |
+| 1639 | `expected ")"` | `CREATE TABLE ... (LIKE ...)`、约束/类型写法差异 |
+| 1634 | `EXPLAIN options are not supported` | `EXPLAIN (COSTS OFF)` 等选项 |
+| 1295 | `expected TABLE, INDEX, VIEW or SEQUENCE after CREATE` | `TEMP/UNLOGGED/TABLESPACE/SCHEMA` 等 |
+| 969 | `tables without PRIMARY KEY are not supported` | dayudb 的建表约束（无主键表） |
+| 944 | `expected TABLE after ALTER` | `ALTER TABLE ... SET (...)`/`CLUSTER` 等 |
+| 658 | `expected a SQL statement` | `COPY ... FROM 'file'` 等服务端文件 COPY |
+| 626 | `unexpected character "@"` | jsonpath/数组/全文运算符（`@?`、`@@` 等） |
+| 620 | `unrecognized configuration parameter` | 测试专用 GUC（`allow_in_place_tablespaces` 等） |
+| 403 | `function jsonb_path_query does not exist` | jsonpath 函数面 |
+
+## `test_setup` 的阻塞点（决定整轮能否有意义）
+
+1. **无主键表**：`CREATE TABLE CHAR_TBL(f1 char(4))` 直接 `0A000`，后续所有表都不存在。
+2. **`type 'literal'`**：`bool 't'`、`int2 '1'` 等被当成两条语句。
+3. **`GRANT ALL ON SCHEMA`**：只支持表级权限。
+4. **`CREATE TABLESPACE` / `SET allow_in_place_tablespaces`**：不支持/未知参数。
+5. `CREATE TEMP TABLE` / `UNLOGGED`：不支持。
+
+结论：在不动「必须有主键」这条设计约束的前提下，上游 231 个文件**无法作为整体门禁**；
+只能做语句级统计，或维护一份改写过的兼容子集。
+
+## 首轮发现的崩溃（已修复）
+
+| 场景 | 原行为 | 修复 |
+| --- | --- | --- |
+| `-(-9223372036854775808)` | `attempt to negate with overflow` 线程 panic | `checked_neg` → `22003` |
+| `INTERVAL '... 巨大数值'` | `attempt to multiply with overflow` panic | `checked_mul/checked_add` → `22007` |
+| 深层 JSON（`jsonb` 测试） | **进程栈溢出，服务器 abort** | JSON 解析深度上限 1000 → `54001` |
+| 递归 SQL 函数（`infinite_recurse`） | **进程栈溢出，服务器 abort** | 查询/函数递归深度上限 64 → `54001` |
+| 深层括号表达式 | 栈溢出 | 表达式/查询嵌套深度上限 64 → `54001` |
+
+修复后：
+
+- `infinite_recurse` 成为**首个整文件通过**的上游测试（错误消息与 PG 一致：
+  `ERROR: 54001` / `stack depth limit exceeded`）。
+- `jsonb`、`sanity_check` 不再触发服务器重启。
+
+## 优先修复清单（按解锁面排序）
+
+1. **`type 'literal'` 字面量**（2256 次）：支持 `bool/int2/int4/int8/float4/float8/numeric/
+   varchar/text/bytea/date/time/timestamp/timestamptz/interval/uuid/jsonb`。
+2. **`EXPLAIN (COSTS OFF)` 等选项**（1634 次）：至少解析 `ANALYZE/VERBOSE/COSTS`，
+   `COSTS OFF` 时省略 cost/rows。
+3. **`CREATE TEMP/UNLOGGED` 与 `TABLESPACE`**（1295 次）：TEMP 可做会话级临时表；
+   `UNLOGGED`/`TABLESPACE` 可先明确报错并让上游测试裁剪。
+4. **无主键表**（969 次）：需要隐藏 rowid/行键方案，是**设计级决策**；
+   不支持则上游回归只能做子集。
+5. **`ALTER TABLE ... SET (...)`、`CLUSTER`**（944 次）：可先报 `0A000` 并在测试中裁剪。
+6. **运算符**（`@?`/`@@`/`&`/`#` 等）：jsonpath/全文/位运算，按冻结清单处理。
+7. **`getdatabaseencoding()`、`jsonb_path_*`、`pg_stat*` 列**：低成本函数/视图补齐。
+
+## 结论
+
+- 回归框架可用，且已经抓到真实崩溃（这是本轮最大收益）。
+- 在「无主键表」决策之前，上游全量只能作为 **report-only + 语句级统计**，
+  不适合作为 CI 硬门禁。
+- 建议下一步先做 1、2（低成本、解锁上千条语句），再评估 4（无主键表）是否进入路线图。

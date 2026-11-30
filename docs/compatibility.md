@@ -181,6 +181,9 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 这两份文件由实测产生，改动 SQL 能力时**必须同步更新**，否则视为文档缺陷。
 
+极深嵌套（查询/函数 64 层、JSON 1000 层）返回 `54001`，`BIGINT` 取负/interval 溢出
+返回 `22003`/`22007`，不再 panic 或 abort 进程。
+
 并发写：跨行唯一约束存在时写事务串行化（锁后刷新快照），序列分配全局串行；
 无跨行唯一约束时仍保留行级并发（死锁检测不变）。默认 `max_txn_age = 300s`。
 

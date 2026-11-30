@@ -581,12 +581,60 @@ pub fn parse_interval(text: &str) -> Result<Value> {
             .get(index + 1)
             .ok_or_else(|| Error::sql("22007", format!("missing interval unit after {part}")))?;
         match unit.to_ascii_lowercase().trim_end_matches('s') {
-            "year" => months += (amount * 12) as i32,
-            "month" | "mon" => months += amount as i32,
-            "day" => days += amount as i32,
-            "hour" => micros += amount * 3_600_000_000,
-            "minute" | "min" => micros += amount * 60_000_000,
-            "second" | "sec" => micros += amount * 1_000_000,
+            "year" => {
+                months = months
+                    .checked_add(
+                        (amount * 12)
+                            .try_into()
+                            .map_err(|_| Error::sql("22007", "interval out of range"))?,
+                    )
+                    .ok_or_else(|| Error::sql("22007", "interval out of range"))?
+            }
+            "month" | "mon" => {
+                months = months
+                    .checked_add(
+                        amount
+                            .try_into()
+                            .map_err(|_| Error::sql("22007", "interval out of range"))?,
+                    )
+                    .ok_or_else(|| Error::sql("22007", "interval out of range"))?
+            }
+            "day" => {
+                days = days
+                    .checked_add(
+                        amount
+                            .try_into()
+                            .map_err(|_| Error::sql("22007", "interval out of range"))?,
+                    )
+                    .ok_or_else(|| Error::sql("22007", "interval out of range"))?
+            }
+            "hour" => {
+                micros = micros
+                    .checked_add(
+                        amount
+                            .checked_mul(3_600_000_000)
+                            .ok_or_else(|| Error::sql("22007", "interval out of range"))?,
+                    )
+                    .ok_or_else(|| Error::sql("22007", "interval out of range"))?
+            }
+            "minute" | "min" => {
+                micros = micros
+                    .checked_add(
+                        amount
+                            .checked_mul(60_000_000)
+                            .ok_or_else(|| Error::sql("22007", "interval out of range"))?,
+                    )
+                    .ok_or_else(|| Error::sql("22007", "interval out of range"))?
+            }
+            "second" | "sec" => {
+                micros = micros
+                    .checked_add(
+                        amount
+                            .checked_mul(1_000_000)
+                            .ok_or_else(|| Error::sql("22007", "interval out of range"))?,
+                    )
+                    .ok_or_else(|| Error::sql("22007", "interval out of range"))?
+            }
             other => {
                 return Err(Error::sql(
                     "22007",
