@@ -46,7 +46,6 @@ fn silent_entries_must_error() {
             "CREATE TABLE w (id BIGINT PRIMARY KEY) WITH (fillfactor = 70)",
             "42601",
         ),
-        ("CREATE UNLOGGED TABLE u (id BIGINT PRIMARY KEY)", "42601"),
         ("TRUNCATE t RESTART IDENTITY", "42601"),
         ("SET TRANSACTION READ ONLY", "42601"),
     ];

@@ -181,6 +181,9 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 这两份文件由实测产生，改动 SQL 能力时**必须同步更新**，否则视为文档缺陷。
 
+`type 'literal'` 字面量、`EXPLAIN (COSTS OFF/FORMAT TEXT/ANALYZE)`、`getdatabaseencoding()` 已支持；
+`UNLOGGED TABLE` 按普通表处理（Fjall 统一持久化，无 unlogged 崩溃清空语义）。
+
 极深嵌套（查询/函数 64 层、JSON 1000 层）返回 `54001`，`BIGINT` 取负/interval 溢出
 返回 `22003`/`22007`，不再 panic 或 abort 进程。
 
@@ -296,7 +299,7 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | `search_path`、`application_name` 等白名单参数 | 已存储并可 `SHOW` |
 | `REFRESH ... CONCURRENTLY`、`DECLARE ... BINARY CURSOR`、非默认 `COLLATE`、`EXPLAIN VERBOSE`、`ANALYZE VERBOSE`、`CREATE SEQUENCE ... AS <type>`、`PREPARE (types)` | 报错（`0A000`） |
 | 启动包 `options`、`replication`、非 UTF8 `client_encoding` | 握手报错（`0A000`） |
-| `CREATE TABLE ... WITH (...)`、`UNLOGGED`、`TRUNCATE ... RESTART IDENTITY`、`FOR UPDATE NOWAIT`、`SET TRANSACTION READ ONLY` | 报错（`42601`） |
+| `CREATE TABLE ... WITH (...)`、`TRUNCATE ... RESTART IDENTITY`、`SET TRANSACTION READ ONLY` | 报错（`42601`） |
 | `INT[]` 列类型 | 报错（`0A000`）；表达式下标/字段访问保留解析（psql `\d` 依赖） |
 | `DROP FUNCTION f(types)` 的签名列表 | 接受（无函数重载，名字唯一） |
 

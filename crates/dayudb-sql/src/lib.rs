@@ -769,7 +769,11 @@ impl Session {
                 })?;
                 Ok(QueryResult::empty())
             }
-            ast::Statement::Explain { analyze, statement } => {
+            ast::Statement::Explain {
+                analyze,
+                costs,
+                statement,
+            } => {
                 if analyze {
                     let ast::Statement::Select(query) = statement.as_ref() else {
                         return Err(Error::sql("0A000", "EXPLAIN ANALYZE only supports SELECT"));
@@ -778,10 +782,10 @@ impl Session {
                     let result = self.select(query, params)?;
                     let elapsed = start.elapsed();
                     let mut plan = if let Some(tx) = self.tx.as_ref() {
-                        exec::explain(&statement, tx.as_read(), &mut self.ctx, params)?
+                        exec::explain(&statement, tx.as_read(), &mut self.ctx, params, costs)?
                     } else {
                         let read = self.engine.begin_read()?;
-                        exec::explain(&statement, &*read, &mut self.ctx, params)?
+                        exec::explain(&statement, &*read, &mut self.ctx, params, costs)?
                     };
                     plan.rows.push(vec![Value::Text(format!(
                         "Execution: actual rows={} time={:.3} ms",
@@ -791,10 +795,10 @@ impl Session {
                     Ok(plan)
                 } else {
                     let result = if let Some(tx) = self.tx.as_ref() {
-                        exec::explain(&statement, tx.as_read(), &mut self.ctx, params)?
+                        exec::explain(&statement, tx.as_read(), &mut self.ctx, params, costs)?
                     } else {
                         let read = self.engine.begin_read()?;
-                        exec::explain(&statement, &*read, &mut self.ctx, params)?
+                        exec::explain(&statement, &*read, &mut self.ctx, params, costs)?
                     };
                     Ok(result)
                 }

@@ -94,3 +94,12 @@ scripts/pg-report test_setup boolean # 子集
 - 在「无主键表」决策之前，上游全量只能作为 **report-only + 语句级统计**，
   不适合作为 CI 硬门禁。
 - 建议下一步先做 1、2（低成本、解锁上千条语句），再评估 4（无主键表）是否进入路线图。
+
+## 修复后复测（子集：test_setup, boolean, int2, int4, int8, float4, numeric, explain）
+
+- `type 'literal'` 相关错误从全量的 2256 次降到该子集 22 次；剩余主要是
+  `FROM ... AS f(a, b)` 的别名列清单（不是字面量问题）。
+- `EXPLAIN options` 错误在该子集为 0；`EXPLAIN (COSTS OFF)` 已可用。
+- `relation ... does not exist` 从全量 10112 降到 348（仍由 `test_setup` 的无主键表导致）。
+- 剩余 Top：`current transaction is aborted`（级联）、`tables without PRIMARY KEY`、
+  `function explain_filter/width_bucket/to_char does not exist`。

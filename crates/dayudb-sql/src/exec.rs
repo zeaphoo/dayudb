@@ -2630,6 +2630,7 @@ fn eval_function(
         }
 
         "current_database" | "current_catalog" => Ok(Value::Text("main".into())),
+        "getdatabaseencoding" => Ok(Value::Text("UTF8".into())),
         "current_schema" => Ok(Value::Text("main".into())),
         "pg_backend_pid" => Ok(Value::BigInt(std::process::id() as i64)),
         "count" | "sum" | "avg" | "min" | "max" => Err(Error::sql(
@@ -3456,6 +3457,7 @@ fn static_type(
             "bool_and" | "bool_or" => Ok(ColumnType::Boolean),
             "unnest" | "generate_subscripts" => Ok(ColumnType::BigInt),
             "pg_encoding_to_char"
+            | "getdatabaseencoding"
             | "pg_get_function_result"
             | "pg_get_function_arguments"
             | "pg_get_serial_sequence"
@@ -10090,6 +10092,7 @@ pub(crate) fn explain(
     tx: &dyn ReadTransaction,
     _ctx: &mut ExecContext,
     params: &[Value],
+    costs: bool,
 ) -> Result<QueryResult> {
     let mut lines = Vec::new();
     match statement {
@@ -10112,6 +10115,13 @@ pub(crate) fn explain(
                 "0A000",
                 "EXPLAIN is not supported for this statement",
             ))
+        }
+    }
+    if !costs {
+        for line in &mut lines {
+            if let Some(position) = line.find(" (rows=") {
+                line.truncate(position);
+            }
         }
     }
     Ok(QueryResult {

@@ -211,6 +211,8 @@ pub enum Statement {
     },
     Explain {
         analyze: bool,
+        /// `EXPLAIN (COSTS OFF)`：省略 cost/rows。
+        costs: bool,
         statement: Box<Statement>,
     },
     Prepare {

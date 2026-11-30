@@ -268,24 +268,72 @@ impl Parser<'_> {
             return self.parse_delete();
         }
         if self.eat_word("explain") {
+            let mut analyze = false;
+            let mut costs = true;
             if self.eat_symbol("(") {
-                return Err(Error::at(
-                    "0A000",
-                    "EXPLAIN options are not supported",
-                    self.pos(),
-                ));
-            }
-            let analyze = self.eat_word("analyze");
-            if self.eat_word("verbose") {
-                return Err(Error::at(
-                    "0A000",
-                    "EXPLAIN VERBOSE is not supported",
-                    self.pos(),
-                ));
+                loop {
+                    let option = self.ident()?;
+                    let bare = matches!(
+                        self.peek(),
+                        TokenKind::Word(word)
+                            if matches!(word.to_ascii_lowercase().as_str(), "on" | "off" | "true" | "false" | "1" | "0")
+                    );
+                    let value = if bare {
+                        let word = self.ident()?;
+                        matches!(word.as_str(), "on" | "true" | "1")
+                    } else {
+                        true
+                    };
+                    match option.as_str() {
+                        "analyze" => analyze = value,
+                        "costs" => costs = value,
+                        "verbose" if value => {
+                            return Err(Error::at(
+                                "0A000",
+                                "EXPLAIN VERBOSE is not supported",
+                                self.pos(),
+                            ));
+                        }
+                        "verbose" => {}
+                        "format" => {
+                            let format = self.ident()?;
+                            if format != "text" {
+                                return Err(Error::at(
+                                    "0A000",
+                                    "only EXPLAIN FORMAT TEXT is supported",
+                                    self.pos(),
+                                ));
+                            }
+                        }
+                        // 只影响输出细节的选项：接受但不额外渲染。
+                        "buffers" | "timing" | "summary" | "settings" | "wal" | "generic_plan" => {}
+                        other => {
+                            return Err(Error::at(
+                                "0A000",
+                                format!("EXPLAIN option \"{other}\" is not supported"),
+                                self.pos(),
+                            ));
+                        }
+                    }
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+            } else {
+                analyze = self.eat_word("analyze");
+                if self.eat_word("verbose") {
+                    return Err(Error::at(
+                        "0A000",
+                        "EXPLAIN VERBOSE is not supported",
+                        self.pos(),
+                    ));
+                }
             }
             let inner = self.parse_statement()?;
             return Ok(Statement::Explain {
                 analyze,
+                costs,
                 statement: Box::new(inner),
             });
         }
@@ -680,6 +728,8 @@ impl Parser<'_> {
         if self.eat_word("policy") {
             return self.parse_create_policy();
         }
+        // `UNLOGGED` 没有独立持久化语义：按普通表处理（Fjall 统一持久化）。
+        let _unlogged = self.eat_word("unlogged");
         if self.eat_word("table") {
             return self.parse_create_table();
         }
@@ -3503,8 +3553,8 @@ impl Parser<'_> {
                         order_by: Vec::new(),
                     });
                 }
-                if let Some(literal) = self.try_typed_literal(&lower)? {
-                    return Ok(Expr::Literal(literal));
+                if let Some(expr) = self.try_typed_literal(&lower)? {
+                    return Ok(expr);
                 }
                 if lower == "cast" && self.eat_symbol("(") {
                     let inner = self.parse_expr()?;
@@ -3694,28 +3744,99 @@ impl Parser<'_> {
         }
     }
 
-    fn try_typed_literal(&mut self, word: &str) -> Result<Option<Value>> {
+    fn try_typed_literal(&mut self, word: &str) -> Result<Option<Expr>> {
+        // `type 'literal'` / `type(n) 'literal'`：先按类型名解析，再走显式 CAST。
+        let word = if word == "double" {
+            self.eat_word("precision");
+            "float8"
+        } else if word == "character" {
+            if self.eat_word("varying") {
+                "varchar"
+            } else {
+                "bpchar"
+            }
+        } else {
+            word
+        };
+        let simple = match word {
+            "bool" | "boolean" => Some(("bool", ColumnType::Boolean, -1)),
+            "int2" | "smallint" => Some(("int2", ColumnType::BigInt, -1)),
+            "int4" | "int" | "integer" => Some(("int4", ColumnType::BigInt, -1)),
+            "int8" | "bigint" => Some(("int8", ColumnType::BigInt, -1)),
+            "float4" | "real" => Some(("float4", ColumnType::Double, -1)),
+            "float8" => Some(("float8", ColumnType::Double, -1)),
+            "numeric" | "decimal" => Some((
+                "numeric",
+                ColumnType::Numeric {
+                    precision: 38,
+                    scale: 9,
+                },
+                -1,
+            )),
+            "text" | "name" => Some(("text", ColumnType::Text, -1)),
+            "varchar" => Some(("varchar", ColumnType::Text, -1)),
+            "char" | "bpchar" => Some(("bpchar", ColumnType::Text, 5)),
+            "uuid" => Some(("uuid", ColumnType::Uuid, -1)),
+            "json" | "jsonb" => Some(("jsonb", ColumnType::Jsonb, -1)),
+            "date" | "time" | "timestamp" | "timestamptz" | "interval" | "bytea" => {
+                // 这些类型保留直接解析，错误信息更贴近 PG。
+                let TokenKind::String(text) = self.peek() else {
+                    return Ok(None);
+                };
+                let text = text.clone();
+                self.next();
+                let value = match word {
+                    "date" => Value::Date(parse_date(&text)?),
+                    "time" => Value::Time(parse_time(&text)?),
+                    "timestamp" => Value::Timestamp(parse_timestamp(&text)?),
+                    "timestamptz" => Value::TimestampTz(parse_timestamp(&text)?),
+                    "interval" => parse_interval(&text)?,
+                    "bytea" => Value::Bytea(parse_bytea(&text)?),
+                    _ => unreachable!(),
+                };
+                return Ok(Some(Expr::Literal(value)));
+            }
+            _ => None,
+        };
+        let Some((declared, ty, modifier)) = simple else {
+            return Ok(None);
+        };
+        // 无修饰符的 numeric 保留字面量 scale（PG 行为：numeric '1.50' → 1.50）。
+        if word == "numeric" {
+            let TokenKind::String(text) = self.peek() else {
+                return Ok(None);
+            };
+            let text = text.clone();
+            self.next();
+            return Ok(Some(Expr::Literal(Value::Numeric(
+                crate::value::parse_numeric(&text)?,
+            ))));
+        }
+        // 带修饰符：回退一个 token，交给 cast_type 解析。
+        if matches!(self.peek(), TokenKind::Symbol("(")) {
+            self.pos -= 1;
+            let target = self.cast_type()?;
+            let TokenKind::String(text) = self.next() else {
+                return Err(Error::at("42601", "expected a string literal", self.pos()));
+            };
+            return Ok(Some(Expr::Cast(
+                Box::new(Expr::Literal(Value::Text(text))),
+                target,
+            )));
+        }
         let TokenKind::String(text) = self.peek() else {
             return Ok(None);
         };
-        if !matches!(
-            word,
-            "date" | "time" | "timestamp" | "timestamptz" | "interval" | "bytea"
-        ) {
-            return Ok(None);
-        }
         let text = text.clone();
         self.next();
-        let value = match word {
-            "date" => Value::Date(parse_date(&text)?),
-            "time" => Value::Time(parse_time(&text)?),
-            "timestamp" => Value::Timestamp(parse_timestamp(&text)?),
-            "timestamptz" => Value::TimestampTz(parse_timestamp(&text)?),
-            "interval" => parse_interval(&text)?,
-            "bytea" => Value::Bytea(parse_bytea(&text)?),
-            _ => unreachable!(),
-        };
-        Ok(Some(value))
+        Ok(Some(Expr::Cast(
+            Box::new(Expr::Literal(Value::Text(text))),
+            crate::ast::CastType {
+                ty,
+                declared: declared.to_string(),
+                modifier,
+            },
+        )))
     }
 }
 
