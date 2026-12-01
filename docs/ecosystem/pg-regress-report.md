@@ -264,3 +264,11 @@ scripts/pg-report test_setup boolean # 子集
 - `CREATE/DROP DATABASE` 单库权限检查后空操作；`ALTER ROLE ... RENAME` 迁移角色。
 - `create_role` 的注释/数据库/重命名错误消失，剩余 `CREATE SCHEMA`/`ALTER SCHEMA`/
   `REASSIGN OWNED`/`createrole_self_grant` 等。
+
+## 批 20：`to_char` 日期子集与 MAINTAIN
+
+- `to_char(date/time/timestamp, pattern)` 支持常用日期时间 token；数字格式化仍未实现。
+- `GRANT/REVOKE ... MAINTAIN` 接受但不持久化。
+- `ALTER ROLE` 接受 CONNECTION LIMIT/VALID UNTIL/IN ROLE/ROLE/ADMIN；`RESET SESSION AUTHORIZATION`。
+- `create_role` 的 RENAME/CONNECTION LIMIT/RESET 错误消失，剩余 `CREATE SCHEMA`/
+  `ALTER SCHEMA`/`REASSIGN OWNED`/`createrole_self_grant` 等。

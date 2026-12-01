@@ -231,7 +231,10 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `format`/`concat`/`concat_ws` 的 `VARIADIC array_expr` 参数已支持；`string_agg(value, delimiter)`
 已支持（忽略 NULL，支持 `ORDER BY`）；`format` 支持位置参数、`-`/`0` 标志、宽度
 （含 `*`）与精度（`%.3s`），NULL 宽度/精度按无宽度处理。聚合结果可以嵌套在
-`format(...)` 等标量函数参数中（如 `format(string_agg('%s', ','), VARIADIC array_agg(v))`）。`generate_series` 已作为表达式与 `FROM` 表函数支持
+`format(...)` 等标量函数参数中（如 `format(string_agg('%s', ','), VARIADIC array_agg(v))`）。
+`to_char(date/time/timestamp, pattern)` 支持常用日期时间模式（`YYYY/YY/MM/Mon/Month/DD/`
+`Dy/Day/HH24/HH12/MI/SS/MS/US/AM/PM/Q/TZ`），数字格式化仍不支持。
+`GRANT/REVOKE ... MAINTAIN` 接受但不持久化。`generate_series` 已作为表达式与 `FROM` 表函数支持
 （整数、可选步长；上限 100 万行）；`FROM unnest(array)` 可用；嵌套 SRF 参数只在投影中展开。
 `num_nulls`/`num_nonnulls`、`pg_size_bytes`、`pg_size_pretty` 已支持；大小函数按 PG 的
 10×1024 单位边界与半数舍入输出，非法单位带 DETAIL/HINT，超出 `bigint` 返回 `22003`；

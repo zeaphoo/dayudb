@@ -662,3 +662,46 @@ fn comments_and_database_privileges() {
         .unwrap_err();
     assert_eq!(error.sqlstate(), "42501");
 }
+
+#[test]
+fn to_char_date_time_subset() {
+    let mut session = session();
+    assert_eq!(
+        text(&mut session, "SELECT to_char(date '2014-12-15', 'Mon')"),
+        "Dec"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT to_char(timestamp '2014-12-15 13:05:06', 'YYYY-MM-DD HH24:MI:SS')"
+        ),
+        "2014-12-15 13:05:06"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT to_char(date '2014-12-15', 'DD/MM/YYYY')"
+        ),
+        "15/12/2014"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT to_char(time '13:05:06', 'HH12:MI:SS AM')"
+        ),
+        "01:05:06 PM"
+    );
+}
+
+#[test]
+fn maintain_privilege_is_accepted() {
+    let mut session = session();
+    session.execute("CREATE TABLE mt (id BIGINT)", &[]).unwrap();
+    session.execute("CREATE ROLE mt_role", &[]).unwrap();
+    session
+        .execute("GRANT MAINTAIN ON mt TO mt_role", &[])
+        .unwrap();
+    session
+        .execute("REVOKE MAINTAIN ON mt FROM mt_role", &[])
+        .unwrap();
+}

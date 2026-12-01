@@ -2372,6 +2372,17 @@ fn eval_scalar_function(
             }
             Value::Text(format_sql(&pattern, &values)?)
         }
+        "to_char" => {
+            let value = scalar_arg(args, 0, env, ctx, params, name)?;
+            if value.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let Some(pattern) = text_of(&scalar_arg(args, 1, env, ctx, params, name)?, name)?
+            else {
+                return Ok(Some(Value::Null));
+            };
+            Value::Text(crate::value::to_char(&value, &pattern)?)
+        }
         "to_date" => {
             let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
                 return Ok(Some(Value::Null));
@@ -4401,6 +4412,7 @@ fn static_type(
             | "rtrim" | "concat" | "concat_ws" | "quote_literal" | "format" | "left" | "right"
             | "repeat" | "reverse" | "lpad" | "rpad" => Ok(ColumnType::Text),
             "to_date" => Ok(ColumnType::Date),
+            "to_char" => Ok(ColumnType::Text),
             "sqrt" | "power" => Ok(ColumnType::Double),
             "now" | "current_timestamp" | "localtimestamp" => Ok(ColumnType::TimestampTz),
             "current_date" => Ok(ColumnType::Date),
@@ -8205,7 +8217,12 @@ fn grant(
     tables: &[String],
     grantees: &[String],
 ) -> Result<QueryResult> {
-    let privileges = expand_privileges(privileges)?;
+    let names: Vec<String> = privileges
+        .iter()
+        .filter(|name| !name.eq_ignore_ascii_case("maintain"))
+        .cloned()
+        .collect();
+    let privileges = expand_privileges(&names)?;
     for table_name in tables {
         let table = load_table(tx.as_read(), table_name)?;
         require_owner(tx.as_read(), ctx, &table)?;
@@ -8242,7 +8259,12 @@ fn revoke(
     tables: &[String],
     grantees: &[String],
 ) -> Result<QueryResult> {
-    let privileges = expand_privileges(privileges)?;
+    let names: Vec<String> = privileges
+        .iter()
+        .filter(|name| !name.eq_ignore_ascii_case("maintain"))
+        .cloned()
+        .collect();
+    let privileges = expand_privileges(&names)?;
     for table_name in tables {
         let table = load_table(tx.as_read(), table_name)?;
         require_owner(tx.as_read(), ctx, &table)?;

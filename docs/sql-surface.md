@@ -125,7 +125,7 @@
 | 数组/集合 | `array[...]`、`unnest`、`generate_subscripts`、`generate_series`、`array_agg`（含 `ORDER BY`）、`bool_and`、`bool_or` |
 | 字符串 | `length`/`char_length`/`character_length`、`octet_length`、`upper`、`lower`、`substr`/`substring`、`replace`、`trim`/`btrim`/`ltrim`/`rtrim`、`concat`、`concat_ws`、`quote_literal`、`format`、`left`、`right`、`strpos`/`position`（含 `POSITION(x IN y)`）、`repeat`、`reverse`、`lpad`、`rpad` |
 | 数学 | `abs`、`mod`、`sqrt`、`power`、`round`、`floor`、`ceil`/`ceiling`、`trunc` |
-| 时间 | `now`、`current_timestamp`、`current_date`、`current_time`、`localtimestamp`、`to_date`（`YYYYMMDD`/`YYYY-MM-DD`）、`extract(field from value)`（`year`/`month`/`day`/`hour`/`minute`/`second`/`quarter`/`doy`/`dow`/`isodow`/`epoch`） |
+| 时间 | `now`、`current_timestamp`、`current_date`、`current_time`、`localtimestamp`、`to_date`（`YYYYMMDD`/`YYYY-MM-DD`）、`to_char`（日期时间常用模式）、`extract(field from value)`（`year`/`month`/`day`/`hour`/`minute`/`second`/`quarter`/`doy`/`dow`/`isodow`/`epoch`） |
 | 序列 | `nextval`、`currval`、`setval` |
 | JSON | `jsonb_typeof`、`jsonb_array_length`、`jsonb_extract_path[_text]`、`jsonb_pretty`、`jsonb_strip_nulls`、`jsonb_build_object`、`json_build_object`、`to_json`、`to_jsonb` |
 | 会话 | `version`、`current_schema`、`current_database`、`current_catalog`、`current_user`、`session_user`、`user`、`current_role`（均支持无括号关键字写法）、`pg_backend_pid`、`shobj_description`/`obj_description`/`col_description`（返回 NULL） |

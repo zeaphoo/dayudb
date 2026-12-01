@@ -776,6 +776,185 @@ pub fn parse_bytea(text: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// `to_char(date/time/timestamp, pattern)` 的常用日期时间子集。
+pub fn to_char(value: &Value, pattern: &str) -> Result<String> {
+    let (date, time) = match value {
+        Value::TimestampTz(micros) | Value::Timestamp(micros) => {
+            let nanos = i128::from(*micros) * 1_000;
+            let datetime = time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
+                .map_err(|_| Error::sql("22008", "timestamp out of range"))?;
+            (Some(datetime.date()), Some(datetime.time()))
+        }
+        Value::Date(days) => {
+            let date = Date::from_julian_day(EPOCH_JULIAN as i32 + *days)
+                .map_err(|_| Error::sql("22008", "date out of range"))?;
+            (Some(date), None)
+        }
+        Value::Time(micros) => {
+            let seconds = micros.div_euclid(1_000_000);
+            let fraction = micros.rem_euclid(1_000_000) as u32;
+            let time = Time::from_hms_micro(
+                (seconds / 3600) as u8,
+                ((seconds / 60) % 60) as u8,
+                (seconds % 60) as u8,
+                fraction,
+            )
+            .map_err(|_| Error::sql("22008", "time out of range"))?;
+            (None, Some(time))
+        }
+        other => {
+            return Err(Error::sql(
+                "42804",
+                format!(
+                    "to_char expects a date/time value, got {}",
+                    other.type_name()
+                ),
+            ))
+        }
+    };
+
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let month_index = date.map(|date| u8::from(date.month()) as usize - 1);
+    let month_name = month_index.map(|index| MONTHS[index]);
+    let day_index = date.map(|date| date.weekday().number_days_from_sunday() as usize);
+    let mut output = String::new();
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let rest: String = chars[index..].iter().collect();
+        if chars[index] == '"' {
+            index += 1;
+            while index < chars.len() && chars[index] != '"' {
+                output.push(chars[index]);
+                index += 1;
+            }
+            index += usize::from(index < chars.len());
+            continue;
+        }
+        let token = if rest.starts_with("FM") {
+            index += 2;
+            continue;
+        } else if rest.starts_with("YYYY") {
+            index += 4;
+            date.map_or_else(String::new, |date| format!("{:04}", date.year()))
+        } else if rest.starts_with("YYY") {
+            index += 3;
+            date.map_or_else(String::new, |date| {
+                format!("{:03}", date.year().rem_euclid(1000))
+            })
+        } else if rest.starts_with("YY") {
+            index += 2;
+            date.map_or_else(String::new, |date| {
+                format!("{:02}", date.year().rem_euclid(100))
+            })
+        } else if rest.starts_with("MONTH") {
+            index += 5;
+            month_name.map_or_else(String::new, |name| format!("{name:<9}").to_uppercase())
+        } else if rest.starts_with("Month") {
+            index += 5;
+            month_name.map_or_else(String::new, |name| format!("{name:<9}"))
+        } else if rest.starts_with("MON") {
+            index += 3;
+            month_name.map_or_else(String::new, |name| name[..3].to_uppercase())
+        } else if rest.starts_with("Mon") {
+            index += 3;
+            month_name.map_or_else(String::new, |name| name[..3].to_string())
+        } else if rest.starts_with("MM") {
+            index += 2;
+            month_index.map_or_else(String::new, |index| format!("{:02}", index + 1))
+        } else if rest.starts_with("DAY") {
+            index += 3;
+            day_index.map_or_else(String::new, |index| {
+                format!("{:<9}", DAYS[index]).to_uppercase()
+            })
+        } else if rest.starts_with("Day") {
+            index += 3;
+            day_index.map_or_else(String::new, |index| format!("{:<9}", DAYS[index]))
+        } else if rest.starts_with("DY") {
+            index += 2;
+            day_index.map_or_else(String::new, |index| DAYS[index][..3].to_uppercase())
+        } else if rest.starts_with("Dy") {
+            index += 2;
+            day_index.map_or_else(String::new, |index| DAYS[index][..3].to_string())
+        } else if rest.starts_with("DDD") {
+            index += 3;
+            date.map_or_else(String::new, |date| format!("{:03}", date.ordinal()))
+        } else if rest.starts_with("DD") {
+            index += 2;
+            date.map_or_else(String::new, |date| format!("{:02}", date.day()))
+        } else if rest.starts_with("HH24") {
+            index += 4;
+            time.map_or_else(String::new, |time| format!("{:02}", time.hour()))
+        } else if rest.starts_with("HH12") || rest.starts_with("HH") {
+            index += if rest.starts_with("HH12") { 4 } else { 2 };
+            time.map_or_else(String::new, |time| {
+                format!(
+                    "{:02}",
+                    match time.hour() % 12 {
+                        0 => 12,
+                        hour => hour,
+                    }
+                )
+            })
+        } else if rest.starts_with("MI") {
+            index += 2;
+            time.map_or_else(String::new, |time| format!("{:02}", time.minute()))
+        } else if rest.starts_with("SS") {
+            index += 2;
+            time.map_or_else(String::new, |time| format!("{:02}", time.second()))
+        } else if rest.starts_with("MS") {
+            index += 2;
+            time.map_or_else(String::new, |time| format!("{:03}", time.millisecond()))
+        } else if rest.starts_with("US") {
+            index += 2;
+            time.map_or_else(String::new, |time| format!("{:06}", time.microsecond()))
+        } else if rest.starts_with("AM") || rest.starts_with("PM") {
+            index += 2;
+            time.map_or_else(String::new, |time| {
+                if time.hour() < 12 {
+                    "AM".to_string()
+                } else {
+                    "PM".to_string()
+                }
+            })
+        } else if rest.starts_with("Q") {
+            index += 1;
+            month_index.map_or_else(String::new, |index| ((index / 3) + 1).to_string())
+        } else if rest.starts_with("TZ") {
+            index += 2;
+            "UTC".to_string()
+        } else {
+            output.push(chars[index]);
+            index += 1;
+            continue;
+        };
+        output.push_str(&token);
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
