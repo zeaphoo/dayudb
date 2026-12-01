@@ -75,7 +75,7 @@
 | Schema | `CREATE/ALTER/DROP SCHEMA`、`schema.table`、`search_path`、`ALTER SCHEMA RENAME` | ✅ | 规范名 `public`/`main`；未限定表/视图/序列/索引/类型/函数按路径解析；rename 迁移数据与依赖对象 |
 | 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES`、`ATTACH/DETACH PARTITION` | ◐ | 父表 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 覆盖子表；ATTACH 校验列/边界；无裁剪、无 `DEFAULT`/`HASH` 分区；父表 `CREATE INDEX`/`MERGE`/`ON CONFLICT` 报 `0A000`（在子表上操作） |
 | 优化 | `ANALYZE`、`EXPLAIN`、`EXPLAIN ANALYZE` | ✅ | 无 `EXPLAIN (BUFFERS)` |
-| 会话 | `SET`/`SHOW`/`RESET` | ✅ | 白名单与语义见 `compatibility.md` 8.6；`DateStyle` 支持 ISO/Postgres/SQL/German；`SET LOCAL` 事务内有效 |
+| 会话 | `SET`/`SHOW`/`RESET` | ✅ | 白名单与语义见 `compatibility.md` 8.6；`DateStyle` 支持 ISO/Postgres/SQL/German 与只给 MDY/DMY/YMD；`SET LOCAL` 事务内有效 |
 | `PREPARE`/`EXECUTE`/`DEALLOCATE` | ✅ | 会话级，跨连接不保留 |
 | | `DECLARE CURSOR`/`FETCH`/`MOVE`/`CLOSE` | ✅ | |
 | | `LISTEN`/`UNLISTEN`/`NOTIFY` | ◐ | 内存实现，不持久化；投递时机与 PG 不同 |

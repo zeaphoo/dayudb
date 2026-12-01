@@ -302,12 +302,13 @@ fn normalize_datestyle(value: &str) -> Result<String> {
     let mut parts = value
         .split(',')
         .map(|part| part.trim().to_ascii_uppercase());
-    let style = parts.next().unwrap_or_default();
-    let style = match style.as_str() {
-        "ISO" => "ISO",
-        "POSTGRES" => "Postgres",
-        "SQL" => "SQL",
-        "GERMAN" => "German",
+    let first = parts.next().unwrap_or_default();
+    let (style, order) = match first.as_str() {
+        "ISO" => ("ISO", "MDY"),
+        "POSTGRES" => ("Postgres", "MDY"),
+        "SQL" => ("SQL", "MDY"),
+        "GERMAN" => ("German", "DMY"),
+        "MDY" | "DMY" | "YMD" => ("ISO", first.as_str()),
         _ => {
             return Err(Error::sql(
                 "0A000",
@@ -315,10 +316,9 @@ fn normalize_datestyle(value: &str) -> Result<String> {
             ))
         }
     };
-    let order = parts.next().unwrap_or_default();
-    let order = match order.as_str() {
-        "" => "MDY",
-        "MDY" | "DMY" | "YMD" => order.as_str(),
+    let order = match parts.next().unwrap_or_default() {
+        second if second.is_empty() => order.to_string(),
+        second if matches!(second.as_str(), "MDY" | "DMY" | "YMD") => second,
         _ => return Err(invalid_value("DateStyle", value)),
     };
     Ok(format!("{style}, {order}"))
