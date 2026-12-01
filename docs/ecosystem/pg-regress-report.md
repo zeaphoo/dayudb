@@ -124,3 +124,9 @@ scripts/pg-report test_setup boolean # 子集
 它在**第一条无主键表** `CREATE TABLE CHAR_TBL(f1 char(4))` 处停下：
 `tables without PRIMARY KEY are not supported`，后续 `COPY`/`INSERT` 因表不存在级联失败。
 因此 `test_setup` 的最后一个阻塞点就是无主键表（已按用户要求放到最后）。
+
+## 无主键表方案
+
+`test_setup` 的最后一个阻塞点（无主键表）已有设计提案：
+`openspec/changes/2026-12-02-rowid-tables/`（隐藏 rowid、每表计数器、
+行键/索引/CDC/备份影响、测试矩阵与实施顺序）。

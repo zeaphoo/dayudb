@@ -126,6 +126,9 @@
 
 ## 2. 阶段 1：ORM/迁移可落地（支柱 B）
 
+> 无主键表（上游回归最后的结构性阻塞）已单独出设计提案：
+> `openspec/changes/2026-12-02-rowid-tables/`（隐藏 rowid 方案）。
+
 - [x] 2.1 `SERIAL`/`BIGSERIAL`/`SMALLSERIAL` 与 `IDENTITY`（`serial-identity` → `2026-12-02-serial-identity`，已归档）
   - 依赖：1.3（int2/int4 范围检查）
   - 范围：`SERIAL`→int4 + 序列 + `nextval` 默认值 + `NOT NULL`；`BIGSERIAL`→int8；
