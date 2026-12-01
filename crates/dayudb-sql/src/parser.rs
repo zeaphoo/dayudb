@@ -3057,9 +3057,10 @@ impl Parser<'_> {
         }
         let name = self.read_object_name()?;
         if self.eat_symbol("(") {
+            let mut args = Vec::new();
             if !self.eat_symbol(")") {
                 loop {
-                    let _ = self.parse_expr()?;
+                    args.push(self.parse_expr()?);
                     if !self.eat_symbol(",") {
                         break;
                     }
@@ -3070,6 +3071,7 @@ impl Parser<'_> {
             let columns = self.parse_alias_columns()?;
             return Ok(FromItem::Function {
                 name,
+                args,
                 alias,
                 columns,
             });

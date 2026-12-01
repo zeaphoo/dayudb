@@ -180,3 +180,12 @@ scripts/pg-report test_setup boolean # 子集
   `variadic`/`FROM generate_series`/`tid` 类型/`DECLARE` 段等明确缺口。
 - `dbsize` 已能执行全部 `pg_size_bytes` 输入，剩余是 `pg_size_pretty` 在个别
   单位边界的舍入差异与 numeric 输出格式；`tsrf` 还缺 `FROM generate_series` 和嵌套 SRF。
+
+## 批 8：表函数与嵌套 SRF
+
+- `FROM generate_series(...)`、`FROM unnest(array)` 已返回真实行；未知表函数改为 `42883`。
+- 投影中的 SRF 参数可递归展开（如 `generate_series(1, generate_series(1,3))`），
+  多个 SRF 参数按位置 zip，标量广播。
+- `FROM` 中嵌套 SRF 返回 `0A000`，文案与 PG 一致。
+- `tsrf` 前半部分已能执行；剩余差异为 `EXPLAIN (VERBOSE)`、多个顶层 SRF 的
+  ProjectSet 交错顺序，以及聚合/HAVING 中的 SRF。

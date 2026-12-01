@@ -425,6 +425,7 @@ pub enum FromItem {
     },
     Function {
         name: String,
+        args: Vec<Expr>,
         alias: String,
         columns: Option<Vec<String>>,
     },

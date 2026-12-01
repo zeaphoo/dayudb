@@ -256,3 +256,54 @@ fn null_counts_and_size_helpers() {
         "10 kB"
     );
 }
+
+#[test]
+fn generate_series_in_from_and_nested_srf() {
+    let mut session = session();
+    let result = session
+        .query("SELECT * FROM generate_series(1, 3)", &[])
+        .unwrap();
+    assert_eq!(result.columns[0].name, "generate_series");
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row[0].format())
+            .collect::<Vec<_>>(),
+        vec!["1", "2", "3"]
+    );
+
+    let result = session
+        .query("SELECT generate_series(1, generate_series(1, 3))", &[])
+        .unwrap();
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row[0].format())
+            .collect::<Vec<_>>(),
+        vec!["1", "1", "2", "1", "2", "3"]
+    );
+    let result = session
+        .query(
+            "SELECT generate_series(generate_series(1,3), generate_series(2, 4))",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row[0].format())
+            .collect::<Vec<_>>(),
+        vec!["1", "2", "2", "3", "3", "4"]
+    );
+
+    let error = session
+        .query(
+            "SELECT * FROM generate_series(1, generate_series(1, 3))",
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "0A000");
+}

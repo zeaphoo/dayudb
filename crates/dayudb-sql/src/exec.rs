@@ -1246,6 +1246,91 @@ fn srf_name(expr: &Expr) -> Option<&str> {
     }
 }
 
+fn srf_arg_values(
+    expr: &Expr,
+    env: &Env<'_>,
+    ctx: &mut ExecContext,
+    params: &[Value],
+) -> Result<Vec<Value>> {
+    if let Some(name) = srf_name(expr) {
+        return eval_srf(name, expr, env, ctx, params);
+    }
+    Ok(vec![eval(expr, env, ctx, params)?])
+}
+
+fn pick_srf_value(values: &[Value], index: usize) -> Option<Value> {
+    match values.len() {
+        0 => None,
+        1 => Some(values[0].clone()),
+        _ => values.get(index).cloned(),
+    }
+}
+
+fn eval_generate_series_values(
+    args: &[Expr],
+    env: &Env<'_>,
+    ctx: &mut ExecContext,
+    params: &[Value],
+) -> Result<Vec<Value>> {
+    let Some(start_expr) = args.first() else {
+        return Err(Error::sql(
+            "42883",
+            "generate_series requires at least 2 arguments",
+        ));
+    };
+    let Some(stop_expr) = args.get(1) else {
+        return Err(Error::sql(
+            "42883",
+            "generate_series requires at least 2 arguments",
+        ));
+    };
+    let starts = srf_arg_values(start_expr, env, ctx, params)?;
+    let stops = srf_arg_values(stop_expr, env, ctx, params)?;
+    let steps = match args.get(2) {
+        Some(step) => srf_arg_values(step, env, ctx, params)?,
+        None => vec![Value::BigInt(1)],
+    };
+    let width = starts.len().max(stops.len()).max(steps.len());
+    let mut values = Vec::new();
+    for index in 0..width {
+        let (Some(start), Some(stop), Some(step)) = (
+            pick_srf_value(&starts, index),
+            pick_srf_value(&stops, index),
+            pick_srf_value(&steps, index),
+        ) else {
+            continue;
+        };
+        if start.is_null() || stop.is_null() || step.is_null() {
+            continue;
+        }
+        let (Value::BigInt(mut current), Value::BigInt(stop), Value::BigInt(step)) =
+            (start, stop, step)
+        else {
+            return Err(Error::sql(
+                "42804",
+                "generate_series arguments must be integers",
+            ));
+        };
+        if step == 0 {
+            return Err(Error::sql("22023", "step size cannot equal zero"));
+        }
+        while (step > 0 && current <= stop) || (step < 0 && current >= stop) {
+            values.push(Value::BigInt(current));
+            if values.len() > 1_000_000 {
+                return Err(Error::sql(
+                    "54000",
+                    "generate_series result exceeds 1000000 rows",
+                ));
+            }
+            let Some(next) = current.checked_add(step) else {
+                break;
+            };
+            current = next;
+        }
+    }
+    Ok(values)
+}
+
 fn eval_srf(
     name: &str,
     expr: &Expr,
@@ -1261,69 +1346,7 @@ fn eval_srf(
             let value = scalar_arg(args, 0, env, ctx, params, name)?;
             parse_array_items(&value)
         }
-        "generate_series" => {
-            let start = match scalar_arg(args, 0, env, ctx, params, name)? {
-                Value::BigInt(value) => value,
-                Value::Null => return Ok(Vec::new()),
-                other => {
-                    return Err(Error::sql(
-                        "42804",
-                        format!(
-                            "generate_series start must be an integer, got {}",
-                            other.type_name()
-                        ),
-                    ))
-                }
-            };
-            let stop = match scalar_arg(args, 1, env, ctx, params, name)? {
-                Value::BigInt(value) => value,
-                Value::Null => return Ok(Vec::new()),
-                other => {
-                    return Err(Error::sql(
-                        "42804",
-                        format!(
-                            "generate_series stop must be an integer, got {}",
-                            other.type_name()
-                        ),
-                    ))
-                }
-            };
-            let step = match args.get(2) {
-                Some(_) => match scalar_arg(args, 2, env, ctx, params, name)? {
-                    Value::BigInt(value) => value,
-                    Value::Null => return Ok(Vec::new()),
-                    other => {
-                        return Err(Error::sql(
-                            "42804",
-                            format!(
-                                "generate_series step must be an integer, got {}",
-                                other.type_name()
-                            ),
-                        ))
-                    }
-                },
-                None => 1,
-            };
-            if step == 0 {
-                return Err(Error::sql("22023", "step size cannot equal zero"));
-            }
-            let mut values = Vec::new();
-            let mut current = start;
-            while (step > 0 && current <= stop) || (step < 0 && current >= stop) {
-                values.push(Value::BigInt(current));
-                if values.len() > 1_000_000 {
-                    return Err(Error::sql(
-                        "54000",
-                        "generate_series result exceeds 1000000 rows",
-                    ));
-                }
-                let Some(next) = current.checked_add(step) else {
-                    break;
-                };
-                current = next;
-            }
-            Ok(values)
-        }
+        "generate_series" => eval_generate_series_values(args, env, ctx, params),
         "generate_subscripts" => {
             let value = scalar_arg(args, 0, env, ctx, params, name)?;
             let dimension = match args.get(1) {
@@ -4174,20 +4197,61 @@ fn build_from(
             }
             Ok(relation)
         }
-        FromItem::Function { alias, columns, .. } => Ok(Relation {
-            columns: {
-                let mut columns_meta = vec![ColumnMeta {
-                    qualifier: Some(alias.clone()),
-                    name: "value".into(),
-                    ty: ColumnType::Text,
-                    declared: DeclaredColumn::default(),
-                }];
-                apply_column_aliases(&mut columns_meta, columns.as_deref())?;
-                columns_meta
-            },
-            rows: Vec::new(),
-            keys: Vec::new(),
-        }),
+        FromItem::Function {
+            name,
+            args,
+            alias,
+            columns,
+        } => {
+            if args.iter().any(|arg| srf_name(arg).is_some()) {
+                return Err(Error::sql(
+                    "0A000",
+                    "set-returning functions must appear at top level of FROM",
+                ));
+            }
+            let empty = Vec::new();
+            let env = Env {
+                columns: &[],
+                row: &empty,
+                outer: None,
+            };
+            let (ty, values) = match name.as_str() {
+                "generate_series" => (
+                    ColumnType::BigInt,
+                    eval_generate_series_values(args, &env, ctx, params)?,
+                ),
+                "unnest" => {
+                    let expression = Expr::Func {
+                        name: name.clone(),
+                        args: args.clone(),
+                        star: false,
+                        order_by: Vec::new(),
+                    };
+                    (
+                        ColumnType::Text,
+                        eval_srf("unnest", &expression, &env, ctx, params)?,
+                    )
+                }
+                _ => {
+                    return Err(Error::sql(
+                        "42883",
+                        format!("function \"{name}\" does not exist"),
+                    ));
+                }
+            };
+            let mut columns_meta = vec![ColumnMeta {
+                qualifier: Some(alias.clone()),
+                name: alias.clone(),
+                ty,
+                declared: DeclaredColumn::default(),
+            }];
+            apply_column_aliases(&mut columns_meta, columns.as_deref())?;
+            Ok(Relation {
+                columns: columns_meta,
+                rows: values.into_iter().map(|value| vec![value]).collect(),
+                keys: Vec::new(),
+            })
+        }
         FromItem::Join {
             left,
             right,
@@ -4486,11 +4550,20 @@ fn from_columns(
             }
             Ok(columns_meta)
         }
-        FromItem::Function { alias, columns, .. } => {
+        FromItem::Function {
+            name,
+            alias,
+            columns,
+            ..
+        } => {
             let mut columns_meta = vec![ColumnMeta {
                 qualifier: Some(alias.clone()),
-                name: "value".into(),
-                ty: ColumnType::Text,
+                name: alias.clone(),
+                ty: if name == "generate_series" {
+                    ColumnType::BigInt
+                } else {
+                    ColumnType::Text
+                },
                 declared: DeclaredColumn::default(),
             }];
             apply_column_aliases(&mut columns_meta, columns.as_deref())?;
