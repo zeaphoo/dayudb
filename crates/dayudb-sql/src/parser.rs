@@ -498,6 +498,97 @@ impl Parser<'_> {
                 })
             };
         }
+        if self.eat_word("copy") {
+            let table = self.object_name()?;
+            let columns = if matches!(self.peek(), TokenKind::Symbol("(")) {
+                self.parse_column_list()?
+            } else {
+                Vec::new()
+            };
+            let to = if self.eat_word("to") {
+                true
+            } else if self.eat_word("from") {
+                false
+            } else {
+                return Err(Error::at("42601", "expected FROM or TO", self.pos()));
+            };
+            if self.eat_word("stdin") || self.eat_word("stdout") {
+                return Err(Error::at(
+                    "0A000",
+                    "COPY STDIN/STDOUT must be handled by the protocol layer",
+                    self.pos(),
+                ));
+            }
+            let path = match self.next() {
+                TokenKind::String(path) => path,
+                _ => return Err(Error::at("42601", "expected a file path", self.pos())),
+            };
+            let mut delimiter = '\t';
+            let mut null = "\\N".to_string();
+            let mut header = false;
+            if self.eat_word("with") {
+                if self.eat_symbol("(") {
+                    loop {
+                        let option = self.ident()?;
+                        match option.as_str() {
+                            "header" => {
+                                header = !matches!(
+                                    self.peek(),
+                                    TokenKind::Word(word) if word.eq_ignore_ascii_case("false")
+                                );
+                                self.eat_word("true");
+                                self.eat_word("false");
+                            }
+                            "delimiter" => {
+                                if let TokenKind::String(value) = self.next() {
+                                    delimiter = value.chars().next().unwrap_or('\t');
+                                }
+                            }
+                            "null" => {
+                                if let TokenKind::String(value) = self.next() {
+                                    null = value;
+                                }
+                            }
+                            "format" => {
+                                let format = self.ident()?;
+                                if format != "text" {
+                                    return Err(Error::at(
+                                        "0A000",
+                                        "COPY only supports FORMAT text",
+                                        self.pos(),
+                                    ));
+                                }
+                            }
+                            other => {
+                                return Err(Error::at(
+                                    "0A000",
+                                    format!("COPY option \"{other}\" is not supported"),
+                                    self.pos(),
+                                ));
+                            }
+                        }
+                        if !self.eat_symbol(",") {
+                            break;
+                        }
+                    }
+                    self.expect_symbol(")")?;
+                } else {
+                    self.eat_word("csv");
+                    if self.eat_word("header") {
+                        header = true;
+                    }
+                }
+            }
+            return Ok(Statement::CopyFile {
+                table,
+                columns,
+                to,
+                path,
+                delimiter,
+                null,
+                header,
+            });
+        }
         if self.eat_word("lock") {
             self.eat_word("table");
             let mut tables = Vec::new();
@@ -665,6 +756,27 @@ impl Parser<'_> {
         if self.eat_word("user") {
             return self.parse_create_role(true);
         }
+        if self.eat_word("tablespace") {
+            let name = self.object_name()?;
+            if self.eat_word("with") {
+                // WITH (option = value, ...)
+                self.expect_symbol("(")?;
+                loop {
+                    let _ = self.ident()?;
+                    self.eat_symbol("=");
+                    let _ = self.next();
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+            }
+            self.expect_word("location")?;
+            if !matches!(self.next(), TokenKind::String(_)) {
+                return Err(Error::at("42601", "expected a location", self.pos()));
+            }
+            return Ok(Statement::CreateTablespace { name });
+        }
         if self.eat_word("type") {
             let name = self.object_name()?;
             self.expect_word("as")?;
@@ -735,7 +847,8 @@ impl Parser<'_> {
         if self.eat_word("policy") {
             return self.parse_create_policy();
         }
-        // `UNLOGGED` 没有独立持久化语义：按普通表处理（Fjall 统一持久化）。
+        // TEMP/UNLOGGED 没有独立持久化/会话语义：按普通表处理（文档标注）。
+        let _temp = self.eat_word("temp") || self.eat_word("temporary");
         let _unlogged = self.eat_word("unlogged");
         if self.eat_word("table") {
             return self.parse_create_table();
@@ -885,6 +998,23 @@ impl Parser<'_> {
                 "table inheritance is not supported",
                 self.pos(),
             ));
+        }
+        loop {
+            if self.eat_word("with") {
+                self.expect_symbol("(")?;
+                self.skip_option_list()?;
+            } else if self.eat_word("tablespace") {
+                let _ = self.object_name()?;
+            } else if self.eat_word("on") {
+                self.expect_word("commit")?;
+                if self.eat_word("preserve") || self.eat_word("delete") {
+                    self.expect_word("rows")?;
+                } else {
+                    self.eat_word("drop");
+                }
+            } else {
+                break;
+            }
         }
         let partition_by = if self.eat_word("partition") {
             self.expect_word("by")?;
@@ -1316,28 +1446,36 @@ impl Parser<'_> {
         })
     }
 
-    /// 只接受 `ON [TABLE] name`，其它对象类型（`ALL TABLES IN SCHEMA` 等）返回 `0A000`。
-    fn expect_on_table(&mut self) -> Result<()> {
-        if self.eat_word("on") {
-            self.eat_word("table");
-            return Ok(());
+    /// 解析 `GRANT/REVOKE ... ON` 的目标：表或 schema（单 schema 下 schema 为空操作）。
+    fn parse_grant_target(&mut self) -> Result<(bool, Vec<String>)> {
+        if !self.eat_word("on") {
+            return Err(Error::at("42601", "expected ON", self.pos()));
         }
-        let pos = self.pos();
-        let word = match self.peek() {
-            TokenKind::Word(word) => word.to_ascii_lowercase(),
-            _ => String::new(),
-        };
-        if matches!(
-            word.as_str(),
-            "all" | "tables" | "in" | "schema" | "database" | "sequence" | "function" | "type"
-        ) {
-            return Err(Error::at(
-                "0A000",
-                "only GRANT/REVOKE ... ON table is supported",
-                pos,
-            ));
+        if self.eat_word("schema") {
+            let mut names = Vec::new();
+            loop {
+                names.push(self.object_name()?);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            return Ok((true, names));
         }
-        Err(Error::at("42601", "expected ON", pos))
+        if self.eat_word("all") {
+            self.expect_word("tables")?;
+            self.expect_word("in")?;
+            self.expect_word("schema")?;
+            return Ok((true, vec![self.object_name()?]));
+        }
+        self.eat_word("table");
+        let mut tables = Vec::new();
+        loop {
+            tables.push(self.ident()?);
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        Ok((false, tables))
     }
 
     fn parse_privilege_list(&mut self) -> Result<Vec<String>> {
@@ -1379,21 +1517,7 @@ impl Parser<'_> {
 
     fn parse_grant(&mut self) -> Result<Statement> {
         let privileges = self.parse_privilege_list()?;
-        self.expect_on_table()?;
-        if self.eat_word("all") {
-            return Err(Error::at(
-                "0A000",
-                "GRANT ... ON ALL TABLES IN SCHEMA is not supported",
-                self.pos(),
-            ));
-        }
-        let mut tables = Vec::new();
-        loop {
-            tables.push(self.ident()?);
-            if !self.eat_symbol(",") {
-                break;
-            }
-        }
+        let (schema, tables) = self.parse_grant_target()?;
         self.expect_word("to")?;
         let mut grantees = Vec::new();
         loop {
@@ -1419,6 +1543,7 @@ impl Parser<'_> {
             privileges,
             tables,
             grantees,
+            schema,
         })
     }
 
@@ -1433,14 +1558,7 @@ impl Parser<'_> {
             ));
         }
         let privileges = self.parse_privilege_list()?;
-        self.expect_on_table()?;
-        let mut tables = Vec::new();
-        loop {
-            tables.push(self.ident()?);
-            if !self.eat_symbol(",") {
-                break;
-            }
-        }
+        let (schema, tables) = self.parse_grant_target()?;
         self.expect_word("from")?;
         let mut grantees = Vec::new();
         loop {
@@ -1458,6 +1576,7 @@ impl Parser<'_> {
             privileges,
             tables,
             grantees,
+            schema,
         })
     }
 
@@ -1651,6 +1770,18 @@ impl Parser<'_> {
         Err(Error::at("42601", "expected TABLE after ALTER", self.pos()))
     }
 
+    fn skip_option_list(&mut self) -> Result<()> {
+        loop {
+            if self.eat_symbol(")") {
+                return Ok(());
+            }
+            if matches!(self.peek(), TokenKind::Eof) {
+                return Err(Error::at("42601", "unterminated option list", self.pos()));
+            }
+            self.next();
+        }
+    }
+
     fn parse_alter_table_action(&mut self) -> Result<AlterTableAction> {
         if self.eat_word("rename") {
             if self.eat_word("to") {
@@ -1752,6 +1883,40 @@ impl Parser<'_> {
                 self.ident()?
             };
             return Ok(AlterTableAction::OwnerTo(role));
+        }
+        if self.eat_word("set") {
+            if self.eat_symbol("(") {
+                self.skip_option_list()?;
+                return Ok(AlterTableAction::Noop("ALTER TABLE SET options".into()));
+            }
+            if self.eat_word("tablespace") {
+                let _ = self.object_name()?;
+                return Ok(AlterTableAction::Noop("ALTER TABLE SET TABLESPACE".into()));
+            }
+            if self.eat_word("logged") || self.eat_word("unlogged") {
+                return Ok(AlterTableAction::Noop("ALTER TABLE SET LOGGED".into()));
+            }
+            return Err(Error::at(
+                "42601",
+                "expected (options), TABLESPACE or LOGGED after SET",
+                self.pos(),
+            ));
+        }
+        if self.eat_word("reset") {
+            if self.eat_symbol("(") {
+                self.skip_option_list()?;
+                return Ok(AlterTableAction::Noop("ALTER TABLE RESET options".into()));
+            }
+            return Err(Error::at(
+                "42601",
+                "expected (options) after RESET",
+                self.pos(),
+            ));
+        }
+        if self.eat_word("cluster") {
+            self.eat_word("on");
+            let _ = self.ident()?;
+            return Ok(AlterTableAction::Noop("ALTER TABLE CLUSTER ON".into()));
         }
         if self.eat_word("alter") {
             self.eat_word("column");
@@ -1993,6 +2158,16 @@ impl Parser<'_> {
             }
         }
         self.expect_symbol(")")?;
+        loop {
+            if self.eat_word("include") || self.eat_word("with") {
+                self.expect_symbol("(")?;
+                self.skip_option_list()?;
+            } else if self.eat_word("tablespace") {
+                let _ = self.object_name()?;
+            } else {
+                break;
+            }
+        }
         let predicate = if self.eat_word("where") {
             Some(self.parse_expression_text()?)
         } else {
@@ -2336,6 +2511,13 @@ impl Parser<'_> {
             let if_exists = self.parse_if_exists()?;
             return Ok(Statement::DropRole {
                 name: self.ident()?,
+                if_exists,
+            });
+        }
+        if self.eat_word("tablespace") {
+            let if_exists = self.parse_if_exists()?;
+            return Ok(Statement::DropTablespace {
+                name: self.object_name()?,
                 if_exists,
             });
         }

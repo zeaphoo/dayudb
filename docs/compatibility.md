@@ -181,6 +181,11 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 这两份文件由实测产生，改动 SQL 能力时**必须同步更新**，否则视为文档缺陷。
 
+服务端文件 `COPY ... FROM/TO '<path>'`（文本、需超级用户）、`CREATE TABLESPACE` /
+`TABLESPACE` 子句、`ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON`
+已支持（物理/存储参数为空操作）；`CREATE TEMP TABLE` 按普通表处理，**没有会话级隔离**；
+`GRANT/REVOKE ... ON SCHEMA` 在单 schema 下为空操作。
+
 `FROM ... AS x(a,b)`、`IS [NOT] TRUE/FALSE/UNKNOWN`、`0b/0o/0x` 字面量、
 `pg_input_is_valid()` 已支持；`VACUUM` 接受为空操作（Fjall 无 vacuum/回收语义），
 `CREATE TABLE ... INHERITS` 返回 `0A000`。
@@ -303,7 +308,7 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | `search_path`、`application_name` 等白名单参数 | 已存储并可 `SHOW` |
 | `REFRESH ... CONCURRENTLY`、`DECLARE ... BINARY CURSOR`、非默认 `COLLATE`、`EXPLAIN VERBOSE`、`ANALYZE VERBOSE`、`CREATE SEQUENCE ... AS <type>`、`PREPARE (types)` | 报错（`0A000`） |
 | 启动包 `options`、`replication`、非 UTF8 `client_encoding` | 握手报错（`0A000`） |
-| `CREATE TABLE ... WITH (...)`、`TRUNCATE ... RESTART IDENTITY`、`SET TRANSACTION READ ONLY` | 报错（`42601`） |
+| `TRUNCATE ... RESTART IDENTITY`、`SET TRANSACTION READ ONLY`、`CREATE TABLE ... INHERITS` | 报错（`42601`/`0A000`） |
 | `INT[]` 列类型 | 报错（`0A000`）；表达式下标/字段访问保留解析（psql `\d` 依赖） |
 | `DROP FUNCTION f(types)` 的签名列表 | 接受（无函数重载，名字唯一） |
 

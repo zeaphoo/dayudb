@@ -110,3 +110,17 @@ scripts/pg-report test_setup boolean # 子集
 - 剩余 Top：`relation ... does not exist`（129，仍是 test_setup 无主键表级联）、
   `tables without PRIMARY KEY`（16）、`COPY ... FROM 'file'`（服务端文件 COPY，7）、
   `value out of range`（与 PG 仅文案差异）。
+
+## 批 3 修复后复测（test_setup）
+
+`test_setup` 现在能越过以下语句：
+
+- `GRANT ALL ON SCHEMA public TO public`（空操作）
+- `SET allow_in_place_tablespaces`（接受）
+- `CREATE TABLESPACE ... LOCATION ''`（空操作）
+- `CREATE TEMP TABLE`（按普通表）
+- `VACUUM`（空操作）
+
+它在**第一条无主键表** `CREATE TABLE CHAR_TBL(f1 char(4))` 处停下：
+`tables without PRIMARY KEY are not supported`，后续 `COPY`/`INSERT` 因表不存在级联失败。
+因此 `test_setup` 的最后一个阻塞点就是无主键表（已按用户要求放到最后）。

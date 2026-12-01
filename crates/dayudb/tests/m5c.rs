@@ -271,9 +271,15 @@ fn unsupported_grant_forms_are_rejected() {
         "0A000"
     );
     assert_eq!(state(&db, "alice", "GRANT SELECT ON t TO carol"), "42704");
+    // 缺少 ON 的写法是语法错误；`ON ALL TABLES IN SCHEMA` 在单 schema 下接受。
     assert_eq!(
         state(&db, "alice", "GRANT ALL TABLES IN SCHEMA main TO bob"),
-        "0A000"
+        "42601"
+    );
+    exec(
+        &db,
+        "alice",
+        "GRANT SELECT ON ALL TABLES IN SCHEMA main TO bob",
     );
 }
 

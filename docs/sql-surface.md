@@ -64,13 +64,17 @@
 | | `CREATE/DROP TRIGGER` | ✅ | 仅 `FOR EACH ROW`；BEFORE 不能改写行 |
 | | `CREATE TYPE ... AS ENUM` / `CREATE DOMAIN` | ◐ | 存储为 `TEXT`；无 `ALTER TYPE/DOMAIN` |
 | | `CREATE/DROP POLICY` | ✅ | 无 `ALTER POLICY` |
-| | `CREATE/DROP ROLE`、`GRANT`/`REVOKE` | ◐ | 仅表级权限；`CREATE ROLE` 的角色不能用于登录（见运维文档） |
+| | `CREATE/DROP ROLE`、`GRANT`/`REVOKE` | ◐ | 表级权限；`ON SCHEMA`/`ALL TABLES IN SCHEMA` 为空操作 |
+| `CREATE/DROP TABLESPACE`、`TABLESPACE` 子句 | ◐ | 接受为空操作 |
+| `ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON` | ◐ | 接受为空操作 |
+| `CREATE TEMP TABLE` | ◐ | 按普通表处理（无会话隔离） |
 | 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES` | ◐ | 无裁剪、无 `ATTACH/DETACH`、无 `DEFAULT`/`HASH` 分区 |
 | 优化 | `ANALYZE`、`EXPLAIN`、`EXPLAIN ANALYZE` | ✅ | 无 `EXPLAIN (BUFFERS)` |
 | 会话 | `SET`/`SHOW`/`RESET` | ✅ | 白名单与语义见 `compatibility.md` 8.6；`SET LOCAL` 事务内有效 |
 | `PREPARE`/`EXECUTE`/`DEALLOCATE` | ✅ | 会话级，跨连接不保留 |
 | | `DECLARE CURSOR`/`FETCH`/`MOVE`/`CLOSE` | ✅ | |
 | | `LISTEN`/`UNLISTEN`/`NOTIFY` | ◐ | 内存实现，不持久化；投递时机与 PG 不同 |
+| | `COPY ... FROM/TO <file>` | ◐ | 仅文本格式与 DELIMITER/NULL/HEADER；需超级用户 |
 | | `COPY ... FROM STDIN` / `TO STDOUT` | ◐ | 仅文本格式，无 `CSV`/`BINARY` |
 | 其它 | `SET TRANSACTION` 事务特性 | ✅ | |
 | | `LOCK [TABLE] t IN <mode> MODE [NOWAIT]` | ◐ | 8 种模式映射为共享/排他两类；事务外 `25P01`；`NOWAIT` → `55P03` |

@@ -51,11 +51,30 @@ pub enum Statement {
         privileges: Vec<String>,
         tables: Vec<String>,
         grantees: Vec<String>,
+        /// `ON SCHEMA` / `ON ALL TABLES IN SCHEMA`：单 schema 下按空操作处理。
+        schema: bool,
     },
     Revoke {
         privileges: Vec<String>,
         tables: Vec<String>,
         grantees: Vec<String>,
+        schema: bool,
+    },
+    CopyFile {
+        table: String,
+        columns: Vec<String>,
+        to: bool,
+        path: String,
+        delimiter: char,
+        null: String,
+        header: bool,
+    },
+    CreateTablespace {
+        name: String,
+    },
+    DropTablespace {
+        name: String,
+        if_exists: bool,
     },
     CreateMaterializedView {
         name: String,
@@ -475,6 +494,8 @@ pub enum AlterTableAction {
         column: String,
         target: CastType,
     },
+    /// `ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON`：接受为空操作。
+    Noop(String),
     AddForeignKey(ForeignDef),
     DropConstraint {
         name: String,

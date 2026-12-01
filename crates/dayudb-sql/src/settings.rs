@@ -109,6 +109,11 @@ pub fn set(name: &str, raw: &str) -> Result<(String, String)> {
     let key = normalize_name(name);
     let value = unquote(raw);
     let canonical = match key.as_str() {
+        "allow_in_place_tablespaces" => match value.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => "on".to_string(),
+            "off" | "false" | "0" => "off".to_string(),
+            _ => return Err(invalid_value("allow_in_place_tablespaces", &value)),
+        },
         "application_name" => truncate(&value, 63),
         "client_encoding" => match value.to_ascii_uppercase().as_str() {
             "UTF8" | "UTF-8" | "UNICODE" => "UTF8".to_string(),

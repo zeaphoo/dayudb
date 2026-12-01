@@ -43,8 +43,8 @@ fn silent_entries_must_error() {
         ("PREPARE p (INT) AS SELECT 1", "0A000"),
         // 语法上不支持、必须报错而不是忽略
         (
-            "CREATE TABLE w (id BIGINT PRIMARY KEY) WITH (fillfactor = 70)",
-            "42601",
+            "CREATE TABLE w (id BIGINT PRIMARY KEY) INHERITS (t)",
+            "0A000",
         ),
         ("TRUNCATE t RESTART IDENTITY", "42601"),
         ("SET TRANSACTION READ ONLY", "42601"),

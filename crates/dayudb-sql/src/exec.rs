@@ -4732,12 +4732,41 @@ pub(crate) fn execute_mutation(
             privileges,
             tables,
             grantees,
-        } => grant(tx, ctx, &privileges, &tables, &grantees),
+            schema,
+        } => {
+            if schema {
+                // 单 schema：schema 级授权视为空操作。
+                Ok(QueryResult::empty())
+            } else {
+                grant(tx, ctx, &privileges, &tables, &grantees)
+            }
+        }
         Statement::Revoke {
             privileges,
             tables,
             grantees,
-        } => revoke(tx, ctx, &privileges, &tables, &grantees),
+            schema,
+        } => {
+            if schema {
+                Ok(QueryResult::empty())
+            } else {
+                revoke(tx, ctx, &privileges, &tables, &grantees)
+            }
+        }
+        Statement::CopyFile {
+            table,
+            columns,
+            to,
+            path,
+            delimiter,
+            null,
+            header,
+        } => copy_file(
+            tx, ctx, &table, &columns, to, &path, delimiter, &null, header, params,
+        ),
+        Statement::CreateTablespace { .. } | Statement::DropTablespace { .. } => {
+            Ok(QueryResult::empty())
+        }
         Statement::CreatePolicy {
             name,
             table,
@@ -9305,6 +9334,7 @@ fn alter_table_action(
         AlterTableAction::AlterColumnType { column, target } => {
             alter_column_type(tx, ctx, table, &column, &target, params)
         }
+        AlterTableAction::Noop(_) => Ok(QueryResult::empty()),
         AlterTableAction::AddForeignKey(def) => add_foreign_key(tx, ctx, table, def),
         AlterTableAction::DropConstraint {
             name,
@@ -9385,6 +9415,184 @@ fn alter_column_type(
     }
     catalog::put_table(tx, &table)?;
     Ok(QueryResult::empty())
+}
+
+/// 服务端文件 COPY（文本格式）；需要超级用户。
+#[allow(clippy::too_many_arguments)]
+fn copy_file(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    table_name: &str,
+    columns: &[String],
+    to: bool,
+    path: &str,
+    delimiter: char,
+    null: &str,
+    header: bool,
+    params: &[Value],
+) -> Result<QueryResult> {
+    let table = load_table(tx.as_read(), table_name)?;
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql(
+            "42501",
+            "permission denied to COPY to/from a file",
+        ));
+    }
+    let targets: Vec<usize> = if columns.is_empty() {
+        (0..table.columns.len()).collect()
+    } else {
+        columns
+            .iter()
+            .map(|name| {
+                table
+                    .column(name)
+                    .map(|(index, _)| index)
+                    .ok_or_else(|| Error::sql("42703", format!("column \"{name}\" does not exist")))
+            })
+            .collect::<Result<_>>()?
+    };
+    if to {
+        require_privilege(tx.as_read(), ctx, &table, Privilege::Select)?;
+        let mut output = String::new();
+        if header {
+            let names = targets
+                .iter()
+                .map(|index| table.columns[*index].name.as_str())
+                .collect::<Vec<_>>()
+                .join(&delimiter.to_string());
+            output.push_str(&names);
+            output.push('\n');
+        }
+        let mut count = 0u64;
+        for (_, row) in scan_rows(tx.as_read(), &table)? {
+            let fields = targets
+                .iter()
+                .map(|index| {
+                    if row[*index].is_null() {
+                        null.to_string()
+                    } else {
+                        copy_escape(&row[*index].format(), delimiter)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(&delimiter.to_string());
+            output.push_str(&fields);
+            output.push('\n');
+            count += 1;
+        }
+        std::fs::write(path, output).map_err(|error| {
+            Error::sql(
+                "58P01",
+                format!("could not write COPY file \"{path}\": {error}"),
+            )
+        })?;
+        return Ok(QueryResult {
+            affected: count,
+            ..QueryResult::empty()
+        });
+    }
+    require_privilege(tx.as_read(), ctx, &table, Privilege::Insert)?;
+    let content = std::fs::read_to_string(path).map_err(|error| {
+        Error::sql(
+            "58P01",
+            format!("could not open COPY file \"{path}\": {error}"),
+        )
+    })?;
+    let mut rows = Vec::new();
+    for (line_number, line) in content.lines().enumerate() {
+        if header && line_number == 0 {
+            continue;
+        }
+        if line == "\\." {
+            break;
+        }
+        let fields = line.split(delimiter).collect::<Vec<_>>();
+        if fields.len() != targets.len() {
+            return Err(Error::sql(
+                "22P04",
+                format!(
+                    "COPY row {line_number}: expected {} fields but found {}",
+                    targets.len(),
+                    fields.len()
+                ),
+            ));
+        }
+        let mut values = vec![Expr::Literal(Value::Null); table.columns.len()];
+        for (field, index) in fields.iter().zip(&targets) {
+            let column = &table.columns[*index];
+            let value = if *field == null {
+                Value::Null
+            } else {
+                // COPY 文本输入按列类型解析（数字/日期等），再交给写入路径做声明约束。
+                cast(Value::Text(copy_unescape(field)), column.ty)?
+            };
+            values[*index] = Expr::Literal(value);
+        }
+        rows.push(values);
+    }
+    let columns_option = if columns.is_empty() {
+        None
+    } else {
+        Some(columns)
+    };
+    let affected = insert(
+        tx,
+        ctx,
+        table_name,
+        columns_option,
+        &rows,
+        None,
+        None,
+        &[],
+        None,
+        params,
+    )?
+    .affected;
+    Ok(QueryResult {
+        affected,
+        ..QueryResult::empty()
+    })
+}
+
+fn copy_escape(text: &str, delimiter: char) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other if other == delimiter => {
+                out.push('\\');
+                out.push(other);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn copy_unescape(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000c}'),
+            Some('v') => out.push('\u{000b}'),
+            Some('\\') => out.push('\\'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn rename_table(
