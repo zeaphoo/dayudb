@@ -69,6 +69,20 @@ pub enum Statement {
         object: String,
         comment: Option<String>,
     },
+    CreateSchema {
+        name: String,
+        owner: Option<String>,
+        if_not_exists: bool,
+    },
+    DropSchema {
+        name: String,
+        if_exists: bool,
+        cascade: bool,
+    },
+    AlterSchema {
+        name: String,
+        owner: Option<String>,
+    },
     CreateDatabase {
         name: String,
     },

@@ -55,7 +55,7 @@
 
 | ID | 缺口 | 影响 | 复杂度 | 决策 / 验收 |
 | --- | --- | --- | --- | --- |
-| A1 | 多 schema：`CREATE/ALTER/DROP SCHEMA`、schema 限定对象、`search_path` | ORM、psql `\dn`、迁移脚本 | L | 实现 catalog schema + 对象解析；未知 schema 仍 `3F000`；同名表跨 schema 不冲突 |
+| A1 | 多 schema：`CREATE/ALTER/DROP SCHEMA`、schema 限定对象、`search_path` | ORM、psql `\dn`、迁移脚本 | L | **部分完成**：schema 对象/限定名/CASCADE 已实现；`search_path` 与 schema rename 待做 |
 | A2 | DDL 迁移：`ALTER TABLE ADD/DROP CONSTRAINT`、`ADD PRIMARY KEY`、`SET SCHEMA`、`CREATE TABLE LIKE` | Flyway/Liquibase/Django | L | 每项独立 change；主键新增需重写行键，必须单独设计 |
 | A3 | Catalog/introspection：`pg_get_viewdef`、`pg_index*_has_property`、`has_*_privilege`、`current_setting`、`pg_get_function_*` | psql `\d`、ORM 反射 | M | 只做 psql/ORM 实际调用的签名；不实现完整 `pg_catalog` |
 | A4 | 日期时间/格式化：DateStyle（`ISO`/`Postgres`/`SQL`/`German`）、`to_timestamp`、数字 `to_char`、`to_date` 更多掩码 | 报表、ORM 默认值 | L | 先 DateStyle + `to_timestamp`；数字 `to_char` 单独 change |

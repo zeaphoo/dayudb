@@ -2608,6 +2608,57 @@ fn eval_scalar_function(
             };
             Value::Text(crate::value::to_char(&value, &pattern)?)
         }
+        "to_timestamp" => {
+            if args.len() == 1 {
+                let value = scalar_arg(args, 0, env, ctx, params, name)?;
+                if value.is_null() {
+                    return Ok(Some(Value::Null));
+                }
+                let micros = match value {
+                    Value::BigInt(seconds) => seconds.saturating_mul(1_000_000),
+                    Value::Double(seconds) => (seconds * 1_000_000.0) as i64,
+                    Value::Numeric(seconds) => {
+                        (seconds.to_f64().unwrap_or_default() * 1_000_000.0) as i64
+                    }
+                    other => {
+                        return Err(Error::sql(
+                            "42804",
+                            format!(
+                                "to_timestamp expects numeric seconds, got {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                };
+                return Ok(Some(Value::TimestampTz(micros)));
+            }
+            let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            let Some(format) = text_of(&scalar_arg(args, 1, env, ctx, params, name)?, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            let iso = match format.to_ascii_uppercase().as_str() {
+                "YYYYMMDD" => {
+                    if text.len() != 8 {
+                        return Err(Error::sql(
+                            "22007",
+                            format!("invalid value \"{text}\" for \"YYYYMMDD\""),
+                        ));
+                    }
+                    format!("{}-{}-{} 00:00:00", &text[0..4], &text[4..6], &text[6..8])
+                }
+                "YYYY-MM-DD" => format!("{text} 00:00:00"),
+                "YYYY-MM-DD HH24:MI:SS" => text.clone(),
+                other => {
+                    return Err(Error::sql(
+                        "0A000",
+                        format!("to_timestamp format \"{other}\" is not supported"),
+                    ))
+                }
+            };
+            Value::TimestampTz(crate::value::parse_timestamp(&iso)?)
+        }
         "to_date" => {
             let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
                 return Ok(Some(Value::Null));
@@ -4867,6 +4918,7 @@ fn static_type(
             | "repeat" | "reverse" | "lpad" | "rpad" | "split_part" | "initcap" | "translate"
             | "regexp_replace" => Ok(ColumnType::Text),
             "to_date" => Ok(ColumnType::Date),
+            "to_timestamp" => Ok(ColumnType::TimestampTz),
             "to_char" => Ok(ColumnType::Text),
             "sqrt" | "power" => Ok(ColumnType::Double),
             "now" | "current_timestamp" | "localtimestamp" => Ok(ColumnType::TimestampTz),
@@ -5127,6 +5179,7 @@ fn load_relation(
     params: &[Value],
     outer: Option<&Env<'_>>,
 ) -> Result<Relation> {
+    ensure_schema(rt, name)?;
     if let Some(relation) = cte_relation(rt, ctx, name, alias, params)? {
         return Ok(relation);
     }
@@ -6167,6 +6220,17 @@ pub(crate) fn execute_mutation(
             }
             Ok(QueryResult::empty())
         }
+        Statement::CreateSchema {
+            name,
+            owner,
+            if_not_exists,
+        } => create_schema(tx, ctx, name, owner, if_not_exists),
+        Statement::DropSchema {
+            name,
+            if_exists,
+            cascade,
+        } => drop_schema(tx, ctx, &name, if_exists, cascade),
+        Statement::AlterSchema { name, owner } => alter_schema(tx, ctx, &name, owner),
         Statement::CreateDatabase { name } => {
             if !ctx.can_create_db(tx.as_read())? {
                 return Err(Error::sql("42501", "permission denied to create database"));
@@ -6458,6 +6522,8 @@ fn create_table_as(
     if_not_exists: bool,
     params: &[Value],
 ) -> Result<QueryResult> {
+    ensure_schema(tx.as_read(), &name)?;
+    ensure_schema(tx.as_read(), &name)?;
     if catalog::get_table(tx.as_read(), &name)?.is_some()
         || catalog::get_view(tx.as_read(), &name)?.is_some()
     {
@@ -6528,6 +6594,7 @@ fn create_table(
     partition_by: Option<(String, PartitionKind)>,
     if_not_exists: bool,
 ) -> Result<QueryResult> {
+    ensure_schema(tx.as_read(), &name)?;
     if catalog::get_table(tx.as_read(), &name)?.is_some()
         || catalog::get_view(tx.as_read(), &name)?.is_some()
     {
@@ -6759,6 +6826,7 @@ fn create_view(
     sql: String,
     or_replace: bool,
 ) -> Result<QueryResult> {
+    ensure_schema(tx.as_read(), &name)?;
     if catalog::get_table(tx.as_read(), &name)?.is_some() {
         return Err(Error::sql(
             "42P07",
@@ -6861,7 +6929,24 @@ fn drop_sequence(
     Ok(QueryResult::empty())
 }
 
+fn ensure_schema(tx: &dyn ReadTransaction, name: &str) -> Result<()> {
+    let Some((schema, _)) = name.split_once('.') else {
+        return Ok(());
+    };
+    if matches!(schema, "pg_catalog" | "information_schema") {
+        return Ok(());
+    }
+    if catalog::get_schema(tx, schema)?.is_none() {
+        return Err(Error::sql(
+            "3F000",
+            format!("schema \"{schema}\" does not exist"),
+        ));
+    }
+    Ok(())
+}
+
 fn load_table(tx: &dyn ReadTransaction, name: &str) -> Result<Table> {
+    ensure_schema(tx, name)?;
     catalog::get_table(tx, name)?
         .ok_or_else(|| Error::sql("42P01", format!("relation \"{name}\" does not exist")))
 }
@@ -8564,6 +8649,122 @@ fn expand_privileges(names: &[String]) -> Result<Vec<Privilege>> {
     privileges.sort();
     privileges.dedup();
     Ok(privileges)
+}
+
+fn create_schema(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: String,
+    owner: Option<String>,
+    if_not_exists: bool,
+) -> Result<QueryResult> {
+    if !ctx.can_create_db(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to create schema"));
+    }
+    if catalog::get_schema(tx.as_read(), &name)?.is_some() {
+        if if_not_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P07",
+            format!("schema \"{name}\" already exists"),
+        ));
+    }
+    let owner = owner.unwrap_or_else(|| ctx.user().to_string());
+    if catalog::get_role(tx.as_read(), &owner)?.is_none() {
+        return Err(Error::sql(
+            "42704",
+            format!("role \"{owner}\" does not exist"),
+        ));
+    }
+    catalog::create_schema(tx, &catalog::Schema { name, owner })?;
+    Ok(QueryResult::empty())
+}
+
+fn alter_schema(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    owner: Option<String>,
+) -> Result<QueryResult> {
+    let Some(mut schema) = catalog::get_schema(tx.as_read(), name)? else {
+        return Err(Error::sql(
+            "3F000",
+            format!("schema \"{name}\" does not exist"),
+        ));
+    };
+    if !ctx.is_superuser(tx.as_read())? && schema.owner != ctx.user() {
+        return Err(Error::sql("42501", "must be owner of schema"));
+    }
+    if let Some(owner) = owner {
+        if catalog::get_role(tx.as_read(), &owner)?.is_none() {
+            return Err(Error::sql(
+                "42704",
+                format!("role \"{owner}\" does not exist"),
+            ));
+        }
+        schema.owner = owner;
+        catalog::put_schema(tx, &schema)?;
+    }
+    Ok(QueryResult::empty())
+}
+
+fn drop_schema(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    if_exists: bool,
+    cascade: bool,
+) -> Result<QueryResult> {
+    let Some(schema) = catalog::get_schema(tx.as_read(), name)? else {
+        if if_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "3F000",
+            format!("schema \"{name}\" does not exist"),
+        ));
+    };
+    if matches!(name, "main" | "public") {
+        return Err(Error::sql("2BP01", "cannot drop a system schema"));
+    }
+    if !ctx.is_superuser(tx.as_read())? && schema.owner != ctx.user() {
+        return Err(Error::sql("42501", "must be owner of schema"));
+    }
+    let prefix = format!("{name}.");
+    let mut tables: Vec<String> = catalog::list_tables(tx.as_read())?
+        .into_iter()
+        .map(|table| table.name)
+        .filter(|table| table.starts_with(&prefix))
+        .collect();
+    let views: Vec<String> = catalog::list_views(tx.as_read())?
+        .into_iter()
+        .map(|view| view.name)
+        .filter(|view| view.starts_with(&prefix))
+        .collect();
+    let sequences: Vec<String> = catalog::list_sequences(tx.as_read())?
+        .into_iter()
+        .map(|sequence| sequence.name)
+        .filter(|sequence| sequence.starts_with(&prefix))
+        .collect();
+    if !cascade && !(tables.is_empty() && views.is_empty() && sequences.is_empty()) {
+        return Err(Error::sql(
+            "2BP01",
+            format!("cannot drop schema \"{name}\" because other objects depend on it"),
+        ));
+    }
+    tables.sort();
+    for table in tables {
+        drop_table(tx, ctx, &table, true, true)?;
+    }
+    for view in views {
+        drop_view(tx, &view, true)?;
+    }
+    for sequence in sequences {
+        drop_sequence(tx, &sequence, true)?;
+    }
+    catalog::drop_schema(tx, name)?;
+    Ok(QueryResult::empty())
 }
 
 fn create_role(

@@ -309,3 +309,9 @@ scripts/pg-report test_setup boolean # 子集
 - `current_setting`、`has_table_privilege`，以及 `has_schema/database/function_privilege` 近似实现。
 - `split_part`/`initcap`/`translate`/`regexp_replace`/`regexp_matches` 已实现。
 - `strings` 的 `regexp_matches` 缺失已消除，剩余主要是 `&` 位运算与规则差异。
+
+## 批 27：Schema 对象与限定名（A1 部分）
+
+- `CREATE/ALTER/DROP SCHEMA`、`schema.table` 规范名、CASCADE 删除对象。
+- 同名表可跨 schema 共存；未知 schema 执行期 `3F000`。
+- `search_path` 解析与 schema rename 尚未实现。

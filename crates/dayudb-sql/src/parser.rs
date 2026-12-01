@@ -168,11 +168,7 @@ impl Parser<'_> {
                     ))
                 }
             }
-            _ => Err(Error::at(
-                "3F000",
-                format!("schema \"{first}\" does not exist"),
-                pos,
-            )),
+            _ => Ok(format!("{first}.{second}")),
         }
     }
 
@@ -798,6 +794,20 @@ impl Parser<'_> {
     }
 
     fn parse_create(&mut self) -> Result<Statement> {
+        if self.eat_word("schema") {
+            let if_not_exists = self.parse_if_not_exists()?;
+            let name = self.object_name()?;
+            let owner = if self.eat_word("authorization") {
+                Some(self.ident()?)
+            } else {
+                None
+            };
+            return Ok(Statement::CreateSchema {
+                name,
+                owner,
+                if_not_exists,
+            });
+        }
         if self.eat_word("database") {
             let name = self.object_name()?;
             while !matches!(self.peek(), TokenKind::Eof | TokenKind::Symbol(";")) {
@@ -1947,6 +1957,29 @@ impl Parser<'_> {
     }
 
     fn parse_alter(&mut self) -> Result<Statement> {
+        if self.eat_word("schema") {
+            let name = self.object_name()?;
+            if self.eat_word("owner") {
+                self.expect_word("to")?;
+                return Ok(Statement::AlterSchema {
+                    name,
+                    owner: Some(self.ident()?),
+                });
+            }
+            if self.eat_word("rename") {
+                self.expect_word("to")?;
+                return Err(Error::at(
+                    "0A000",
+                    "ALTER SCHEMA ... RENAME is not supported",
+                    self.pos(),
+                ));
+            }
+            return Err(Error::at(
+                "42601",
+                "expected OWNER TO after ALTER SCHEMA",
+                self.pos(),
+            ));
+        }
         if self.eat_word("role") {
             self.eat_word("user");
             let name = self.object_name()?;
@@ -2774,6 +2807,15 @@ impl Parser<'_> {
                 name,
                 table: self.object_name()?,
                 if_exists,
+            });
+        }
+        if self.eat_word("schema") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.object_name()?;
+            return Ok(Statement::DropSchema {
+                name,
+                if_exists,
+                cascade: self.parse_drop_behavior(),
             });
         }
         if self.eat_word("database") {

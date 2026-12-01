@@ -919,3 +919,79 @@ fn regex_and_string_helpers() {
         .unwrap();
     assert_eq!(result.rows.len(), 3);
 }
+
+#[test]
+fn to_timestamp_subset() {
+    let mut session = session();
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT to_timestamp('2011-12-18 13:05:06', 'YYYY-MM-DD HH24:MI:SS')"
+        ),
+        "2011-12-18 13:05:06"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT to_timestamp('20100309', 'YYYYMMDD')"),
+        "2010-03-09 00:00:00"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT to_timestamp(0)"),
+        "1970-01-01 00:00:00"
+    );
+}
+
+#[test]
+fn schemas_and_qualified_objects() {
+    let mut session = session();
+    session.execute("CREATE SCHEMA app", &[]).unwrap();
+    session
+        .execute("CREATE TABLE app.t (id BIGINT, name TEXT)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO app.t VALUES (1, 'x'), (2, 'y')", &[])
+        .unwrap();
+    assert_eq!(
+        session
+            .query("SELECT count(*) FROM app.t", &[])
+            .unwrap()
+            .rows[0][0]
+            .format(),
+        "2"
+    );
+    session.execute("CREATE TABLE t (id BIGINT)", &[]).unwrap();
+    session.execute("INSERT INTO t VALUES (9)", &[]).unwrap();
+    assert_eq!(
+        session
+            .query("SELECT count(*) FROM app.t", &[])
+            .unwrap()
+            .rows[0][0]
+            .format(),
+        "2"
+    );
+    assert_eq!(
+        session.query("SELECT count(*) FROM t", &[]).unwrap().rows[0][0].format(),
+        "1"
+    );
+    assert_eq!(
+        session
+            .query("SELECT * FROM missing_schema.t", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "3F000"
+    );
+    assert_eq!(
+        session
+            .query("DROP SCHEMA app", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "2BP01"
+    );
+    session.execute("DROP SCHEMA app CASCADE", &[]).unwrap();
+    assert_eq!(
+        session
+            .query("SELECT * FROM app.t", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "3F000"
+    );
+}

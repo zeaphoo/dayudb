@@ -487,6 +487,12 @@ pub struct Role {
     pub createdb: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schema {
+    pub name: String,
+    pub owner: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Privilege {
     Select,
@@ -2288,6 +2294,78 @@ fn decode_materialized(bytes: &[u8]) -> Result<MaterializedView> {
 // ---------------------------------------------------------------------------
 // 角色与授权
 // ---------------------------------------------------------------------------
+
+fn schema_key(name: &str) -> Vec<u8> {
+    let mut key = meta_prefix("sc");
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+pub fn get_schema(tx: &dyn ReadTransaction, name: &str) -> Result<Option<Schema>> {
+    if matches!(name, "main" | "public") {
+        return Ok(Some(Schema {
+            name: name.to_string(),
+            owner: BOOTSTRAP_USER.to_string(),
+        }));
+    }
+    let Some(bytes) = tx.get(&schema_key(name))? else {
+        return Ok(None);
+    };
+    let mut cursor = Cursor::new(&bytes);
+    Ok(Some(Schema {
+        name: cursor.string()?,
+        owner: cursor.string()?,
+    }))
+}
+
+pub fn create_schema(tx: &mut dyn WriteTransaction, schema: &Schema) -> Result<()> {
+    if get_schema(tx, &schema.name)?.is_some() {
+        return Err(Error::TableExists(schema.name.clone()));
+    }
+    put_schema(tx, schema)
+}
+
+pub fn put_schema(tx: &mut dyn WriteTransaction, schema: &Schema) -> Result<()> {
+    let mut payload = Vec::new();
+    push_str(&mut payload, &schema.name);
+    push_str(&mut payload, &schema.owner);
+    tx.set(&schema_key(&schema.name), &payload)?;
+    Ok(())
+}
+
+pub fn drop_schema(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
+    if matches!(name, "main" | "public") {
+        return Ok(false);
+    }
+    if get_schema(tx, name)?.is_none() {
+        return Ok(false);
+    }
+    tx.delete(&schema_key(name))?;
+    Ok(true)
+}
+
+pub fn list_schemas(tx: &dyn ReadTransaction) -> Result<Vec<Schema>> {
+    let mut schemas = vec![
+        Schema {
+            name: "public".into(),
+            owner: BOOTSTRAP_USER.to_string(),
+        },
+        Schema {
+            name: "main".into(),
+            owner: BOOTSTRAP_USER.to_string(),
+        },
+    ];
+    for pair in tx.scan_prefix(&meta_prefix("sc"))? {
+        let (_, bytes) = pair?;
+        let mut cursor = Cursor::new(&bytes);
+        let name = cursor.string()?;
+        let owner = cursor.string()?;
+        if !schemas.iter().any(|schema| schema.name == name) {
+            schemas.push(Schema { name, owner });
+        }
+    }
+    Ok(schemas)
+}
 
 pub fn create_role(tx: &mut dyn WriteTransaction, role: &Role) -> Result<()> {
     if role.name == BOOTSTRAP_USER || get_role(tx, &role.name)?.is_some() {

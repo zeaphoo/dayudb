@@ -246,3 +246,13 @@ restore 后 MUST 从 0 重新分配且不与已恢复行冲突。
 
 - **WHEN** 写入 `role:r` 注释后重新打开数据库
 - **THEN** `get_comment` 仍返回相同文本
+
+### Requirement: Schema 元数据键
+
+Schema 元数据 MUST 存放于 `!cat/sc/<name>`（name、owner）；`public`/`main` 为内建。
+带 schema 的对象名 MUST 以 `schema.table` 形式参与 catalog key 和行前缀。
+
+#### Scenario: Schema 持久化
+
+- **WHEN** 创建 schema 后重新打开数据库
+- **THEN** schema 仍存在且对象可访问

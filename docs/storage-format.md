@@ -213,6 +213,11 @@ magic "DYCHG001"(8) | version u16 | since_csn u64 | to_csn u64
 - 快照是**读快照上的完整 KV 集合**，包含 Catalog、行、索引、序列、变更日志与 CSN 水位。
 - 重放变更时会补齐 `!chg/` 条目并推进 `!cat/meta/csn`，避免恢复后 CSN 回退。
 
+## Schema
+
+Schema 元数据存放在 `!cat/sc/<name>`（name、owner）；`public`/`main` 为内建 schema。
+带 schema 的对象名以 `schema.table` 形式进入 catalog/行前缀。
+
 ## 注释
 
 对象注释存放在 `!cat/cmt/<kind>:<name>`（UTF-8 文本），`kind` 为 `role`/`table`/`column` 等；
