@@ -1844,9 +1844,17 @@ fn eval_with_aggs(
 
 fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> Result<Value> {
     match expr {
-        Expr::At(inner, position) => {
-            eval(inner, env, ctx, params).map_err(|error| error.with_position(*position))
-        }
+        Expr::At(inner, position) => eval(inner, env, ctx, params).map_err(|error| {
+            let text = error.to_string();
+            if text.contains("format()")
+                || text.starts_with("format ")
+                || text.contains("formatted as an SQL identifier")
+            {
+                error
+            } else {
+                error.with_position(*position)
+            }
+        }),
         Expr::Literal(value) => Ok(value.clone()),
         Expr::Param(index) => params
             .get(index - 1)
@@ -2655,6 +2663,7 @@ fn eval_scalar_function(
 }
 
 fn expand_variadic_args(
+    _name: &str,
     args: &[Expr],
     env: &Env<'_>,
     ctx: &mut ExecContext,
@@ -2667,7 +2676,10 @@ fn expand_variadic_args(
             if value.is_null() {
                 continue;
             }
-            for item in parse_array_items(&value)? {
+            let Value::Text(text) = &value else {
+                return Err(Error::sql("42804", "VARIADIC argument must be an array"));
+            };
+            for item in parse_array_items(&Value::Text(text.clone()))? {
                 expanded.push(Expr::Literal(item));
             }
         } else {
@@ -2684,7 +2696,16 @@ fn eval_function(
     ctx: &mut ExecContext,
     params: &[Value],
 ) -> Result<Value> {
-    let expanded = expand_variadic_args(args, env, ctx, params)?;
+    if name == "concat" {
+        for arg in args {
+            if let Expr::Variadic(inner) = arg {
+                if eval(inner, env, ctx, params)?.is_null() {
+                    return Ok(Value::Null);
+                }
+            }
+        }
+    }
+    let expanded = expand_variadic_args(name, args, env, ctx, params)?;
     let args = expanded.as_slice();
     let text_arg = |index: usize, args: &[Expr], ctx: &mut ExecContext| -> Result<String> {
         let expr = args

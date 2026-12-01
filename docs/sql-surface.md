@@ -135,7 +135,8 @@
 `md5`/`sha256`、`encode`/`decode`、`split_part`、`initcap`、`translate`。
 
 `VARIADIC array_expr` 参数（`format`/`concat`/`concat_ws` 等）在调用前展开为普通参数；
-`FROM` 表函数的参数不支持 `VARIADIC`。`format` 支持 `%[n$][-0][width][.precision]s/I/L`，
+`FROM` 表函数的参数不支持 `VARIADIC`；`concat(VARIADIC NULL)` 返回 NULL，非数组参数 `42804`。
+`format` 支持 `%[n$][-0][width][.precision]s/I/L`，
 宽度/精度可用 `*` 从参数取；聚合结果可嵌套在 `format` 等标量函数参数中。
 
 **语义说明**：

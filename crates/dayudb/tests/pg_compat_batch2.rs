@@ -725,3 +725,23 @@ fn error_positions_and_pg_type_names() {
         .contains("operator does not exist: integer || numeric"));
     assert_eq!(error.position(), Some(sql.find("||").unwrap()));
 }
+
+#[test]
+fn variadic_null_and_non_array() {
+    let mut session = session();
+    assert_eq!(
+        text(&mut session, "SELECT concat(variadic NULL::int[]) IS NULL"),
+        "t"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT concat_ws(',', variadic NULL::int[])"),
+        ""
+    );
+    let error = session
+        .query("SELECT concat_ws(',', variadic 10)", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42804");
+    assert!(error
+        .to_string()
+        .contains("VARIADIC argument must be an array"));
+}

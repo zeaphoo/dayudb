@@ -228,7 +228,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `||` 在一侧为 `TEXT` 时把另一侧转成文本（布尔输出 `true`/`false`），两侧皆非文本仍报 `42883`；
 `||` 的优先级低于 `+`/`-`、高于比较（`'four: ' || 2 + 2` = `four: 4`）。
 `concat_ws`、`quote_literal`、`format`（`%s/%I/%L/%%/%n$`）与 `to_date('YYYYMMDD')` 已支持；
-`format`/`concat`/`concat_ws` 的 `VARIADIC array_expr` 参数已支持；`string_agg(value, delimiter)`
+`format`/`concat`/`concat_ws` 的 `VARIADIC array_expr` 参数已支持；`concat(VARIADIC NULL)`
+返回 NULL，非数组的 `VARIADIC` 参数返回 `42804`；`format` 的语义错误不附带位置。`string_agg(value, delimiter)`
 已支持（忽略 NULL，支持 `ORDER BY`）；`format` 支持位置参数、`-`/`0` 标志、宽度
 （含 `*`）与精度（`%.3s`），NULL 宽度/精度按无宽度处理。聚合结果可以嵌套在
 `format(...)` 等标量函数参数中（如 `format(string_agg('%s', ','), VARIADIC array_agg(v))`）。

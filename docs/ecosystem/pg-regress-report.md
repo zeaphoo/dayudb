@@ -285,3 +285,9 @@ scripts/pg-report test_setup boolean # 子集
 - 带类型字面量错误位置指向字符串字面量；显式 CAST 输出列名取声明类型。
 - `boolean` 成为第四个整文件通过的上游测试（`comments`、`infinite_recurse`、`dbsize`、`boolean`）。
 - `text` 剩余差异集中在 `to_date` 的 DateStyle 输出和少量边界。
+
+## 批 23：VARIADIC 边界
+
+- `concat(VARIADIC NULL)` 返回 NULL；非数组 VARIADIC 返回 `42804`。
+- `format` 的语义错误不再带位置（与 PG 一致）。
+- `text` 只剩 DateStyle 输出与 bool→text[] 转换差异。
