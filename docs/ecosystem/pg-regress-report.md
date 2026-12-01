@@ -222,3 +222,11 @@ scripts/pg-report test_setup boolean # 子集
 - `pg_input_error_info(text, type)` 现为 4 列表函数，复用 `pg_input_is_valid` 的类型映射。
 - `boolean` 复测已无 `+ERROR`，仅剩错误位置/输出列名差异（分类 b）。
 - 剩余 `boolean` 差异：`LINE/caret` 位置、`0::boolean` 的列名 `bool`、部分格式化输出。
+
+## 批 14：`dbsize` 整文件通过
+
+- `pg_size_pretty` 按 PG 的 `10×1024` 边界与半数舍入；numeric 走 i128 整数算法，
+  `11528652096115048447` 不再丢末位。
+- `pg_size_bytes` 非法单位带 DETAIL/HINT，溢出/无限指数分别返回 `22003`。
+- `numeric` CAST 保留自然 scale，`VALUES (10::numeric)` 显示 `10` 而不是 `10.000000000`。
+- `dbsize` 成为第三个整文件通过的上游测试（前两个：`comments`、`infinite_recurse`）。

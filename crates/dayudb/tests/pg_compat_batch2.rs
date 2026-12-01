@@ -470,3 +470,40 @@ fn pg_input_error_info_table_function() {
         .rows
         .is_empty());
 }
+
+#[test]
+fn size_helpers_match_pg_boundaries() {
+    let mut session = session();
+    assert_eq!(
+        text(&mut session, "SELECT pg_size_pretty(10485247::bigint)"),
+        "10239 kB"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT pg_size_pretty(10485248::bigint)"),
+        "10 MB"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT pg_size_pretty(1000000000000::numeric)"
+        ),
+        "931 GB"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT pg_size_pretty(11528652096115048447)"),
+        "10239 PB"
+    );
+    assert_eq!(
+        session
+            .query("SELECT pg_size_bytes('9223372036854775807.9')", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "22003"
+    );
+    let error = session
+        .query("SELECT pg_size_bytes('1 AB')", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "22023");
+    assert!(error.detail().unwrap_or_default().contains("AB"));
+    assert!(error.hint().unwrap_or_default().contains("Valid units"));
+}

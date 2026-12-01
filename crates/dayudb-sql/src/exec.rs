@@ -3451,20 +3451,25 @@ fn quote_ident_if_needed(text: &str) -> String {
 fn parse_size_bytes(text: &str) -> Result<i64> {
     let trimmed = text.trim();
     let mut split = 0;
+    let mut allow_sign = true;
     for (index, ch) in trimmed.char_indices() {
-        if ch.is_ascii_digit()
-            || ch == '.'
-            || ch == '+'
-            || ch == '-'
-            || ((ch == 'e' || ch == 'E') && split > 0)
-        {
+        if ch.is_ascii_digit() || ch == '.' {
             split = index + ch.len_utf8();
+            allow_sign = false;
+        } else if (ch == 'e' || ch == 'E') && split > 0 {
+            split = index + ch.len_utf8();
+            allow_sign = true;
+        } else if (ch == '+' || ch == '-') && allow_sign {
+            split = index + ch.len_utf8();
+            allow_sign = false;
         } else {
             break;
         }
     }
     let (number, unit) = trimmed.split_at(split);
-    let unit = unit.trim().to_ascii_lowercase();
+    let unit_text = unit.trim();
+    let unit = unit_text.to_ascii_lowercase();
+    let valid_number = number.parse::<f64>().is_ok();
     let factor: f64 = match unit.as_str() {
         "" | "b" | "bytes" => 1.0,
         "kb" => 1024.0,
@@ -3473,20 +3478,29 @@ fn parse_size_bytes(text: &str) -> Result<i64> {
         "tb" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         "pb" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
         "eb" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
-        _ => return Err(Error::sql("22023", format!("invalid size: \"{text}\""))),
+        _ => {
+            let mut error = Error::sql("22023", format!("invalid size: \"{text}\""));
+            if valid_number && !unit_text.is_empty() {
+                error = error
+                    .with_detail(format!("Invalid size unit: \"{unit_text}\"."))
+                    .with_hint(
+                        "Valid units are \"bytes\", \"B\", \"kB\", \"MB\", \"GB\", \"TB\", and \"PB\".",
+                    );
+            }
+            return Err(error);
+        }
     };
     let number: f64 = number
         .parse()
         .map_err(|_| Error::sql("22023", format!("invalid size: \"{text}\"")))?;
+    if !number.is_finite() {
+        return Err(Error::sql("22003", "value overflows numeric format"));
+    }
     let bytes = number * factor;
-    if !bytes.is_finite() || bytes.abs() > i64::MAX as f64 {
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&bytes) {
         return Err(Error::sql("22003", "bigint out of range"));
     }
     Ok(bytes as i64)
-}
-
-fn half_round_i64(value: i64) -> i64 {
-    (value + if value < 0 { -1 } else { 1 }) / 2
 }
 
 fn half_round_f64(value: f64) -> f64 {
@@ -3502,23 +3516,31 @@ const SIZE_UNITS: [(&str, u64, bool, u32); 6] = [
     ("PB", 20 * 1024 - 1, true, 50),
 ];
 
-fn format_size_pretty_int(mut size: i64) -> String {
+fn half_round_i128(value: i128) -> i128 {
+    (value + if value < 0 { -1 } else { 1 }) / 2
+}
+
+fn format_size_pretty_i128(mut size: i128) -> String {
     let mut index = 0usize;
     loop {
         let (name, limit, round, bits) = SIZE_UNITS[index];
         let absolute = size.unsigned_abs();
         let next = SIZE_UNITS.get(index + 1);
-        if next.is_none() || absolute < limit {
+        if next.is_none() || absolute < limit as u128 {
             if round {
-                size = half_round_i64(size);
+                size = half_round_i128(size);
             }
             return format!("{size} {name}");
         }
         let (_, _, next_round, next_bits) = *next.expect("checked above");
         let shift = next_bits as i32 - bits as i32 - i32::from(next_round) + i32::from(round);
-        size /= 1i64 << shift;
+        size /= 1i128 << shift;
         index += 1;
     }
+}
+
+fn format_size_pretty_int(size: i64) -> String {
+    format_size_pretty_i128(i128::from(size))
 }
 
 fn format_size_pretty_numeric(number: f64, original: &str, negative: bool) -> String {
@@ -3548,14 +3570,23 @@ fn format_size_pretty(value: &Value) -> Result<String> {
     match value {
         Value::BigInt(value) => Ok(format_size_pretty_int(*value)),
         Value::Numeric(value) => {
+            let original = value.to_string();
+            let negative = original.starts_with('-');
+            let magnitude = value.abs();
+            if magnitude < 10240 {
+                return Ok(format!(
+                    "{}{} bytes",
+                    if negative { "-" } else { "" },
+                    original.trim_start_matches('-')
+                ));
+            }
+            if let Some(integer) = value.to_i128() {
+                return Ok(format_size_pretty_i128(integer));
+            }
             let number = value
                 .to_f64()
                 .ok_or_else(|| Error::sql("22003", "value overflows numeric format"))?;
-            Ok(format_size_pretty_numeric(
-                number,
-                &value.to_string(),
-                number < 0.0,
-            ))
+            Ok(format_size_pretty_numeric(number, &original, number < 0.0))
         }
         Value::Double(value) => Ok(format_size_pretty_numeric(
             *value,
