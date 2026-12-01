@@ -216,3 +216,9 @@ scripts/pg-report test_setup boolean # 子集
 - `concat(VARIADIC '{}'::int[])`、`unnest` 可使用数组 CAST。
 - `text` 只剩两条错误文本/位置差异：`length(42)` 的 `function length(integer) does not exist`
   与 `3 || 4.0` 的 `integer || numeric`（均缺少 LINE/caret 与 HINT）。
+
+## 批 13：`pg_input_error_info`
+
+- `pg_input_error_info(text, type)` 现为 4 列表函数，复用 `pg_input_is_valid` 的类型映射。
+- `boolean` 复测已无 `+ERROR`，仅剩错误位置/输出列名差异（分类 b）。
+- 剩余 `boolean` 差异：`LINE/caret` 位置、`0::boolean` 的列名 `bool`、部分格式化输出。

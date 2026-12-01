@@ -2098,6 +2098,33 @@ fn right_chars(text: &str, count: i64) -> String {
     }
 }
 
+fn input_cast_type(name: &str) -> Option<(ColumnType, &'static str)> {
+    Some(match name {
+        "bool" | "boolean" => (ColumnType::Boolean, "bool"),
+        "int2" | "smallint" => (ColumnType::BigInt, "int2"),
+        "int4" | "int" | "integer" => (ColumnType::BigInt, "int4"),
+        "int8" | "bigint" => (ColumnType::BigInt, "int8"),
+        "float4" | "real" => (ColumnType::Double, "float4"),
+        "float8" | "double precision" => (ColumnType::Double, "float8"),
+        "numeric" | "decimal" => (
+            ColumnType::Numeric {
+                precision: 38,
+                scale: 9,
+            },
+            "numeric",
+        ),
+        "date" => (ColumnType::Date, "date"),
+        "time" => (ColumnType::Time, "time"),
+        "timestamp" => (ColumnType::Timestamp, "timestamp"),
+        "timestamptz" => (ColumnType::TimestampTz, "timestamptz"),
+        "interval" => (ColumnType::Interval, "interval"),
+        "uuid" => (ColumnType::Uuid, "uuid"),
+        "json" | "jsonb" => (ColumnType::Jsonb, "jsonb"),
+        "bytea" => (ColumnType::Bytea, "bytea"),
+        _ => return None,
+    })
+}
+
 fn eval_scalar_function(
     name: &str,
     args: &[Expr],
@@ -2811,30 +2838,9 @@ fn eval_function(
             };
             match (text, type_name) {
                 (Value::Text(text), Value::Text(name)) => {
-                    let ty = match name.as_str() {
-                        "bool" | "boolean" => Some(ColumnType::Boolean),
-                        "int2" | "smallint" => Some(ColumnType::BigInt),
-                        "int4" | "int" | "integer" => Some(ColumnType::BigInt),
-                        "int8" | "bigint" => Some(ColumnType::BigInt),
-                        "float4" | "real" => Some(ColumnType::Double),
-                        "float8" | "double precision" => Some(ColumnType::Double),
-                        "numeric" | "decimal" => Some(ColumnType::Numeric {
-                            precision: 38,
-                            scale: 9,
-                        }),
-                        "date" => Some(ColumnType::Date),
-                        "time" => Some(ColumnType::Time),
-                        "timestamp" => Some(ColumnType::Timestamp),
-                        "timestamptz" => Some(ColumnType::TimestampTz),
-                        "interval" => Some(ColumnType::Interval),
-                        "uuid" => Some(ColumnType::Uuid),
-                        "json" | "jsonb" => Some(ColumnType::Jsonb),
-                        _ => None,
-                    };
-                    let Some(ty) = ty else {
+                    let Some((ty, declared)) = input_cast_type(&name) else {
                         return Ok(Value::Null);
                     };
-                    let declared = name.as_str();
                     let modifier = -1;
                     let value = cast(Value::Text(text), ty)
                         .and_then(|value| enforce_declared_write(value, declared, modifier));
@@ -4452,6 +4458,65 @@ fn build_from(
                 row: &empty,
                 outer: None,
             };
+            if name == "pg_input_error_info" {
+                let mut columns_meta = vec![
+                    ColumnMeta {
+                        qualifier: Some(alias.clone()),
+                        name: "message".into(),
+                        ty: ColumnType::Text,
+                        declared: DeclaredColumn::default(),
+                    },
+                    ColumnMeta {
+                        qualifier: Some(alias.clone()),
+                        name: "detail".into(),
+                        ty: ColumnType::Text,
+                        declared: DeclaredColumn::default(),
+                    },
+                    ColumnMeta {
+                        qualifier: Some(alias.clone()),
+                        name: "hint".into(),
+                        ty: ColumnType::Text,
+                        declared: DeclaredColumn::default(),
+                    },
+                    ColumnMeta {
+                        qualifier: Some(alias.clone()),
+                        name: "sql_error_code".into(),
+                        ty: ColumnType::Text,
+                        declared: DeclaredColumn::default(),
+                    },
+                ];
+                apply_column_aliases(&mut columns_meta, columns.as_deref())?;
+                let mut rows = Vec::new();
+                let text = args
+                    .first()
+                    .map_or(Ok(Value::Null), |arg| eval(arg, &env, ctx, params))?;
+                let type_name = args
+                    .get(1)
+                    .map_or(Ok(Value::Null), |arg| eval(arg, &env, ctx, params))?;
+                if let (Value::Text(text), Value::Text(type_name)) = (text, type_name) {
+                    if let Some((ty, declared)) = input_cast_type(&type_name) {
+                        if let Err(error) = cast(Value::Text(text), ty)
+                            .and_then(|value| enforce_declared_write(value, declared, -1))
+                        {
+                            rows.push(vec![
+                                Value::Text(error.to_string()),
+                                error
+                                    .detail()
+                                    .map_or(Value::Null, |value| Value::Text(value.to_string())),
+                                error
+                                    .hint()
+                                    .map_or(Value::Null, |value| Value::Text(value.to_string())),
+                                Value::Text(error.sqlstate().to_string()),
+                            ]);
+                        }
+                    }
+                }
+                return Ok(Relation {
+                    columns: columns_meta,
+                    rows,
+                    keys: Vec::new(),
+                });
+            }
             let (ty, values) = match name.as_str() {
                 "generate_series" => (
                     ColumnType::BigInt,
@@ -4793,16 +4858,28 @@ fn from_columns(
             columns,
             ..
         } => {
-            let mut columns_meta = vec![ColumnMeta {
-                qualifier: Some(alias.clone()),
-                name: alias.clone(),
-                ty: if name == "generate_series" {
-                    ColumnType::BigInt
-                } else {
-                    ColumnType::Text
-                },
-                declared: DeclaredColumn::default(),
-            }];
+            let mut columns_meta: Vec<ColumnMeta> = if name == "pg_input_error_info" {
+                ["message", "detail", "hint", "sql_error_code"]
+                    .into_iter()
+                    .map(|name| ColumnMeta {
+                        qualifier: Some(alias.clone()),
+                        name: name.to_string(),
+                        ty: ColumnType::Text,
+                        declared: DeclaredColumn::default(),
+                    })
+                    .collect()
+            } else {
+                vec![ColumnMeta {
+                    qualifier: Some(alias.clone()),
+                    name: alias.clone(),
+                    ty: if name == "generate_series" {
+                        ColumnType::BigInt
+                    } else {
+                        ColumnType::Text
+                    },
+                    declared: DeclaredColumn::default(),
+                }]
+            };
             apply_column_aliases(&mut columns_meta, columns.as_deref())?;
             Ok(columns_meta)
         }

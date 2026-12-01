@@ -233,7 +233,9 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 （含 `*`）与精度（`%.3s`），NULL 宽度/精度按无宽度处理。聚合结果可以嵌套在
 `format(...)` 等标量函数参数中（如 `format(string_agg('%s', ','), VARIADIC array_agg(v))`）。`generate_series` 已作为表达式与 `FROM` 表函数支持
 （整数、可选步长；上限 100 万行）；`FROM unnest(array)` 可用；嵌套 SRF 参数只在投影中展开。
-`num_nulls`/`num_nonnulls`、`pg_size_bytes`、`pg_size_pretty` 已支持。
+`num_nulls`/`num_nonnulls`、`pg_size_bytes`、`pg_size_pretty` 已支持；
+`pg_input_error_info(text, type)` 作为表函数返回 `message/detail/hint/sql_error_code`，
+输入合法时返回 0 行。
 超出 `i64` 的整数字面量按 `NUMERIC` 解析，`'-9223372036854775808'::bigint` 可正常转换。
 布尔文本输入接受 `true/t/tr/tru`、`false/f/fa/fal/fals`、`yes/y/ye`、`no/n`、`on`、
 `of/off`、`1/0`，忽略大小写与首尾空格；`boolean::text` 输出 `true`/`false`。

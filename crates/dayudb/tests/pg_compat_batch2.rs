@@ -450,3 +450,23 @@ fn array_cast_preserves_array_literal() {
         "12"
     );
 }
+
+#[test]
+fn pg_input_error_info_table_function() {
+    let mut session = session();
+    let result = session
+        .query("SELECT * FROM pg_input_error_info('junk', 'bool')", &[])
+        .unwrap();
+    assert_eq!(result.columns.len(), 4);
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0][0].format(),
+        "invalid input syntax for type boolean: \"junk\""
+    );
+    assert_eq!(result.rows[0][3].format(), "22P02");
+    assert!(session
+        .query("SELECT * FROM pg_input_error_info('true', 'bool')", &[])
+        .unwrap()
+        .rows
+        .is_empty());
+}
