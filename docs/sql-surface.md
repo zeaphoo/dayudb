@@ -42,7 +42,7 @@
 | | `UPDATE ... [RETURNING]` | ✅ | |
 | | `DELETE ... [AS alias] [RETURNING]` | ✅ | 指定别名后引用原表名 `42P01` |
 | | `MERGE INTO ... USING ...` | ✅ | 不支持 `WHEN MATCHED AND`、`BY SOURCE` |
-| 查询 | `SELECT`（`WHERE`/`GROUP BY`/`HAVING`/`DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`） | ✅ | 见第 2、3 节限制 |
+| 查询 | `SELECT`（`WHERE`/`GROUP BY`/`HAVING`/`DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`） | ✅ | `LIMIT ALL`、`OFFSET` 在 `LIMIT` 前、`FETCH FIRST n ROWS ONLY`；`WITH TIES` 报 `0A000`；表达式 LIMIT/OFFSET 未支持 |
 | | `FOR UPDATE` / `FOR SHARE` `[OF t]` `[NOWAIT\|SKIP LOCKED]` | ✅ | 行锁持有到事务结束；`NOWAIT` → `55P03`；`SKIP LOCKED` 先跳过再应用 `LIMIT` |
 | | `INNER/LEFT/RIGHT/FULL/CROSS JOIN`、`ON`/`USING` | ✅ | 无 `NATURAL JOIN` |
 | | `SELECT t.*` / `RETURNING t.*` | ✅ | 按别名或表名展开；未知限定符 `42P01` |

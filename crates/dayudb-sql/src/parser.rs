@@ -3039,16 +3039,39 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
-        let limit = if self.eat_word("limit") {
-            Some(self.parse_integer_literal()?)
-        } else {
-            None
-        };
-        let offset = if self.eat_word("offset") {
-            Some(self.parse_integer_literal()?)
-        } else {
-            None
-        };
+        let mut limit = None;
+        let mut offset = None;
+        loop {
+            if limit.is_none() && self.eat_word("limit") {
+                if self.eat_word("all") {
+                    limit = None;
+                } else {
+                    limit = Some(self.parse_integer_literal()?);
+                }
+                continue;
+            }
+            if offset.is_none() && self.eat_word("offset") {
+                offset = Some(self.parse_integer_literal()?);
+                continue;
+            }
+            if limit.is_none() && self.eat_word("fetch") {
+                self.expect_word("first")?;
+                limit = Some(self.parse_integer_literal()?);
+                self.eat_word("row");
+                self.eat_word("rows");
+                if self.eat_word("with") {
+                    self.expect_word("ties")?;
+                    return Err(Error::at(
+                        "0A000",
+                        "FETCH FIRST ... WITH TIES is not supported",
+                        self.pos(),
+                    ));
+                }
+                self.eat_word("only");
+                continue;
+            }
+            break;
+        }
         let mut lock_wait = LockWait::Block;
         let mut lock_of = Vec::new();
         let lock = if self.eat_word("for") {

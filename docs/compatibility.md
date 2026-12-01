@@ -233,6 +233,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 已支持（忽略 NULL，支持 `ORDER BY`）；`format` 支持位置参数、`-`/`0` 标志、宽度
 （含 `*`）与精度（`%.3s`），NULL 宽度/精度按无宽度处理。聚合结果可以嵌套在
 `format(...)` 等标量函数参数中（如 `format(string_agg('%s', ','), VARIADIC array_agg(v))`）。
+`LIMIT ALL`、`OFFSET ... LIMIT ...` 顺序、`FETCH FIRST n ROWS ONLY` 已支持；
+`FETCH FIRST ... WITH TIES` 明确 `0A000`；`LIMIT (expression)` 仍未支持。
 `right(text, n)` 的负数语义与 PG 一致（`right('abcdef', -2)` → `cdef`）。
 求值期错误可携带字节位置（服务端转为 `LINE/caret`）；`length(42)`/`3 || 4.0`
 使用 PG 风格的 `42883` 消息与 HINT。带类型前缀的字面量（`bool 'test'`）错误位置

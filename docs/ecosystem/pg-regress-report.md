@@ -291,3 +291,9 @@ scripts/pg-report test_setup boolean # 子集
 - `concat(VARIADIC NULL)` 返回 NULL；非数组 VARIADIC 返回 `42804`。
 - `format` 的语义错误不再带位置（与 PG 一致）。
 - `text` 只剩 DateStyle 输出与 bool→text[] 转换差异。
+
+## 批 24：LIMIT 变体
+
+- `LIMIT ALL`、`OFFSET` 在 `LIMIT` 前、`FETCH FIRST n ROWS ONLY` 已支持。
+- `FETCH FIRST ... WITH TIES` 明确 `0A000`；表达式 LIMIT/OFFSET 仍未支持。
+- `limit` 上游的语法错误减少，剩余主要为表达式 LIMIT 与 `WITH TIES`。

@@ -745,3 +745,54 @@ fn variadic_null_and_non_array() {
         .to_string()
         .contains("VARIADIC argument must be an array"));
 }
+
+#[test]
+fn limit_all_and_offset_before_limit() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE lim (id BIGINT)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO lim VALUES (1), (2), (3), (4), (5)", &[])
+        .unwrap();
+    let result = session
+        .query("SELECT id FROM lim ORDER BY id OFFSET 2 LIMIT 2", &[])
+        .unwrap();
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row[0].format())
+            .collect::<Vec<_>>(),
+        vec!["3", "4"]
+    );
+    assert_eq!(
+        session
+            .query("SELECT id FROM lim LIMIT ALL", &[])
+            .unwrap()
+            .rows
+            .len(),
+        5
+    );
+    assert_eq!(
+        session
+            .query(
+                "SELECT id FROM lim ORDER BY id FETCH FIRST 2 ROWS ONLY",
+                &[]
+            )
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
+    assert_eq!(
+        session
+            .query(
+                "SELECT id FROM lim ORDER BY id FETCH FIRST 2 ROWS WITH TIES",
+                &[]
+            )
+            .unwrap_err()
+            .sqlstate(),
+        "0A000"
+    );
+}
