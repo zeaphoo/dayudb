@@ -2102,6 +2102,14 @@ impl Parser<'_> {
             });
         }
         if self.eat_word("add") {
+            if self.eat_word("primary") {
+                self.expect_word("key")?;
+                let columns = self.parse_column_list()?;
+                return Ok(AlterTableAction::AddPrimaryKey {
+                    name: None,
+                    columns,
+                });
+            }
             if self.eat_word("constraint") {
                 let name = Some(self.ident()?);
                 if self.eat_word("unique") {
@@ -2123,11 +2131,9 @@ impl Parser<'_> {
                     }));
                 }
                 if self.eat_word("primary") {
-                    return Err(Error::at(
-                        "0A000",
-                        "adding a PRIMARY KEY to an existing table is not supported",
-                        self.pos(),
-                    ));
+                    self.expect_word("key")?;
+                    let columns = self.parse_column_list()?;
+                    return Ok(AlterTableAction::AddPrimaryKey { name, columns });
                 }
                 return Err(Error::at(
                     "0A000",
@@ -2194,6 +2200,9 @@ impl Parser<'_> {
             if self.eat_symbol("(") {
                 self.skip_option_list()?;
                 return Ok(AlterTableAction::Noop("ALTER TABLE SET options".into()));
+            }
+            if self.eat_word("schema") {
+                return Ok(AlterTableAction::SetSchema(self.object_name()?));
             }
             if self.eat_word("tablespace") {
                 let _ = self.object_name()?;

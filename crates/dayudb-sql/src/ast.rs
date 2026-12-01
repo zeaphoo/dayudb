@@ -550,6 +550,11 @@ pub enum AlterTableAction {
     /// `ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON`：接受为空操作。
     Noop(String),
     AddForeignKey(ForeignDef),
+    AddPrimaryKey {
+        name: Option<String>,
+        columns: Vec<String>,
+    },
+    SetSchema(String),
     DropConstraint {
         name: String,
         if_exists: bool,

@@ -331,3 +331,8 @@ scripts/pg-report test_setup boolean # 子集
 
 - `SET search_path` 校验已存在 schema；未限定读/写按 search_path 解析。
 - `current_schema` 返回首项；schema rename 仍 `0A000`。
+
+## 批 31：ADD PRIMARY KEY / SET SCHEMA（A2 续）
+
+- 空表 `ADD PRIMARY KEY` 与 `SET SCHEMA` 已支持；非空表明确 `0A000`（需行键重写）。
+- `CREATE TABLE LIKE`、Schema/search_path、Catalog 反查、正则函数、EXPLAIN VERBOSE 已落地。

@@ -11340,6 +11340,10 @@ fn alter_table_action(
         }
         AlterTableAction::Noop(_) => Ok(QueryResult::empty()),
         AlterTableAction::AddForeignKey(def) => add_foreign_key(tx, ctx, table, def),
+        AlterTableAction::AddPrimaryKey { name, columns } => {
+            add_primary_key(tx, table, name, columns)
+        }
+        AlterTableAction::SetSchema(schema) => set_table_schema(tx, table, schema),
         AlterTableAction::DropConstraint {
             name,
             if_exists,
@@ -11365,6 +11369,76 @@ fn alter_table_action(
             Ok(QueryResult::empty())
         }
     }
+}
+
+fn add_primary_key(
+    tx: &mut dyn WriteTransaction,
+    mut table: Table,
+    name: Option<String>,
+    columns: Vec<String>,
+) -> Result<QueryResult> {
+    if !table.primary_key.is_empty() {
+        return Err(Error::sql("42P16", "table already has a primary key"));
+    }
+    if !scan_rows(tx.as_read(), &table)?.is_empty() {
+        return Err(Error::sql(
+            "0A000",
+            "adding PRIMARY KEY to a non-empty table is not supported yet",
+        ));
+    }
+    for column in &columns {
+        let Some((index, _)) = table.column(column) else {
+            return Err(Error::sql(
+                "42703",
+                format!(
+                    "column \"{column}\" of relation \"{}\" does not exist",
+                    table.name
+                ),
+            ));
+        };
+        table.columns[index].not_null = true;
+    }
+    let _ = name;
+    table.primary_key = columns;
+    catalog::put_table(tx, &table)?;
+    catalog::delete_rowid_counter(tx, &table.name)?;
+    Ok(QueryResult::empty())
+}
+
+fn set_table_schema(
+    tx: &mut dyn WriteTransaction,
+    mut table: Table,
+    schema: String,
+) -> Result<QueryResult> {
+    ensure_schema(tx.as_read(), &format!("{schema}.x"))?;
+    if !scan_rows(tx.as_read(), &table)?.is_empty() {
+        return Err(Error::sql(
+            "0A000",
+            "ALTER TABLE ... SET SCHEMA on a non-empty table is not supported yet",
+        ));
+    }
+    let base = table
+        .name
+        .rsplit('.')
+        .next()
+        .unwrap_or(&table.name)
+        .to_string();
+    let new_name = format!("{schema}.{base}");
+    if catalog::get_table(tx.as_read(), &new_name)?.is_some() {
+        return Err(Error::sql(
+            "42P07",
+            format!("relation \"{new_name}\" already exists"),
+        ));
+    }
+    let old_name = table.name.clone();
+    table.name = new_name.clone();
+    catalog::drop_table(tx, &old_name)?;
+    catalog::put_table(tx, &table)?;
+    for mut index in catalog::list_indexes(tx.as_read(), Some(&old_name))? {
+        index.table = new_name.clone();
+        catalog::put_index(tx, &index)?;
+    }
+    Ok(QueryResult::empty())
 }
 
 /// `ALTER TABLE ... ALTER COLUMN ... TYPE`：重写行、重建索引。

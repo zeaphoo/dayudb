@@ -37,6 +37,7 @@
 | | `INSERT ... SELECT` | ✅ | 源查询先物化；列数不匹配 `42601`；`ON CONFLICT`/`RETURNING` 可用 |
 | | `CREATE TABLE [IF NOT EXISTS] [ (col...) ] AS SELECT` | ✅ | 结果为无主键表（rowid）；列名数量不匹配 `42601` |
 | | `CREATE TABLE ... (LIKE source, ...)` | ◐ | 复制列定义（不含默认值/约束/索引） |
+| | `ALTER TABLE ... ADD PRIMARY KEY`、`SET SCHEMA` | ◐ | 仅空表；非空表明确 `0A000` |
 | | `INSERT ... RETURNING` | ✅ | |
 | | `INSERT ... ON CONFLICT DO NOTHING/DO UPDATE` | ✅ | 不支持 `ON CONSTRAINT` |
 | | `INSERT ... DEFAULT VALUES` | ❌ | |

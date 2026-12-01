@@ -234,6 +234,7 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 （含 `*`）与精度（`%.3s`），NULL 宽度/精度按无宽度处理。聚合结果可以嵌套在
 `format(...)` 等标量函数参数中（如 `format(string_agg('%s', ','), VARIADIC array_agg(v))`）。
 `CREATE TABLE ... (LIKE source)` 复制列定义（不含默认值/约束/索引）。
+`ALTER TABLE ... ADD PRIMARY KEY`/`SET SCHEMA` 目前仅支持空表；非空表明确 `0A000`。
 `to_timestamp` 支持数值秒与 `YYYYMMDD`/`YYYY-MM-DD[ HH24:MI:SS]`。
 `EXPLAIN (VERBOSE)` 接受并输出基础 `Output` 行（非完整 PG 计划）。
 `LIMIT ALL`、`OFFSET ... LIMIT ...` 顺序、`FETCH FIRST n ROWS ONLY` 已支持；

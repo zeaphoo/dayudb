@@ -1062,3 +1062,36 @@ fn search_path_resolves_unqualified_names() {
         "42P01"
     );
 }
+
+#[test]
+fn add_primary_key_and_set_schema() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE apk (id BIGINT, name TEXT)", &[])
+        .unwrap();
+    session
+        .execute("ALTER TABLE apk ADD PRIMARY KEY (id)", &[])
+        .unwrap();
+    session.execute("CREATE SCHEMA moved", &[]).unwrap();
+    session
+        .execute("ALTER TABLE apk SET SCHEMA moved", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO moved.apk VALUES (1, 'a')", &[])
+        .unwrap();
+    assert_eq!(
+        session
+            .query("INSERT INTO moved.apk VALUES (1, 'b')", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "23505"
+    );
+    assert_eq!(
+        session
+            .query("SELECT count(*) FROM moved.apk", &[])
+            .unwrap()
+            .rows[0][0]
+            .format(),
+        "1"
+    );
+}
