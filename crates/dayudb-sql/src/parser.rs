@@ -4136,8 +4136,9 @@ impl Parser<'_> {
                         order_by: Vec::new(),
                     });
                 }
+                let literal_pos = self.pos();
                 if let Some(expr) = self.try_typed_literal(&lower)? {
-                    return Ok(expr);
+                    return Ok(Expr::At(Box::new(expr), literal_pos));
                 }
                 if lower == "cast" && self.eat_symbol("(") {
                     let inner = self.parse_expr()?;

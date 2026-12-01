@@ -1088,6 +1088,7 @@ fn expression_label(expr: &Expr) -> String {
         Expr::At(inner, _) => expression_label(inner),
         Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
         Expr::Func { name, .. } => name.rsplit('.').next().unwrap_or(name).to_string(),
+        Expr::Cast(_, target) => target.declared.clone(),
         _ => "?column?".into(),
     }
 }

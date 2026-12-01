@@ -279,3 +279,9 @@ scripts/pg-report test_setup boolean # 子集
 - `length(42)` → `function length(integer) does not exist` + HINT；
   `3 || 4.0` → `operator does not exist: integer || numeric` + HINT。
 - 修复 `right(text, 负数)`；`text` 只剩 `to_date` 的 DateStyle 输出与部分边界差异。
+
+## 批 22：`boolean` 整文件通过
+
+- 带类型字面量错误位置指向字符串字面量；显式 CAST 输出列名取声明类型。
+- `boolean` 成为第四个整文件通过的上游测试（`comments`、`infinite_recurse`、`dbsize`、`boolean`）。
+- `text` 剩余差异集中在 `to_date` 的 DateStyle 输出和少量边界。
