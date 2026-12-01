@@ -86,9 +86,9 @@
 
 ### Step 1：A3 Catalog 反查最小集（低风险，先做）
 
-- `pg_get_viewdef(view)`：返回视图 SQL；
-- `pg_index_column_has_property(index, col, prop)` / `pg_index_has_property`；
-- `current_setting(name[, missing_ok])`；
+- [x] `pg_get_viewdef(view)`：返回视图 SQL；
+- [x] `pg_index_column_has_property(index, col, prop)` / `pg_index_has_property`；
+- [ ] `current_setting(name[, missing_ok])`（需要把会话设置传入 `ExecContext`，留 A3.2）；
 - 验收：psql `\d`/`\dv` 与 ORM 反射查询不报函数不存在；新增 `tests/catalog_introspection.rs`。
 
 ### Step 2：A1 Schema（结构性）

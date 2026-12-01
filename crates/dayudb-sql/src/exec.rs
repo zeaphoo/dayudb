@@ -2916,6 +2916,97 @@ fn eval_function(
                     .map_or(Value::Null, Value::Text),
             )
         }
+        "pg_get_viewdef" => {
+            let Some(first) = args.first() else {
+                return Ok(Value::Null);
+            };
+            let value = eval(first, env, ctx, params)?;
+            let read = ctx.engine.begin_read()?;
+            let view = match &value {
+                Value::Text(name) => catalog::get_view(&*read, name)?,
+                Value::BigInt(oid) => {
+                    let mut found = None;
+                    for view in catalog::list_views(&*read)? {
+                        if crate::catalog_views::view_oid(&view.name) == *oid {
+                            found = Some(view);
+                            break;
+                        }
+                    }
+                    found
+                }
+                _ => None,
+            };
+            Ok(view.map_or(Value::Null, |view| Value::Text(view.sql)))
+        }
+        "pg_index_column_has_property" => {
+            let mut values = Vec::new();
+            for index in 0..3 {
+                values.push(scalar_arg(args, index, env, ctx, params, name)?);
+            }
+            let read = ctx.engine.begin_read()?;
+            let index = match &values[0] {
+                Value::Text(name) => catalog::get_index(&*read, name)?,
+                Value::BigInt(oid) => {
+                    let mut found = None;
+                    for index in catalog::list_indexes(&*read, None)? {
+                        if crate::catalog_views::index_oid(&index.name) == *oid {
+                            found = Some(index);
+                            break;
+                        }
+                    }
+                    found
+                }
+                _ => None,
+            };
+            let Some(index) = index else {
+                return Ok(Value::Null);
+            };
+            let Value::BigInt(position) = values[1] else {
+                return Ok(Value::Null);
+            };
+            let Value::Text(property) = &values[2] else {
+                return Ok(Value::Null);
+            };
+            let Some(column) = index.columns.get(position.saturating_sub(1) as usize) else {
+                return Ok(Value::Null);
+            };
+            let result = match property.as_str() {
+                "asc" => Some(!column.desc),
+                "desc" => Some(column.desc),
+                "nulls_first" => Some(column.desc),
+                "nulls_last" => Some(!column.desc),
+                "orderable" | "returnable" | "search_array" | "search_nulls" => Some(true),
+                "distance_orderable" => Some(false),
+                _ => None,
+            };
+            Ok(result.map_or(Value::Null, Value::Boolean))
+        }
+        "pg_index_has_property" => {
+            let index_value = scalar_arg(args, 0, env, ctx, params, name)?;
+            let property = scalar_arg(args, 1, env, ctx, params, name)?;
+            let Value::Text(property) = property else {
+                return Ok(Value::Null);
+            };
+            let read = ctx.engine.begin_read()?;
+            let exists = match &index_value {
+                Value::Text(name) => catalog::get_index(&*read, name)?.is_some(),
+                Value::BigInt(oid) => catalog::list_indexes(&*read, None)?
+                    .iter()
+                    .any(|index| crate::catalog_views::index_oid(&index.name) == *oid),
+                _ => false,
+            };
+            if !exists {
+                return Ok(Value::Null);
+            }
+            let result = match property.as_str() {
+                "clusterable" | "index_scan" | "bitmap_scan" | "backward_scan" => Some(true),
+                "can_order" | "can_unique" | "can_multi_col" | "can_exclude" | "can_include" => {
+                    Some(true)
+                }
+                _ => None,
+            };
+            Ok(result.map_or(Value::Null, Value::Boolean))
+        }
         "pg_get_userbyid" => match args.first() {
             Some(expr) => match eval(expr, env, ctx, params)? {
                 Value::BigInt(oid) => {
@@ -4420,12 +4511,15 @@ fn static_type(
             | "pg_get_constraintdef"
             | "pg_partition_ancestors"
             | "pg_get_statisticsobjdef_columns"
+            | "pg_get_viewdef"
             | "shobj_description"
             | "obj_description"
             | "col_description" => Ok(ColumnType::Text),
             "pg_table_is_visible"
             | "pg_type_is_visible"
             | "pg_function_is_visible"
+            | "pg_index_column_has_property"
+            | "pg_index_has_property"
             | "booleq"
             | "boolne" => Ok(ColumnType::Boolean),
             "jsonb_typeof" | "jsonb_extract_path_text" | "jsonb_pretty" | "jsonb_strip_nulls" => {

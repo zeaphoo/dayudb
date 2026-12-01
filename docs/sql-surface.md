@@ -129,7 +129,7 @@
 | 序列 | `nextval`、`currval`、`setval` |
 | JSON | `jsonb_typeof`、`jsonb_array_length`、`jsonb_extract_path[_text]`、`jsonb_pretty`、`jsonb_strip_nulls`、`jsonb_build_object`、`json_build_object`、`to_json`、`to_jsonb` |
 | 会话 | `version`、`current_schema`、`current_database`、`current_catalog`、`current_user`、`session_user`、`user`、`current_role`（均支持无括号关键字写法）、`pg_backend_pid`、`shobj_description`/`obj_description`/`col_description`（返回 NULL） |
-| Catalog 辅助 | `format_type`、`pg_get_expr`、`pg_get_indexdef`、`pg_get_constraintdef`、`pg_table_is_visible`、`pg_type_is_visible`、`pg_function_is_visible`、`pg_get_userbyid`、`pg_get_serial_sequence`、`pg_encoding_to_char`、`pg_partition_ancestors`、`pg_size_bytes`、`pg_size_pretty`、`pg_input_error_info`（表函数）、`_pg_expandarray`；`pg_size_bytes` 对非法单位返回 DETAIL/HINT，`pg_size_pretty` 按 PG 单位边界 |
+| Catalog 辅助 | `format_type`、`pg_get_expr`、`pg_get_indexdef`、`pg_get_constraintdef`、`pg_table_is_visible`、`pg_type_is_visible`、`pg_function_is_visible`、`pg_get_userbyid`、`pg_get_serial_sequence`、`pg_encoding_to_char`、`pg_partition_ancestors`、`pg_size_bytes`、`pg_size_pretty`、`pg_input_error_info`（表函数）、`pg_get_viewdef`、`pg_index_has_property`、`pg_index_column_has_property`、`_pg_expandarray`；`pg_size_bytes` 对非法单位返回 DETAIL/HINT，`pg_size_pretty` 按 PG 单位边界 |
 
 **仍不存在**（会报 `42883`）：`to_char`、`to_timestamp`、`date_trunc`、`age`、`random`、
 `md5`/`sha256`、`encode`/`decode`、`split_part`、`initcap`、`translate`。

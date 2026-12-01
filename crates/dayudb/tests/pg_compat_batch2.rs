@@ -796,3 +796,42 @@ fn limit_all_and_offset_before_limit() {
         "0A000"
     );
 }
+
+#[test]
+fn catalog_introspection_minimal() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE ci_t (id BIGINT, name TEXT)", &[])
+        .unwrap();
+    session
+        .execute("CREATE VIEW ci_v AS SELECT id FROM ci_t", &[])
+        .unwrap();
+    assert_eq!(
+        text(&mut session, "SELECT pg_get_viewdef('ci_v')"),
+        "SELECT id FROM ci_t"
+    );
+    session
+        .execute("CREATE INDEX ci_idx ON ci_t (id)", &[])
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT pg_index_column_has_property('ci_idx', 1, 'asc')"
+        ),
+        "t"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT pg_index_column_has_property('ci_idx', 1, 'desc')"
+        ),
+        "f"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT pg_index_has_property('ci_idx', 'index_scan')"
+        ),
+        "t"
+    );
+}

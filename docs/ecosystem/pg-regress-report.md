@@ -297,3 +297,9 @@ scripts/pg-report test_setup boolean # 子集
 - `LIMIT ALL`、`OFFSET` 在 `LIMIT` 前、`FETCH FIRST n ROWS ONLY` 已支持。
 - `FETCH FIRST ... WITH TIES` 明确 `0A000`；表达式 LIMIT/OFFSET 仍未支持。
 - `limit` 上游的语法错误减少，剩余主要为表达式 LIMIT 与 `WITH TIES`。
+
+## 批 25：Catalog 反查最小集（A3.1）
+
+- `pg_get_viewdef`、`pg_index_has_property`、`pg_index_column_has_property` 已实现。
+- `current_setting`/`has_*_privilege` 仍需会话设置/权限上下文，留 A3.2。
+- 兼容性收敛计划见 `docs/ecosystem/pg-compat-gaps.md`。

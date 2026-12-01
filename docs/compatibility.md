@@ -245,7 +245,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 （整数、可选步长；上限 100 万行）；`FROM unnest(array)` 可用；嵌套 SRF 参数只在投影中展开。
 `num_nulls`/`num_nonnulls`、`pg_size_bytes`、`pg_size_pretty` 已支持；大小函数按 PG 的
 10×1024 单位边界与半数舍入输出，非法单位带 DETAIL/HINT，超出 `bigint` 返回 `22003`；
-`pg_input_error_info(text, type)` 作为表函数返回 `message/detail/hint/sql_error_code`，
+`pg_get_viewdef`、`pg_index_has_property`、`pg_index_column_has_property` 可按名字/oid
+反查视图 SQL 与索引属性；`pg_input_error_info(text, type)` 作为表函数返回 `message/detail/hint/sql_error_code`，
 输入合法时返回 0 行。
 超出 `i64` 的整数字面量按 `NUMERIC` 解析，`'-9223372036854775808'::bigint` 可正常转换。
 布尔文本输入接受 `true/t/tr/tru`、`false/f/fa/fal/fals`、`yes/y/ye`、`no/n`、`on`、
