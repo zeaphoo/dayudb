@@ -36,6 +36,7 @@
 | 数据 | `INSERT ... VALUES` | ✅ | |
 | | `INSERT ... SELECT` | ✅ | 源查询先物化；列数不匹配 `42601`；`ON CONFLICT`/`RETURNING` 可用 |
 | | `CREATE TABLE [IF NOT EXISTS] [ (col...) ] AS SELECT` | ✅ | 结果为无主键表（rowid）；列名数量不匹配 `42601` |
+| | `CREATE TABLE ... (LIKE source, ...)` | ◐ | 复制列定义（不含默认值/约束/索引） |
 | | `INSERT ... RETURNING` | ✅ | |
 | | `INSERT ... ON CONFLICT DO NOTHING/DO UPDATE` | ✅ | 不支持 `ON CONSTRAINT` |
 | | `INSERT ... DEFAULT VALUES` | ❌ | |
@@ -132,7 +133,7 @@
 | 会话 | `version`、`current_schema`、`current_database`、`current_catalog`、`current_user`、`session_user`、`user`、`current_role`（均支持无括号关键字写法）、`pg_backend_pid`、`shobj_description`/`obj_description`/`col_description`（返回 NULL） |
 | Catalog 辅助 | `format_type`、`pg_get_expr`、`pg_get_indexdef`、`pg_get_constraintdef`、`pg_table_is_visible`、`pg_type_is_visible`、`pg_function_is_visible`、`pg_get_userbyid`、`pg_get_serial_sequence`、`pg_encoding_to_char`、`pg_partition_ancestors`、`pg_size_bytes`、`pg_size_pretty`、`pg_input_error_info`（表函数）、`pg_get_viewdef`、`pg_index_has_property`、`pg_index_column_has_property`、`current_setting`、`has_table_privilege`/`has_schema_privilege`/`has_database_privilege`/`has_function_privilege`、`_pg_expandarray`；`pg_size_bytes` 对非法单位返回 DETAIL/HINT，`pg_size_pretty` 按 PG 单位边界 |
 
-**仍不存在**（会报 `42883`）：`to_char`、`to_timestamp`、`date_trunc`、`age`、`random`、
+**仍不存在**（会报 `42883`）：`date_trunc`、`age`、`random`、
 `md5`/`sha256`、`encode`/`decode`、`split_part`、`initcap`、`translate`。
 
 `VARIADIC array_expr` 参数（`format`/`concat`/`concat_ws` 等）在调用前展开为普通参数；

@@ -6159,6 +6159,7 @@ pub(crate) fn execute_mutation(
         Statement::CreateTable {
             name,
             columns,
+            like,
             primary_key,
             unique_constraints,
             checks,
@@ -6170,6 +6171,7 @@ pub(crate) fn execute_mutation(
             ctx,
             name,
             columns,
+            like,
             primary_key,
             unique_constraints,
             checks,
@@ -6587,6 +6589,7 @@ fn create_table(
     ctx: &ExecContext,
     name: String,
     columns: Vec<ColumnDef>,
+    like: Vec<String>,
     primary_key: Vec<String>,
     unique_defs: Vec<UniqueDef>,
     check_defs: Vec<CheckDef>,
@@ -6606,7 +6609,7 @@ fn create_table(
             format!("relation \"{name}\" already exists"),
         ));
     }
-    if columns.is_empty() {
+    if columns.is_empty() && like.is_empty() {
         return Err(Error::sql("42601", "table must have at least one column"));
     }
     let mut seen = std::collections::HashSet::new();
@@ -6738,6 +6741,24 @@ fn create_table(
         force_row_security: false,
         policies: Vec::new(),
     };
+    let mut inherited = Vec::new();
+    for source in &like {
+        let source = load_table(tx.as_read(), source)?;
+        for column in source.columns {
+            inherited.push(catalog::Column {
+                name: column.name,
+                ty: column.ty,
+                not_null: column.not_null,
+                default: None,
+                generated: None,
+                type_ref: column.type_ref,
+                declared_type: column.declared_type,
+                type_modifier: column.type_modifier,
+                sequence: None,
+            });
+        }
+    }
+    table.columns.splice(0..0, inherited);
     table.foreign_keys = build_foreign_keys(tx.as_read(), ctx, &table, foreign_defs)?;
 
     // SERIAL / GENERATED ... AS IDENTITY：创建自有序列，并把默认值设为 nextval。

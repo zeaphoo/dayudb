@@ -995,3 +995,24 @@ fn schemas_and_qualified_objects() {
         "3F000"
     );
 }
+
+#[test]
+fn create_table_like_columns() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE like_src (a BIGINT, b TEXT)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO like_src VALUES (1, 'x')", &[])
+        .unwrap();
+    session
+        .execute("CREATE TABLE like_dst (LIKE like_src, c BIGINT)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO like_dst VALUES (2, 'y', 3)", &[])
+        .unwrap();
+    let result = session.query("SELECT a, b, c FROM like_dst", &[]).unwrap();
+    assert_eq!(result.columns.len(), 3);
+    assert_eq!(result.rows[0][0].format(), "2");
+    assert_eq!(result.rows[0][1].format(), "y");
+}

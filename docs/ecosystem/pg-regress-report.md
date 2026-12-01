@@ -315,3 +315,9 @@ scripts/pg-report test_setup boolean # 子集
 - `CREATE/ALTER/DROP SCHEMA`、`schema.table` 规范名、CASCADE 删除对象。
 - 同名表可跨 schema 共存；未知 schema 执行期 `3F000`。
 - `search_path` 解析与 schema rename 尚未实现。
+
+## 批 28：CREATE TABLE LIKE 与 to_timestamp
+
+- `CREATE TABLE (LIKE source, ...)` 复制列定义（不含默认值/约束/索引）。
+- `to_timestamp(seconds)` / `to_timestamp(text, format)` 已支持。
+- 时间列表文档修正：`to_char`/`to_timestamp` 不再列为“不存在”。

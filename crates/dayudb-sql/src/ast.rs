@@ -19,6 +19,8 @@ pub enum Statement {
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
+        /// `CREATE TABLE ... (LIKE source)`：复制源表列定义（不含约束/默认值）。
+        like: Vec<String>,
         primary_key: Vec<String>,
         unique_constraints: Vec<UniqueDef>,
         checks: Vec<CheckDef>,

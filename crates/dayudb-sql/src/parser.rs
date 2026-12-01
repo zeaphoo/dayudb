@@ -1049,12 +1049,23 @@ impl Parser<'_> {
         self.expect_symbol("(")?;
 
         let mut columns = Vec::new();
+        let mut like = Vec::new();
         let mut primary_key = Vec::new();
         let mut unique_constraints = Vec::new();
         let mut checks = Vec::new();
         let mut foreign_keys = Vec::new();
 
         loop {
+            if self.eat_word("like") {
+                like.push(self.object_name()?);
+                while self.eat_word("including") || self.eat_word("excluding") {
+                    let _ = self.ident()?;
+                }
+                if !self.eat_symbol(",") {
+                    break;
+                }
+                continue;
+            }
             let mut constraint_name = None;
             if self.eat_word("constraint") {
                 constraint_name = Some(self.ident()?);
@@ -1158,6 +1169,7 @@ impl Parser<'_> {
         Ok(Statement::CreateTable {
             name,
             columns,
+            like,
             primary_key,
             unique_constraints,
             checks,
