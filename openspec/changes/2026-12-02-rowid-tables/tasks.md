@@ -18,25 +18,25 @@
 - [x] 2.2 `insert`：rowid 分配、跳过 pkey 冲突、索引后缀用 rowid
 - [x] 2.3 `update`/`delete`：行键不变；索引维护
 - [x] 2.4 `truncate` 重置计数器；`drop_table` 删除计数器
-- [ ] 2.5 `on conflict`/`merge` 的唯一匹配路径
-- [ ] 2.6 `alter_column_type`、索引重建对 rowid 表生效
+- [x] 2.5 `on conflict`/`merge` 的唯一匹配路径
+- [x] 2.6 `alter_column_type`、索引重建对 rowid 表生效
 
 ## 3. 辅助路径
 
-- [ ] 3.1 `copy_file`、触发器、RLS、视图
-- [ ] 3.2 `point_lookup_key`/`candidate_rows` 显式处理空主键
-- [ ] 3.3 `t.*`/`RETURNING *`/`EXPLAIN` 不泄漏 rowid
+- [x] 3.1 `copy_file`、触发器、RLS、视图
+- [x] 3.2 `point_lookup_key`/`candidate_rows` 显式处理空主键
+- [x] 3.3 `t.*`/`RETURNING *`/`EXPLAIN` 不泄漏 rowid
 
 ## 4. 备份与恢复
 
-- [ ] 4.1 逻辑 dump/restore：无主键表重新分配 rowid
-- [ ] 4.2 物理快照：计数器 key 包含在快照/恢复中
-- [ ] 4.3 CDC replay：rowid key 同库可重放
+- [x] 4.1 逻辑 dump/restore：无主键表重新分配 rowid
+- [x] 4.2 物理快照：计数器 key 包含在快照/恢复中
+- [x] 4.3 CDC replay：rowid key 同库可重放
 
 ## 5. 测试与收尾
 
 - [x] 5.1 `crates/dayudb/tests/rowid_tables.rs`（DDL/DML/索引/约束/辅助）
-- [ ] 5.2 并发插入/崩溃恢复测试
+- [x] 5.2 并发插入/崩溃恢复测试
 - [x] 5.3 上游 `test_setup` 复测
-- [ ] 5.4 文档：`sql-surface`、`compatibility`、`storage-format`
-- [ ] 5.5 spec delta（sql-core/storage-engine/catalog-compat）与归档
+- [x] 5.4 文档：`sql-surface`、`compatibility`、`storage-format`
+- [x] 5.5 spec delta（sql-core/storage-engine/catalog-compat）与归档

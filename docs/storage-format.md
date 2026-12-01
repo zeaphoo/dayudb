@@ -218,4 +218,6 @@ magic "DYCHG001"(8) | version u16 | since_csn u64 | to_csn u64
 - 有主键：`row_prefix(table) + encode_key(主键列...)`
 - 无主键：`row_prefix(table) + encode_key([rowid])`，rowid 为表内单调 `i64`
 - 计数器：`!cat/rid/<table>` → 已分配最大值（i64 大端），与行同事务提交
+- 计数器属于普通 Catalog KV：物理快照与变更日志原样导出/重放；逻辑 dump 不导出计数器，
+  restore 时从 0 重新分配，避免与已恢复行冲突
 - 索引项后缀使用同一种“行键后缀”，不区分主键/rowid

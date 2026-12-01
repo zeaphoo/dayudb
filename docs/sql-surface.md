@@ -170,7 +170,7 @@
 
 | 差异 | 说明 |
 | --- | --- |
-| 无主键表 | 隐藏 rowid 行标识；`SELECT *` 不暴露；分区表无主键仍 `0A000`；无 `ctid` |
+| 无主键表 | 隐藏 rowid 行标识；`SELECT *`/`t.*`/`RETURNING *` 不暴露；快照/CDC 保留计数器，dump 重新分配；`ON CONFLICT`/`MERGE` 可用；分区表无主键仍 `0A000`；无 `ctid` |
 | 声明类型的语义 | 写入按声明校验：`VARCHAR(n)`/`CHAR(n)` 超长 `22001`、`SMALLINT`/`INTEGER` 越界 `22003`、`REAL` 溢出 `22003`；显式 `CAST` 按 PG 截断 |
 | `CHAR(n)` | 去尾随空格、不补齐、比较按文本语义（偏离；见 `type-mapping.md`） |
 | 单语句 | 嵌入式 API 一次只能一条语句；多语句只在服务端 Simple Query 中拆分 |

@@ -209,7 +209,9 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `CREATE TABLE ... AS SELECT`、文本字面量到数值列的隐式转换、`VARCHAR(n)` 尾随空格截断、
 一元 `+` 已支持。
 
-无主键表已支持：使用隐藏、表内单调的 rowid 作为行键，`SELECT *`/`RETURNING *` 不暴露；
+无主键表已支持：使用隐藏、表内单调的 rowid 作为行键，`SELECT *`/`t.*`/`RETURNING *`
+不暴露；物理快照与 CDC 重放保留计数器，逻辑 dump/restore 重新分配且不覆盖已恢复行；
+`ON CONFLICT`（唯一索引）与 `MERGE`（全表匹配）可用；触发器/视图正常。
 无 `ctid`/`tableoid`；分区表无主键仍返回 `0A000`（阶段 2 支持）。
 
 部分索引（`CREATE INDEX ... WHERE`）已支持：写入/唯一约束/查询规划都按谓词过滤，
