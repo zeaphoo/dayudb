@@ -558,3 +558,25 @@ fn role_options_and_session_authorization() {
         .unwrap_err();
     assert_eq!(error.sqlstate(), "42704");
 }
+
+#[test]
+fn keyword_functions_and_description_helpers() {
+    let mut session = session();
+    assert_eq!(text(&mut session, "SELECT current_user"), "dayudb");
+    assert_eq!(text(&mut session, "SELECT current_schema"), "main");
+    assert_eq!(text(&mut session, "SELECT current_database"), "main");
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT shobj_description(1, 'pg_authid') IS NULL"
+        ),
+        "t"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT obj_description(1, 'pg_class') IS NULL"
+        ),
+        "t"
+    );
+}

@@ -3979,8 +3979,19 @@ impl Parser<'_> {
                 }
                 if matches!(
                     lower.as_str(),
-                    "current_timestamp" | "current_date" | "current_time" | "localtimestamp"
-                ) {
+                    "current_timestamp"
+                        | "current_date"
+                        | "current_time"
+                        | "localtimestamp"
+                        | "current_user"
+                        | "session_user"
+                        | "current_role"
+                        | "current_schema"
+                        | "current_database"
+                        | "current_catalog"
+                        | "user"
+                ) && !matches!(self.peek(), TokenKind::Symbol("("))
+                {
                     return Ok(Expr::Func {
                         name: lower,
                         args: Vec::new(),

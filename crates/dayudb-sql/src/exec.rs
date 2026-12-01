@@ -2822,6 +2822,7 @@ fn eval_function(
         "current_user" | "session_user" | "user" | "current_role" => {
             Ok(Value::Text(ctx.user().to_string()))
         }
+        "shobj_description" | "obj_description" | "col_description" => Ok(Value::Null),
         "pg_get_userbyid" => match args.first() {
             Some(expr) => match eval(expr, env, ctx, params)? {
                 Value::BigInt(oid) => {
@@ -4301,7 +4302,10 @@ fn static_type(
             | "pg_get_indexdef"
             | "pg_get_constraintdef"
             | "pg_partition_ancestors"
-            | "pg_get_statisticsobjdef_columns" => Ok(ColumnType::Text),
+            | "pg_get_statisticsobjdef_columns"
+            | "shobj_description"
+            | "obj_description"
+            | "col_description" => Ok(ColumnType::Text),
             "pg_table_is_visible"
             | "pg_type_is_visible"
             | "pg_function_is_visible"

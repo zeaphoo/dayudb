@@ -244,3 +244,9 @@ scripts/pg-report test_setup boolean # 子集
 - `SET SESSION AUTHORIZATION role|DEFAULT` 可切换会话用户。
 - `create_role` 的权限级联错误消失，剩余 `CREATE SCHEMA`、`GRANT ... ON DATABASE`、
   `shobj_description` 等明确缺口。
+
+## 批 17：会话关键字与注释描述
+
+- `current_user`/`current_schema`/`current_database` 等支持无括号写法。
+- `shobj_description`/`obj_description`/`col_description` 返回 NULL。
+- `create_role` 剩余 `GRANT CREATE ON DATABASE`、`CREATE DATABASE`、`COMMENT ON` 等明确缺口。
