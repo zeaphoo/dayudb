@@ -786,6 +786,7 @@ impl Session {
             ast::Statement::Explain {
                 analyze,
                 costs,
+                verbose,
                 statement,
             } => {
                 if analyze {
@@ -796,10 +797,17 @@ impl Session {
                     let result = self.select(query, params)?;
                     let elapsed = start.elapsed();
                     let mut plan = if let Some(tx) = self.tx.as_ref() {
-                        exec::explain(&statement, tx.as_read(), &mut self.ctx, params, costs)?
+                        exec::explain(
+                            &statement,
+                            tx.as_read(),
+                            &mut self.ctx,
+                            params,
+                            costs,
+                            verbose,
+                        )?
                     } else {
                         let read = self.engine.begin_read()?;
-                        exec::explain(&statement, &*read, &mut self.ctx, params, costs)?
+                        exec::explain(&statement, &*read, &mut self.ctx, params, costs, verbose)?
                     };
                     plan.rows.push(vec![Value::Text(format!(
                         "Execution: actual rows={} time={:.3} ms",
@@ -809,10 +817,17 @@ impl Session {
                     Ok(plan)
                 } else {
                     let result = if let Some(tx) = self.tx.as_ref() {
-                        exec::explain(&statement, tx.as_read(), &mut self.ctx, params, costs)?
+                        exec::explain(
+                            &statement,
+                            tx.as_read(),
+                            &mut self.ctx,
+                            params,
+                            costs,
+                            verbose,
+                        )?
                     } else {
                         let read = self.engine.begin_read()?;
-                        exec::explain(&statement, &*read, &mut self.ctx, params, costs)?
+                        exec::explain(&statement, &*read, &mut self.ctx, params, costs, verbose)?
                     };
                     Ok(result)
                 }

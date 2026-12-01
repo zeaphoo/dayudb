@@ -294,6 +294,7 @@ impl Parser<'_> {
         if self.eat_word("explain") {
             let mut analyze = false;
             let mut costs = true;
+            let mut verbose = false;
             if self.eat_symbol("(") {
                 loop {
                     let option = self.ident()?;
@@ -311,14 +312,7 @@ impl Parser<'_> {
                     match option.as_str() {
                         "analyze" => analyze = value,
                         "costs" => costs = value,
-                        "verbose" if value => {
-                            return Err(Error::at(
-                                "0A000",
-                                "EXPLAIN VERBOSE is not supported",
-                                self.pos(),
-                            ));
-                        }
-                        "verbose" => {}
+                        "verbose" => verbose = value,
                         "format" => {
                             let format = self.ident()?;
                             if format != "text" {
@@ -358,6 +352,7 @@ impl Parser<'_> {
             return Ok(Statement::Explain {
                 analyze,
                 costs,
+                verbose,
                 statement: Box::new(inner),
             });
         }

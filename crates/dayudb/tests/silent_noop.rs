@@ -37,7 +37,6 @@ fn silent_entries_must_error() {
         ("REFRESH MATERIALIZED VIEW CONCURRENTLY mv", "0A000"),
         ("SELECT 1 COLLATE \"de_DE\"", "0A000"),
         ("DECLARE c BINARY CURSOR FOR SELECT 1", "0A000"),
-        ("EXPLAIN VERBOSE SELECT 1", "0A000"),
         ("ANALYZE VERBOSE", "0A000"),
         ("CREATE SEQUENCE s AS INTEGER", "0A000"),
         ("PREPARE p (INT) AS SELECT 1", "0A000"),

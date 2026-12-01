@@ -12402,10 +12402,11 @@ pub(crate) fn explain(
     _ctx: &mut ExecContext,
     params: &[Value],
     costs: bool,
+    verbose: bool,
 ) -> Result<QueryResult> {
     let mut lines = Vec::new();
     match statement {
-        Statement::Select(query) => explain_query(tx, query, &mut lines, 0, params)?,
+        Statement::Select(query) => explain_query(tx, query, &mut lines, 0, params, verbose)?,
         Statement::Insert { table, .. } => lines.push(format!("Insert on {table}")),
         Statement::Update { table, .. } => lines.push(format!("Update on {table}")),
         Statement::Delete { table, .. } => lines.push(format!("Delete on {table}")),
@@ -12453,8 +12454,28 @@ fn explain_query(
     lines: &mut Vec<String>,
     indent: usize,
     params: &[Value],
+    verbose: bool,
 ) -> Result<()> {
     let pad = "  ".repeat(indent);
+    if verbose {
+        if let QueryBody::Select(select) = &query.body {
+            let output = select
+                .items
+                .iter()
+                .map(|item| match item {
+                    SelectItem::Star => "*".to_string(),
+                    SelectItem::QualifiedStar(name) => format!("{name}.*"),
+                    SelectItem::Expr(expr, alias) => {
+                        alias.clone().unwrap_or_else(|| expression_label(expr))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !output.is_empty() {
+                lines.push(format!("{pad}Output: {output}"));
+            }
+        }
+    }
     match &query.body {
         QueryBody::Select(select) => {
             if select.distinct {
@@ -12499,7 +12520,7 @@ fn explain_query(
         QueryBody::Values(rows) => {
             lines.push(format!("{indent}Values ({} rows)", rows.len()));
         }
-        QueryBody::Nested(inner) => explain_query(tx, inner, lines, indent, params)?,
+        QueryBody::Nested(inner) => explain_query(tx, inner, lines, indent, params, verbose)?,
         QueryBody::SetOp {
             op,
             all,
@@ -12515,8 +12536,8 @@ fn explain_query(
                 "{pad}SetOp {name}{}",
                 if *all { " ALL" } else { "" }
             ));
-            explain_query(tx, left, lines, indent + 1, params)?;
-            explain_query(tx, right, lines, indent + 1, params)?;
+            explain_query(tx, left, lines, indent + 1, params, verbose)?;
+            explain_query(tx, right, lines, indent + 1, params, verbose)?;
         }
     }
     Ok(())

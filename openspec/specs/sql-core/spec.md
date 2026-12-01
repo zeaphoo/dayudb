@@ -1804,3 +1804,13 @@ MUST NOT 复制默认值、约束、索引。`to_timestamp(numeric)` MUST 按 Un
 
 - **WHEN** 执行 `to_timestamp(0)` 与 `to_timestamp('20100309','YYYYMMDD')`
 - **THEN** 返回 epoch 与 `2010-03-09 00:00:00`
+
+### Requirement: EXPLAIN VERBOSE
+
+`EXPLAIN (VERBOSE)` MUST 被接受，并在计划中输出基础 `Output:` 行；
+不再返回 `0A000`。
+
+#### Scenario: VERBOSE
+
+- **WHEN** 执行 `EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM t`
+- **THEN** 结果包含 `Output: id`，语句成功

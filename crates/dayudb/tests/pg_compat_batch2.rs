@@ -1016,3 +1016,19 @@ fn create_table_like_columns() {
     assert_eq!(result.rows[0][0].format(), "2");
     assert_eq!(result.rows[0][1].format(), "y");
 }
+
+#[test]
+fn explain_verbose_accepts_option() {
+    let mut session = session();
+    session.execute("CREATE TABLE ev (id BIGINT)", &[]).unwrap();
+    let result = session
+        .query("EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM ev", &[])
+        .unwrap();
+    let text = result
+        .rows
+        .iter()
+        .map(|row| row[0].format())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("Output: id"), "{text}");
+}

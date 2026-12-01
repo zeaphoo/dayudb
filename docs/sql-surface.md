@@ -100,7 +100,7 @@
 | 数组列 `INT[]` | ❌ `0A000` | 运行期数组仅来自 `array[...]`/`array_agg`；表达式下标/字段访问按原值解析（psql introspection 依赖） |
 | 嵌套深度 | ✅ | 查询/表达式上限 64、JSON 1000；超限 `54001`（不再栈溢出） |
 | `type 'literal'`（`bool`/`int2`/`int4`/`int8`/`float4`/`float8`/`numeric`/`text`/`varchar`/`char`/`uuid`/`jsonb`/日期时间） | ✅ | 走显式 CAST；`numeric` 保留字面量 scale |
-| `EXPLAIN [(options)]` | ✅ | 支持 `ANALYZE`/`COSTS`/`FORMAT TEXT`/`NOT MATERIALIZED` 忽略项；`VERBOSE` → `0A000` |
+| `EXPLAIN [(options)]` | ✅ | 支持 `ANALYZE`/`COSTS`/`FORMAT TEXT`/`VERBOSE`（基础 Output 行）；计划细节仍简化 |
 | 进制字面量 `0b`/`0o`/`0x` | ✅ | 也用于字符串→整数的隐式转换 |
 | `FROM ... AS x(a, b)`（表/派生表/函数） | ✅ | 数量不匹配 `42601` |
 | `pg_input_is_valid(text, type)` | ✅ | |

@@ -65,10 +65,9 @@ fn explain_options() {
         .execute("EXPLAIN (NONSENSE) SELECT 1", &[])
         .unwrap_err();
     assert_eq!(error.sqlstate(), "0A000");
-    let error = session
+    session
         .execute("EXPLAIN (VERBOSE, COSTS OFF) SELECT 1", &[])
-        .unwrap_err();
-    assert_eq!(error.sqlstate(), "0A000");
+        .unwrap();
 }
 
 #[test]

@@ -235,6 +235,7 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `format(...)` 等标量函数参数中（如 `format(string_agg('%s', ','), VARIADIC array_agg(v))`）。
 `CREATE TABLE ... (LIKE source)` 复制列定义（不含默认值/约束/索引）。
 `to_timestamp` 支持数值秒与 `YYYYMMDD`/`YYYY-MM-DD[ HH24:MI:SS]`。
+`EXPLAIN (VERBOSE)` 接受并输出基础 `Output` 行（非完整 PG 计划）。
 `LIMIT ALL`、`OFFSET ... LIMIT ...` 顺序、`FETCH FIRST n ROWS ONLY` 已支持；
 `FETCH FIRST ... WITH TIES` 明确 `0A000`；`LIMIT (expression)` 仍未支持。
 `split_part`、`initcap`、`translate`、`regexp_replace`、`regexp_matches`（SRF）已支持；
@@ -362,7 +363,7 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | schema 限定符 `other.t`、目录 schema 写入 | 报错（`3F000`/`42501`） |
 | `synchronous_commit`、`statement_timeout` | 已实现 |
 | `search_path`、`application_name` 等白名单参数 | 已存储并可 `SHOW` |
-| `REFRESH ... CONCURRENTLY`、`DECLARE ... BINARY CURSOR`、非默认 `COLLATE`、`EXPLAIN VERBOSE`、`ANALYZE VERBOSE`、`CREATE SEQUENCE ... AS <type>`、`PREPARE (types)` | 报错（`0A000`） |
+| `REFRESH ... CONCURRENTLY`、`DECLARE ... BINARY CURSOR`、非默认 `COLLATE`、`ANALYZE VERBOSE`、`CREATE SEQUENCE ... AS <type>`、`PREPARE (types)` | 报错（`0A000`） |
 | 启动包 `options`、`replication`、非 UTF8 `client_encoding` | 握手报错（`0A000`） |
 | `TRUNCATE ... RESTART IDENTITY`、`SET TRANSACTION READ ONLY`、`CREATE TABLE ... INHERITS` | 报错（`42601`/`0A000`） |
 | `INT[]` 列类型 | 报错（`0A000`）；表达式下标/字段访问保留解析（psql `\d` 依赖） |

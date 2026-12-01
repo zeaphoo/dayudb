@@ -284,6 +284,7 @@ pub enum Statement {
         analyze: bool,
         /// `EXPLAIN (COSTS OFF)`：省略 cost/rows。
         costs: bool,
+        verbose: bool,
         statement: Box<Statement>,
     },
     Prepare {

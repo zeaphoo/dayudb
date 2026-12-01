@@ -321,3 +321,8 @@ scripts/pg-report test_setup boolean # 子集
 - `CREATE TABLE (LIKE source, ...)` 复制列定义（不含默认值/约束/索引）。
 - `to_timestamp(seconds)` / `to_timestamp(text, format)` 已支持。
 - 时间列表文档修正：`to_char`/`to_timestamp` 不再列为“不存在”。
+
+## 批 29：EXPLAIN VERBOSE（A8 部分）
+
+- `EXPLAIN (VERBOSE)` 接受并输出基础 `Output:` 行，不再 `0A000`。
+- 计划树细节仍简化。
