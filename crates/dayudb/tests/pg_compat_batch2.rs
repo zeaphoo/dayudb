@@ -372,3 +372,67 @@ fn string_agg_aggregate() {
         "x-y-z"
     );
 }
+
+#[test]
+fn format_width_and_precision() {
+    let mut session = session();
+    assert_eq!(
+        text(&mut session, "SELECT format('>>%10s<<', 'Hello')"),
+        ">>     Hello<<"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT format('>>%-10s<<', 'Hello')"),
+        ">>Hello     <<"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT format('>>%10s<<', NULL)"),
+        ">>          <<"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT format('>>%2$*1$L<<', 10, 'Hello')"),
+        ">>   'Hello'<<"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT format('>>%2$*1$L<<', -10, NULL)"),
+        ">>NULL      <<"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT format('>>%*s<<', 10, 'Hello')"),
+        ">>     Hello<<"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT format('>>%*1$s<<', 10, 'Hello')"),
+        ">>     Hello<<"
+    );
+    assert_eq!(text(&mut session, "SELECT format('%.3s', 'Hello')"), "Hel");
+}
+
+#[test]
+fn format_null_width_and_aggregate_arguments() {
+    let mut session = session();
+    assert_eq!(
+        text(&mut session, "SELECT format('>>%2$*1$L<<', NULL, 'Hello')"),
+        ">>'Hello'<<"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT format('>>%2$*1$L<<', 0, 'Hello')"),
+        ">>'Hello'<<"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT format('>>%2$*1$L<<', 10, NULL)"),
+        ">>      NULL<<"
+    );
+    session
+        .execute("CREATE TABLE fmt_agg (v TEXT)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO fmt_agg VALUES ('a'), ('b'), ('c')", &[])
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT format(string_agg('%s', ','), variadic array_agg(v)) FROM fmt_agg"
+        ),
+        "a,b,c"
+    );
+}

@@ -201,3 +201,11 @@ scripts/pg-report test_setup boolean # 子集
 - 聚合白名单/执行器支持 `string_agg(value, delimiter)`，忽略 NULL，支持聚合内 `ORDER BY`。
 - `text` 剩余差异集中在 `format` 宽度/精度（`%*s`、`%-10s`）、`length(42)` 错误措辞、
   `BIGINT || DOUBLE` 的错误文本，以及 `pg_input_error_info` 等 SRF。
+
+## 批 11：`format` 宽度/精度与聚合嵌套
+
+- `format` 支持位置、`-` 标志、宽度（数字/`*`）、精度（`.n`/`.*`）、NULL 宽度。
+- 聚合收集/求值可进入 `VARIADIC` 与非聚合函数参数，
+  `format(string_agg('%s', ','), VARIADIC array_agg(v))` 已可用。
+- `text` 现在只剩 3 类错误：`length(42)` 的报错文案、`3 || 4.0` 的类型名/提示、
+  `'{}'::int[]` 数组 CAST；均为错误文本/数组类型标记问题，不再是函数缺失。

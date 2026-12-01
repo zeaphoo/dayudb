@@ -1433,21 +1433,28 @@ fn project_rows(
 
 fn has_aggregate(expr: &Expr) -> bool {
     match expr {
-        Expr::Func { name, .. } => matches!(
-            name.as_str(),
-            "count"
-                | "sum"
-                | "avg"
-                | "min"
-                | "max"
-                | "array_agg"
-                | "bool_and"
-                | "bool_or"
-                | "string_agg"
-        ),
-        Expr::Unary(_, inner) | Expr::IsNull(inner, _) | Expr::Cast(inner, _) => {
-            has_aggregate(inner)
+        Expr::Func { name, args, .. } => {
+            if matches!(
+                name.as_str(),
+                "count"
+                    | "sum"
+                    | "avg"
+                    | "min"
+                    | "max"
+                    | "array_agg"
+                    | "bool_and"
+                    | "bool_or"
+                    | "string_agg"
+            ) {
+                true
+            } else {
+                args.iter().any(has_aggregate)
+            }
         }
+        Expr::Unary(_, inner)
+        | Expr::IsNull(inner, _)
+        | Expr::Cast(inner, _)
+        | Expr::Variadic(inner) => has_aggregate(inner),
         Expr::Binary(_, left, right) => has_aggregate(left) || has_aggregate(right),
         Expr::InList { expr, list, .. } => has_aggregate(expr) || list.iter().any(has_aggregate),
         Expr::InSubquery { expr, .. } => has_aggregate(expr),
@@ -1486,7 +1493,15 @@ fn collect_aggregate_keys<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
                 out.push(expr);
             }
         }
-        Expr::Unary(_, inner) | Expr::IsNull(inner, _) | Expr::Cast(inner, _) => {
+        Expr::Func { args, .. } => {
+            for arg in args {
+                collect_aggregate_keys(arg, out);
+            }
+        }
+        Expr::Unary(_, inner)
+        | Expr::IsNull(inner, _)
+        | Expr::Cast(inner, _)
+        | Expr::Variadic(inner) => {
             collect_aggregate_keys(inner, out);
         }
         Expr::Binary(_, left, right) => {
@@ -1732,7 +1747,26 @@ fn eval_with_aggs(
                 .unwrap_or(Value::Null));
         }
     }
+    if let Expr::Func {
+        name, args, star, ..
+    } = expr
+    {
+        let mut resolved = Vec::with_capacity(args.len());
+        for arg in args {
+            let value = match arg {
+                Expr::Variadic(inner) => {
+                    let value = eval_with_aggs(inner, env, aggs, ctx, params)?;
+                    Expr::Variadic(Box::new(Expr::Literal(value)))
+                }
+                other => Expr::Literal(eval_with_aggs(other, env, aggs, ctx, params)?),
+            };
+            resolved.push(value);
+        }
+        let _ = star;
+        return eval_function(name, &resolved, env, ctx, params);
+    }
     match expr {
+        Expr::Variadic(inner) => eval_with_aggs(inner, env, aggs, ctx, params),
         Expr::Unary(op, inner) => {
             let value = eval_with_aggs(inner, env, aggs, ctx, params)?;
             eval_unary(*op, value)
@@ -3544,6 +3578,25 @@ fn format_sql(pattern: &str, values: &[Value]) -> Result<String> {
     let mut out = String::new();
     let mut index = 0usize;
     let mut next = 0usize;
+
+    let too_few = || Error::sql("22023", "too few arguments for format()");
+    let unterminated = || {
+        Error::sql("22023", "unterminated format() type specifier")
+            .with_hint("For a single \"%\" use \"%%\".")
+    };
+    let slot_number = |digits: &str| -> Result<usize> {
+        let number: usize = digits
+            .parse()
+            .map_err(|_| Error::sql("22023", "format specifies an invalid argument number"))?;
+        if number == 0 {
+            return Err(Error::sql(
+                "22023",
+                "format specifies argument 0, but arguments are numbered from 1",
+            ));
+        }
+        Ok(number - 1)
+    };
+
     while index < chars.len() {
         let ch = chars[index];
         if ch != '%' {
@@ -3557,34 +3610,99 @@ fn format_sql(pattern: &str, values: &[Value]) -> Result<String> {
             index += 1;
             continue;
         }
+
         let mut position = None;
+        let mut width = None;
         let mut digits = String::new();
         while index < chars.len() && chars[index].is_ascii_digit() {
             digits.push(chars[index]);
             index += 1;
         }
         if !digits.is_empty() && index < chars.len() && chars[index] == '$' {
-            let number: usize = digits
-                .parse()
-                .map_err(|_| Error::sql("22023", "format specifies an invalid argument number"))?;
-            if number == 0 {
-                return Err(Error::sql(
-                    "22023",
-                    "format specifies argument 0, but arguments are numbered from 1",
-                ));
-            }
-            position = Some(number - 1);
+            position = Some(slot_number(&digits)?);
             index += 1;
         } else if !digits.is_empty() {
-            return Err(Error::sql("22023", "unterminated format() type specifier")
-                .with_hint("For a single \"%\" use \"%%\"."));
+            width = Some(digits.parse::<usize>().unwrap_or(0));
         }
+
+        let mut left = false;
+        while index < chars.len() && matches!(chars[index], '-' | '0') {
+            left |= chars[index] == '-';
+            index += 1;
+        }
+
+        let mut width_slot = None;
+        if width.is_none() && index < chars.len() && chars[index] == '*' {
+            index += 1;
+            let mut star_digits = String::new();
+            while index < chars.len() && chars[index].is_ascii_digit() {
+                star_digits.push(chars[index]);
+                index += 1;
+            }
+            if !star_digits.is_empty() && index < chars.len() && chars[index] == '$' {
+                width_slot = Some(slot_number(&star_digits)?);
+                index += 1;
+            } else {
+                width_slot = Some(next);
+                next += 1;
+            }
+            if let Some(slot) = width_slot {
+                next = next.max(slot + 1);
+            }
+        } else if width.is_none() {
+            let mut width_digits = String::new();
+            while index < chars.len() && chars[index].is_ascii_digit() {
+                width_digits.push(chars[index]);
+                index += 1;
+            }
+            if !width_digits.is_empty() {
+                width = Some(width_digits.parse::<usize>().unwrap_or(0));
+            }
+        }
+
+        let mut precision = None;
+        let mut precision_slot = None;
+        if index < chars.len() && chars[index] == '.' {
+            index += 1;
+            let mut precision_digits = String::new();
+            while index < chars.len() && chars[index].is_ascii_digit() {
+                precision_digits.push(chars[index]);
+                index += 1;
+            }
+            if !precision_digits.is_empty() {
+                precision = Some(precision_digits.parse::<usize>().unwrap_or(0));
+            } else if index < chars.len() && chars[index] == '*' {
+                index += 1;
+                let mut star_digits = String::new();
+                while index < chars.len() && chars[index].is_ascii_digit() {
+                    star_digits.push(chars[index]);
+                    index += 1;
+                }
+                if !star_digits.is_empty() && index < chars.len() && chars[index] == '$' {
+                    precision_slot = Some(slot_number(&star_digits)?);
+                    index += 1;
+                } else {
+                    precision_slot = Some(next);
+                    next += 1;
+                }
+                if let Some(slot) = precision_slot {
+                    next = next.max(slot + 1);
+                }
+            }
+        }
+
         if index >= chars.len() {
-            return Err(Error::sql("22023", "unterminated format() type specifier")
-                .with_hint("For a single \"%\" use \"%%\"."));
+            return Err(unterminated());
         }
         let specifier = chars[index];
         index += 1;
+        if !matches!(specifier, 's' | 'I' | 'L') {
+            return Err(Error::sql(
+                "22023",
+                format!("unrecognized format() type specifier \"{specifier}\""),
+            )
+            .with_hint("For a single \"%\" use \"%%\"."));
+        }
         let slot = match position {
             Some(slot) => slot,
             None => {
@@ -3593,20 +3711,15 @@ fn format_sql(pattern: &str, values: &[Value]) -> Result<String> {
                 slot
             }
         };
-        if !matches!(specifier, 's' | 'I' | 'L') {
-            return Err(Error::sql(
-                "22023",
-                format!("unrecognized format() type specifier \"{specifier}\""),
-            )
-            .with_hint("For a single \"%\" use \"%%\"."));
-        }
         let Some(value) = values.get(slot) else {
-            return Err(Error::sql("22023", "too few arguments for format()"));
+            return Err(too_few());
         };
-        match specifier {
+        let mut text = match specifier {
             's' => {
-                if !value.is_null() {
-                    out.push_str(&value.format());
+                if value.is_null() {
+                    String::new()
+                } else {
+                    value.format()
                 }
             }
             'I' => {
@@ -3616,17 +3729,53 @@ fn format_sql(pattern: &str, values: &[Value]) -> Result<String> {
                         "null values cannot be formatted as an SQL identifier",
                     ));
                 }
-                out.push_str(&quote_ident_if_needed(&value.format()));
+                quote_ident_if_needed(&value.format())
             }
             'L' => {
                 if value.is_null() {
-                    out.push_str("NULL");
+                    "NULL".to_string()
                 } else {
-                    out.push_str(&quote_sql_literal(&value.format()));
+                    quote_sql_literal(&value.format())
                 }
             }
             _ => unreachable!(),
+        };
+
+        if let Some(slot) = precision_slot {
+            match values.get(slot) {
+                Some(Value::BigInt(value)) => precision = Some((*value).max(0) as usize),
+                Some(Value::Null) | None => {}
+                Some(_) => return Err(Error::sql("22023", "format precision must be an integer")),
+            }
         }
+        if let Some(limit) = precision {
+            text = text.chars().take(limit).collect();
+        }
+
+        if let Some(slot) = width_slot {
+            match values.get(slot) {
+                Some(Value::BigInt(value)) => {
+                    width = Some((*value).unsigned_abs() as usize);
+                    if *value < 0 {
+                        left = true;
+                    }
+                }
+                Some(Value::Null) | None => {}
+                Some(_) => return Err(Error::sql("22023", "format width must be an integer")),
+            }
+        }
+        if let Some(width) = width {
+            let length = text.chars().count();
+            if length < width {
+                let padding: String = std::iter::repeat_n(' ', width - length).collect();
+                if left {
+                    text.push_str(&padding);
+                } else {
+                    text = format!("{padding}{text}");
+                }
+            }
+        }
+        out.push_str(&text);
     }
     Ok(out)
 }
