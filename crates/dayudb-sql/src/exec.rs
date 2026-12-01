@@ -450,7 +450,7 @@ fn execute_select(
     }
 
     let from = match &select.from {
-        Some(FromItem::Table { name, alias }) if select.filter.is_some() => {
+        Some(FromItem::Table { name, alias, .. }) if select.filter.is_some() => {
             if let Some(table) = catalog::get_table(rt, name)? {
                 let plan = estimate_access(rt, &table, select.filter.as_ref(), params)?;
                 if let AccessPath::Index(index) = plan.path {
@@ -832,7 +832,12 @@ fn scan_table_rows(
     if !streamable_select(select, query) {
         return Ok(None);
     }
-    let Some(FromItem::Table { name, alias }) = &select.from else {
+    let Some(FromItem::Table {
+        name,
+        alias,
+        columns: alias_columns,
+    }) = &select.from
+    else {
         return Ok(None);
     };
     let Some(table) = catalog::get_table(rt, name)? else {
@@ -843,7 +848,8 @@ fn scan_table_rows(
     }
     require_privilege(rt, ctx, &table, Privilege::Select)?;
     let qualifier = alias.clone().unwrap_or_else(|| name.clone());
-    let columns = table_column_meta(&table, Some(qualifier));
+    let mut columns = table_column_meta(&table, Some(qualifier));
+    apply_column_aliases(&mut columns, alias_columns.as_deref())?;
     let output_columns = select_output_columns(select, &columns, params, Some(rt))?;
     let policy = row_policy(rt, ctx, &table, PolicyCommand::Select, false)?;
 
@@ -1566,6 +1572,10 @@ fn eval_with_aggs(
             let value = eval_with_aggs(inner, env, aggs, ctx, params)?;
             Ok(Value::Boolean(value.is_null() != *negated))
         }
+        Expr::IsTruth(inner, expected, negated) => {
+            let value = eval_with_aggs(inner, env, aggs, ctx, params)?;
+            Ok(Value::Boolean(is_truth(&value, *expected) != *negated))
+        }
         Expr::Cast(inner, target) => {
             cast_typed(eval_with_aggs(inner, env, aggs, ctx, params)?, target)
         }
@@ -1611,6 +1621,10 @@ fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> 
         Expr::IsNull(inner, negated) => {
             let value = eval(inner, env, ctx, params)?;
             Ok(Value::Boolean(value.is_null() != *negated))
+        }
+        Expr::IsTruth(inner, expected, negated) => {
+            let value = eval(inner, env, ctx, params)?;
+            Ok(Value::Boolean(is_truth(&value, *expected) != *negated))
         }
         Expr::Cast(inner, target) => cast_typed(eval(inner, env, ctx, params)?, target),
         Expr::Unary(op, inner) => eval_unary(*op, eval(inner, env, ctx, params)?),
@@ -2442,6 +2456,49 @@ fn eval_function(
             None => Ok(Value::Null),
         },
         "pg_encoding_to_char" => Ok(Value::Text("UTF8".into())),
+        "pg_input_is_valid" => {
+            let text = match args.first() {
+                Some(expr) => eval(expr, env, ctx, params)?,
+                None => Value::Null,
+            };
+            let type_name = match args.get(1) {
+                Some(expr) => eval(expr, env, ctx, params)?,
+                None => Value::Null,
+            };
+            match (text, type_name) {
+                (Value::Text(text), Value::Text(name)) => {
+                    let ty = match name.as_str() {
+                        "bool" | "boolean" => Some(ColumnType::Boolean),
+                        "int2" | "smallint" => Some(ColumnType::BigInt),
+                        "int4" | "int" | "integer" => Some(ColumnType::BigInt),
+                        "int8" | "bigint" => Some(ColumnType::BigInt),
+                        "float4" | "real" => Some(ColumnType::Double),
+                        "float8" | "double precision" => Some(ColumnType::Double),
+                        "numeric" | "decimal" => Some(ColumnType::Numeric {
+                            precision: 38,
+                            scale: 9,
+                        }),
+                        "date" => Some(ColumnType::Date),
+                        "time" => Some(ColumnType::Time),
+                        "timestamp" => Some(ColumnType::Timestamp),
+                        "timestamptz" => Some(ColumnType::TimestampTz),
+                        "interval" => Some(ColumnType::Interval),
+                        "uuid" => Some(ColumnType::Uuid),
+                        "json" | "jsonb" => Some(ColumnType::Jsonb),
+                        _ => None,
+                    };
+                    let Some(ty) = ty else {
+                        return Ok(Value::Null);
+                    };
+                    let declared = name.as_str();
+                    let modifier = -1;
+                    let value = cast(Value::Text(text), ty)
+                        .and_then(|value| enforce_declared_write(value, declared, modifier));
+                    Ok(Value::Boolean(value.is_ok()))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
         "pg_get_serial_sequence" => {
             let table = match args.first() {
                 Some(expr) => eval(expr, env, ctx, params)?,
@@ -2784,6 +2841,15 @@ fn in_values(
     } else {
         Ok(Value::Boolean(negated))
     }
+}
+
+fn is_truth(value: &Value, expected: Option<bool>) -> bool {
+    matches!(
+        (expected, value),
+        (Some(true), Value::Boolean(true))
+            | (Some(false), Value::Boolean(false))
+            | (None, Value::Null)
+    )
 }
 
 fn eval_unary(op: UnOp, value: Value) -> Result<Value> {
@@ -3220,6 +3286,42 @@ fn as_decimal(value: &Value) -> Option<BigDecimal> {
     }
 }
 
+/// 整数文本：支持十进制、`0b`/`0o`/`0x` 前缀与正负号（PG 14+ 的 `int2 '0b101'`）。
+fn parse_int_text(text: &str) -> Result<i64> {
+    let trimmed = text.trim();
+    let (negative, digits) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    let (radix, digits) = if let Some(rest) = digits
+        .strip_prefix("0b")
+        .or_else(|| digits.strip_prefix("0B"))
+    {
+        (2, rest)
+    } else if let Some(rest) = digits
+        .strip_prefix("0o")
+        .or_else(|| digits.strip_prefix("0O"))
+    {
+        (8, rest)
+    } else if let Some(rest) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (16, rest)
+    } else {
+        (10, digits)
+    };
+    let value = i64::from_str_radix(digits, radix)
+        .map_err(|_| Error::sql("22P02", format!("invalid input syntax for bigint: {text}")))?;
+    if negative {
+        value
+            .checked_neg()
+            .ok_or_else(|| Error::sql("22003", "bigint out of range"))
+    } else {
+        Ok(value)
+    }
+}
+
 fn cast(value: Value, ty: ColumnType) -> Result<Value> {
     if value.is_null() {
         return Ok(Value::Null);
@@ -3232,9 +3334,7 @@ fn cast(value: Value, ty: ColumnType) -> Result<Value> {
                 v.to_i64()
                     .ok_or_else(|| Error::sql("22003", "numeric out of range for BIGINT"))?,
             ),
-            Value::Text(v) => Value::BigInt(v.trim().parse().map_err(|_| {
-                Error::sql("22P02", format!("invalid input syntax for bigint: {v}"))
-            })?),
+            Value::Text(v) => Value::BigInt(parse_int_text(v)?),
             other => return Err(unsupported_cast(other, ty)),
         },
         ColumnType::Double => match &value {
@@ -3400,9 +3500,11 @@ fn static_type(
             };
             Ok(env.type_of(name).unwrap_or(ColumnType::Text))
         }
-        Expr::IsNull(_, _) | Expr::Exists(_) | Expr::InSubquery { .. } | Expr::InList { .. } => {
-            Ok(ColumnType::Boolean)
-        }
+        Expr::IsNull(_, _)
+        | Expr::IsTruth(..)
+        | Expr::Exists(_)
+        | Expr::InSubquery { .. }
+        | Expr::InList { .. } => Ok(ColumnType::Boolean),
         Expr::Unary(UnOp::Not, _) => Ok(ColumnType::Boolean),
         Expr::Unary(UnOp::Neg, inner) => static_type(inner, columns, params, tx),
         Expr::Func { name, args, .. } => match name.as_str() {
@@ -3458,6 +3560,7 @@ fn static_type(
             "unnest" | "generate_subscripts" => Ok(ColumnType::BigInt),
             "pg_encoding_to_char"
             | "getdatabaseencoding"
+            | "pg_input_is_valid"
             | "pg_get_function_result"
             | "pg_get_function_arguments"
             | "pg_get_serial_sequence"
@@ -3551,6 +3654,27 @@ fn static_type(
 // FROM / JOIN
 // ---------------------------------------------------------------------------
 
+/// `AS x(a, b)`：按位置重命名结果列；数量不匹配报 42601。
+fn apply_column_aliases(columns: &mut [ColumnMeta], aliases: Option<&[String]>) -> Result<()> {
+    let Some(aliases) = aliases else {
+        return Ok(());
+    };
+    if aliases.len() != columns.len() {
+        return Err(Error::sql(
+            "42601",
+            format!(
+                "table has {} columns available but {} columns specified",
+                columns.len(),
+                aliases.len()
+            ),
+        ));
+    }
+    for (column, name) in columns.iter_mut().zip(aliases) {
+        column.name = name.clone();
+    }
+    Ok(())
+}
+
 fn build_from(
     rt: &dyn ReadTransaction,
     ctx: &mut ExecContext,
@@ -3559,23 +3683,38 @@ fn build_from(
     outer: Option<&Env<'_>>,
 ) -> Result<Relation> {
     match item {
-        FromItem::Table { name, alias } => {
-            load_relation(rt, ctx, name, alias.as_deref(), params, outer)
+        FromItem::Table {
+            name,
+            alias,
+            columns,
+        } => {
+            let mut relation = load_relation(rt, ctx, name, alias.as_deref(), params, outer)?;
+            apply_column_aliases(&mut relation.columns, columns.as_deref())?;
+            Ok(relation)
         }
-        FromItem::Derived { query, alias } => {
+        FromItem::Derived {
+            query,
+            alias,
+            columns,
+        } => {
             let mut relation = execute_query_inner(rt, ctx, query, params, outer)?;
+            apply_column_aliases(&mut relation.columns, columns.as_deref())?;
             for column in &mut relation.columns {
                 column.qualifier = Some(alias.clone());
             }
             Ok(relation)
         }
-        FromItem::Function { alias, .. } => Ok(Relation {
-            columns: vec![ColumnMeta {
-                qualifier: Some(alias.clone()),
-                name: "value".into(),
-                ty: ColumnType::Text,
-                declared: DeclaredColumn::default(),
-            }],
+        FromItem::Function { alias, columns, .. } => Ok(Relation {
+            columns: {
+                let mut columns_meta = vec![ColumnMeta {
+                    qualifier: Some(alias.clone()),
+                    name: "value".into(),
+                    ty: ColumnType::Text,
+                    declared: DeclaredColumn::default(),
+                }];
+                apply_column_aliases(&mut columns_meta, columns.as_deref())?;
+                columns_meta
+            },
             rows: Vec::new(),
             keys: Vec::new(),
         }),
@@ -3855,22 +3994,37 @@ fn from_columns(
     params: &[Value],
 ) -> Result<Vec<ColumnMeta>> {
     match item {
-        FromItem::Table { name, alias } => {
-            relation_columns(rt, ctx, name, alias.as_deref(), params)
+        FromItem::Table {
+            name,
+            alias,
+            columns,
+        } => {
+            let mut columns_meta = relation_columns(rt, ctx, name, alias.as_deref(), params)?;
+            apply_column_aliases(&mut columns_meta, columns.as_deref())?;
+            Ok(columns_meta)
         }
-        FromItem::Derived { query, alias } => {
-            let mut columns = plan_query_columns(rt, ctx, query, params)?;
-            for column in &mut columns {
+        FromItem::Derived {
+            query,
+            alias,
+            columns,
+        } => {
+            let mut columns_meta = plan_query_columns(rt, ctx, query, params)?;
+            apply_column_aliases(&mut columns_meta, columns.as_deref())?;
+            for column in &mut columns_meta {
                 column.qualifier = Some(alias.clone());
             }
-            Ok(columns)
+            Ok(columns_meta)
         }
-        FromItem::Function { alias, .. } => Ok(vec![ColumnMeta {
-            qualifier: Some(alias.clone()),
-            name: "value".into(),
-            ty: ColumnType::Text,
-            declared: DeclaredColumn::default(),
-        }]),
+        FromItem::Function { alias, columns, .. } => {
+            let mut columns_meta = vec![ColumnMeta {
+                qualifier: Some(alias.clone()),
+                name: "value".into(),
+                ty: ColumnType::Text,
+                declared: DeclaredColumn::default(),
+            }];
+            apply_column_aliases(&mut columns_meta, columns.as_deref())?;
+            Ok(columns_meta)
+        }
         FromItem::Join {
             left, right, using, ..
         } => {
@@ -4131,7 +4285,7 @@ fn infer_expr(expr: &Expr, columns: &[ColumnMeta], types: &mut [Option<ColumnTyp
             infer_expr(left, columns, types);
             infer_expr(right, columns, types);
         }
-        Expr::IsNull(inner, _) => infer_expr(inner, columns, types),
+        Expr::IsNull(inner, _) | Expr::IsTruth(inner, ..) => infer_expr(inner, columns, types),
         Expr::Func { args, .. } => {
             for arg in args {
                 infer_expr(arg, columns, types);
@@ -10356,7 +10510,7 @@ fn explain_from(
         FromItem::Derived { alias, .. } => {
             lines.push(format!("{pad}Subquery {alias}"));
         }
-        FromItem::Function { name, alias } => {
+        FromItem::Function { name, alias, .. } => {
             lines.push(format!("{pad}Function {name} AS {alias}"));
         }
         FromItem::Join {

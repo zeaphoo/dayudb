@@ -958,6 +958,7 @@ impl Session {
                     affected: 0,
                 })
             }
+            ast::Statement::Vacuum => Ok(QueryResult::empty()),
             ast::Statement::LockTable {
                 tables,
                 mode,

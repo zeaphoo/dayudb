@@ -209,6 +209,7 @@ pub enum Statement {
     Analyze {
         table: Option<String>,
     },
+    Vacuum,
     Explain {
         analyze: bool,
         /// `EXPLAIN (COSTS OFF)`：省略 cost/rows。
@@ -389,14 +390,18 @@ pub enum FromItem {
     Table {
         name: String,
         alias: Option<String>,
+        /// `AS x(a, b)`：按位置重命名结果列。
+        columns: Option<Vec<String>>,
     },
     Derived {
         query: Box<Query>,
         alias: String,
+        columns: Option<Vec<String>>,
     },
     Function {
         name: String,
         alias: String,
+        columns: Option<Vec<String>>,
     },
     Join {
         left: Box<FromItem>,
@@ -587,6 +592,8 @@ pub enum Expr {
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     IsNull(Box<Expr>, bool),
+    /// `IS [NOT] TRUE|FALSE`；`None` 表示 `IS [NOT] UNKNOWN`（等价 IS NULL）。
+    IsTruth(Box<Expr>, Option<bool>, bool),
     Cast(Box<Expr>, CastType),
     Func {
         name: String,

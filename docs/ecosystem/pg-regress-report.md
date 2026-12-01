@@ -103,3 +103,10 @@ scripts/pg-report test_setup boolean # 子集
 - `relation ... does not exist` 从全量 10112 降到 348（仍由 `test_setup` 的无主键表导致）。
 - 剩余 Top：`current transaction is aborted`（级联）、`tables without PRIMARY KEY`、
   `function explain_filter/width_bucket/to_char does not exist`。
+
+## 批 2 修复后复测（test_setup, boolean, int2, int4）
+
+- `pg_input_is_valid` / `IS TRUE` / 进制字面量 / 别名列清单相关错误：清零或降到个位数；
+- 剩余 Top：`relation ... does not exist`（129，仍是 test_setup 无主键表级联）、
+  `tables without PRIMARY KEY`（16）、`COPY ... FROM 'file'`（服务端文件 COPY，7）、
+  `value out of range`（与 PG 仅文案差异）。

@@ -337,6 +337,13 @@ impl Parser<'_> {
                 statement: Box::new(inner),
             });
         }
+        if self.eat_word("vacuum") {
+            // 维护语句：消费选项与表名，执行层为空操作（见 compatibility）。
+            while !matches!(self.peek(), TokenKind::Eof) && !self.tokens[self.pos].is_symbol(";") {
+                self.next();
+            }
+            return Ok(Statement::Vacuum);
+        }
         if self.eat_word("analyze") {
             if self.eat_word("verbose") {
                 return Err(Error::at(
@@ -872,6 +879,13 @@ impl Parser<'_> {
             break;
         }
         self.expect_symbol(")")?;
+        if self.eat_word("inherits") {
+            return Err(Error::at(
+                "0A000",
+                "table inheritance is not supported",
+                self.pos(),
+            ));
+        }
         let partition_by = if self.eat_word("partition") {
             self.expect_word("by")?;
             let kind = if self.eat_word("range") {
@@ -2829,9 +2843,11 @@ impl Parser<'_> {
             let query = self.parse_query()?;
             self.expect_symbol(")")?;
             let alias = self.parse_required_alias()?;
+            let columns = self.parse_alias_columns()?;
             return Ok(FromItem::Derived {
                 query: Box::new(query),
                 alias,
+                columns,
             });
         }
         let name = self.read_object_name()?;
@@ -2846,10 +2862,28 @@ impl Parser<'_> {
                 self.expect_symbol(")")?;
             }
             let alias = self.parse_optional_alias()?.unwrap_or_else(|| name.clone());
-            return Ok(FromItem::Function { name, alias });
+            let columns = self.parse_alias_columns()?;
+            return Ok(FromItem::Function {
+                name,
+                alias,
+                columns,
+            });
         }
         let alias = self.parse_optional_alias()?;
-        Ok(FromItem::Table { name, alias })
+        let columns = self.parse_alias_columns()?;
+        Ok(FromItem::Table {
+            name,
+            alias,
+            columns,
+        })
+    }
+
+    fn parse_alias_columns(&mut self) -> Result<Option<Vec<String>>> {
+        if matches!(self.peek(), TokenKind::Symbol("(")) {
+            Ok(Some(self.parse_column_list()?))
+        } else {
+            Ok(None)
+        }
     }
 
     fn parse_required_alias(&mut self) -> Result<String> {
@@ -2950,14 +2984,21 @@ impl Parser<'_> {
             let alias = self
                 .parse_optional_alias()?
                 .unwrap_or_else(|| "source".into());
+            let columns = self.parse_alias_columns()?;
             FromItem::Derived {
                 query: Box::new(query),
                 alias,
+                columns,
             }
         } else {
             let name = self.read_object_name()?;
             let alias = self.parse_optional_alias()?;
-            FromItem::Table { name, alias }
+            let columns = self.parse_alias_columns()?;
+            FromItem::Table {
+                name,
+                alias,
+                columns,
+            }
         };
         self.expect_word("on")?;
         let on = self.parse_expr()?;
@@ -3209,8 +3250,27 @@ impl Parser<'_> {
         }
         if self.eat_word("is") {
             let negated = self.eat_word("not");
-            self.expect_word("null")?;
-            return Ok(Expr::IsNull(Box::new(left), negated));
+            if self.eat_word("null") || self.eat_word("unknown") {
+                return Ok(Expr::IsNull(Box::new(left), negated));
+            }
+            if self.eat_word("true") {
+                return Ok(Expr::IsTruth(Box::new(left), Some(true), negated));
+            }
+            if self.eat_word("false") {
+                return Ok(Expr::IsTruth(Box::new(left), Some(false), negated));
+            }
+            if self.eat_word("distinct") {
+                return Err(Error::at(
+                    "0A000",
+                    "IS [NOT] DISTINCT FROM is not supported",
+                    self.pos(),
+                ));
+            }
+            return Err(Error::at(
+                "42601",
+                "expected NULL, TRUE, FALSE or UNKNOWN after IS",
+                self.pos(),
+            ));
         }
         if self.eat_word("between") {
             return self.parse_between(left, false);
@@ -3487,7 +3547,20 @@ impl Parser<'_> {
         let pos = self.pos();
         match self.next() {
             TokenKind::Number(text) => {
-                let value = if text.contains('.') || text.contains('e') || text.contains('E') {
+                let radix = if text.starts_with("0b") || text.starts_with("0B") {
+                    Some((2, &text[2..]))
+                } else if text.starts_with("0o") || text.starts_with("0O") {
+                    Some((8, &text[2..]))
+                } else if text.starts_with("0x") || text.starts_with("0X") {
+                    Some((16, &text[2..]))
+                } else {
+                    None
+                };
+                let value = if let Some((radix, digits)) = radix {
+                    i64::from_str_radix(digits, radix)
+                        .map(Value::BigInt)
+                        .map_err(|_| Error::at("22003", "integer literal out of range", pos))?
+                } else if text.contains('.') || text.contains('e') || text.contains('E') {
                     text.parse::<f64>()
                         .map(Value::Double)
                         .map_err(|_| Error::at("22P02", "invalid numeric literal", pos))?

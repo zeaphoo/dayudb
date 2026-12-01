@@ -82,7 +82,7 @@
 | 比较 `= <> < <= > >=` | ✅ | 要求两侧同类型（见第 4 节） |
 | 算术 `+ - * / %` | ✅ | |
 | `AND`/`OR`/`NOT`、三值逻辑 | ✅ | |
-| `IS [NOT] NULL` | ✅ | |
+| `IS [NOT] NULL` / `IS [NOT] TRUE/FALSE/UNKNOWN` | ✅ | 三值逻辑 |
 | `IN (list)` / `IN (subquery)` | ✅ | 两侧类型不匹配返回 `42804`，不静默返回空集 |
 | `= ANY (array)` / `<> ALL (array)` | ✅ | 三值逻辑；数组元素按文本数组或 `1 2` 形式解析 |
 | `BETWEEN` / `NOT BETWEEN` / `BETWEEN SYMMETRIC` | ✅ | 边界含等号 |
@@ -94,6 +94,11 @@
 | 嵌套深度 | ✅ | 查询/表达式上限 64、JSON 1000；超限 `54001`（不再栈溢出） |
 | `type 'literal'`（`bool`/`int2`/`int4`/`int8`/`float4`/`float8`/`numeric`/`text`/`varchar`/`char`/`uuid`/`jsonb`/日期时间） | ✅ | 走显式 CAST；`numeric` 保留字面量 scale |
 | `EXPLAIN [(options)]` | ✅ | 支持 `ANALYZE`/`COSTS`/`FORMAT TEXT`/`NOT MATERIALIZED` 忽略项；`VERBOSE` → `0A000` |
+| 进制字面量 `0b`/`0o`/`0x` | ✅ | 也用于字符串→整数的隐式转换 |
+| `FROM ... AS x(a, b)`（表/派生表/函数） | ✅ | 数量不匹配 `42601` |
+| `pg_input_is_valid(text, type)` | ✅ | |
+| `VACUUM [options] [table]` | ◐ | 空操作（Fjall 无 vacuum） |
+| `CREATE TABLE ... INHERITS` | ❌ `0A000` | 表继承不支持 |
 | `CASE`（简单/搜索） | ✅ | |
 | `CAST(x AS t)` / `x::t` | ✅ | |
 | `DEFAULT` | ◐ | 仅 `INSERT`/`UPDATE` 赋值位置 |

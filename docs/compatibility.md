@@ -181,6 +181,10 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 这两份文件由实测产生，改动 SQL 能力时**必须同步更新**，否则视为文档缺陷。
 
+`FROM ... AS x(a,b)`、`IS [NOT] TRUE/FALSE/UNKNOWN`、`0b/0o/0x` 字面量、
+`pg_input_is_valid()` 已支持；`VACUUM` 接受为空操作（Fjall 无 vacuum/回收语义），
+`CREATE TABLE ... INHERITS` 返回 `0A000`。
+
 `type 'literal'` 字面量、`EXPLAIN (COSTS OFF/FORMAT TEXT/ANALYZE)`、`getdatabaseencoding()` 已支持；
 `UNLOGGED TABLE` 按普通表处理（Fjall 统一持久化，无 unlogged 崩溃清空语义）。
 

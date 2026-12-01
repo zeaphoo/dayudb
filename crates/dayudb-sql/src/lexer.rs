@@ -170,6 +170,23 @@ pub fn lex(sql: &str) -> Result<Vec<Token>> {
             index = end;
             continue;
         }
+        if ch == '0'
+            && chars
+                .get(index + 1)
+                .is_some_and(|(_, c)| matches!(c, 'b' | 'B' | 'o' | 'O' | 'x' | 'X'))
+        {
+            let start = index;
+            index += 2;
+            while index < chars.len() && chars[index].1.is_ascii_alphanumeric() {
+                index += 1;
+            }
+            let text: String = chars[start..index].iter().map(|(_, c)| *c).collect();
+            tokens.push(Token {
+                kind: TokenKind::Number(text),
+                pos,
+            });
+            continue;
+        }
         if ch.is_ascii_digit()
             || (ch == '.'
                 && chars
