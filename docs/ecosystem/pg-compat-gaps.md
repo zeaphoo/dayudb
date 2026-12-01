@@ -57,12 +57,12 @@
 | --- | --- | --- | --- | --- |
 | A1 | 多 schema：`CREATE/ALTER/DROP SCHEMA`、schema 限定对象、`search_path` | ORM、psql `\dn`、迁移脚本 | L | **部分完成**：schema 对象/限定名/CASCADE 已实现；`search_path` 与 schema rename 待做 |
 | A2 | DDL 迁移：`ALTER TABLE ADD/DROP CONSTRAINT`、`ADD PRIMARY KEY`、`SET SCHEMA`、`CREATE TABLE LIKE` | Flyway/Liquibase/Django | L | **部分完成**：`CREATE TABLE LIKE` 基础列复制、DROP/ADD CONSTRAINT（部分）；`ADD PRIMARY KEY`/`SET SCHEMA` 待做 |
-| A3 | Catalog/introspection：`pg_get_viewdef`、`pg_index*_has_property`、`has_*_privilege`、`current_setting`、`pg_get_function_*` | psql `\d`、ORM 反射 | M | 只做 psql/ORM 实际调用的签名；不实现完整 `pg_catalog` |
+| A3 | Catalog/introspection：`pg_get_viewdef`、`pg_index*_has_property`、`has_*_privilege`、`current_setting`、`pg_get_function_*` | psql `\d`、ORM 反射 | M | **大部分完成**：viewdef/索引属性/current_setting/has_table_privilege；`pg_get_function_*` 待补 |
 | A4 | 日期时间/格式化：DateStyle（`ISO`/`Postgres`/`SQL`/`German`）、`to_timestamp`、数字 `to_char`、`to_date` 更多掩码 | 报表、ORM 默认值 | L | **大部分完成**：DateStyle、`to_timestamp`、日期 `to_char`；数字 `to_char`/更多掩码待做 |
-| A5 | 字符串/正则：`regexp_matches/replace/split_part`、`initcap`、`translate` | 应用查询 | M | 按常用函数逐个加；Semantics 用 PG 用例 |
+| A5 | 字符串/正则：`regexp_matches/replace/split_part`、`initcap`、`translate` | 应用查询 | M | **已完成**（当前函数集） |
 | A6 | 类型面：`money`、`tid`、复合/范围类型、`tsvector/tsquery` | 少数业务/全文检索 | L | 只实现 `money`/范围（若客户需要）；全文/`tid` 冻结 |
 | A7 | 窗口函数、递归 CTE、ARRAY 列、jsonpath | 分析型 SQL | XL | **冻结**（路线图已明确），只保证显式 `0A000` |
-| A8 | 协议/诊断：`EXPLAIN (VERBOSE)`、portal/pipeline 边界、`SET` 规划器 GUC | 客户端工具 | M | `EXPLAIN VERBOSE` 输出近似计划；GUC 只接受并 `SHOW`，不承诺执行效果 |
+| A8 | 协议/诊断：`EXPLAIN (VERBOSE)`、portal/pipeline 边界、`SET` 规划器 GUC | 客户端工具 | M | **部分完成**：VERBOSE 基础输出；规划器 GUC/完整计划树待做 |
 
 ### B. PG 回归专用（冻结，不再按条补）
 
