@@ -705,3 +705,23 @@ fn maintain_privilege_is_accepted() {
         .execute("REVOKE MAINTAIN ON mt FROM mt_role", &[])
         .unwrap();
 }
+
+#[test]
+fn error_positions_and_pg_type_names() {
+    let mut session = session();
+    let sql = "SELECT length(42)";
+    let error = session.query(sql, &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "42883");
+    assert!(error
+        .to_string()
+        .contains("function length(integer) does not exist"));
+    assert_eq!(error.position(), Some(sql.find("length").unwrap()));
+
+    let sql = "SELECT 3 || 4.0";
+    let error = session.query(sql, &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "42883");
+    assert!(error
+        .to_string()
+        .contains("operator does not exist: integer || numeric"));
+    assert_eq!(error.position(), Some(sql.find("||").unwrap()));
+}

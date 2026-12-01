@@ -50,7 +50,7 @@ fn string_functions() {
         "a1t"
     );
     assert_eq!(text(&mut session, "SELECT left('abcdef', 3)"), "abc");
-    assert_eq!(text(&mut session, "SELECT right('abcdef', -2)"), "abcd");
+    assert_eq!(text(&mut session, "SELECT right('abcdef', -2)"), "cdef");
     assert_eq!(text(&mut session, "SELECT strpos('abcdef', 'cd')"), "3");
     assert_eq!(text(&mut session, "SELECT repeat('ab', 3)"), "ababab");
     assert_eq!(text(&mut session, "SELECT reverse('abc')"), "cba");
@@ -63,7 +63,7 @@ fn string_functions() {
         Value::Null
     );
     // 类型错误
-    assert_eq!(error(&mut session, "SELECT length(1)"), "42804");
+    assert_eq!(error(&mut session, "SELECT length(1)"), "42883");
 }
 
 #[test]

@@ -645,6 +645,8 @@ pub struct CastType {
 
 #[derive(Debug, Clone)]
 pub enum Expr {
+    /// 带源码字节偏移的表达式，用于在求值错误上附加 `LINE/caret` 位置。
+    At(Box<Expr>, usize),
     Literal(Value),
     Column(String),
     Param(usize),

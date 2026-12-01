@@ -1085,6 +1085,7 @@ fn ordinal_index(position: i64, columns: usize) -> Option<usize> {
 /// 未显式起别名时的输出列名：列取列名，函数取函数名（与 PG 一致）。
 fn expression_label(expr: &Expr) -> String {
     match expr {
+        Expr::At(inner, _) => expression_label(inner),
         Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
         Expr::Func { name, .. } => name.rsplit('.').next().unwrap_or(name).to_string(),
         _ => "?column?".into(),
@@ -1248,6 +1249,7 @@ fn parse_pg_array(inner: &str) -> Vec<Value> {
 
 fn srf_name(expr: &Expr) -> Option<&str> {
     match expr {
+        Expr::At(inner, _) => srf_name(inner),
         Expr::Func { name, .. }
             if matches!(
                 name.as_str(),
@@ -1352,6 +1354,10 @@ fn eval_srf(
     ctx: &mut ExecContext,
     params: &[Value],
 ) -> Result<Vec<Value>> {
+    let expr = match expr {
+        Expr::At(inner, _) => inner.as_ref(),
+        other => other,
+    };
     let Expr::Func { args, .. } = expr else {
         unreachable!("srf_name only matches functions");
     };
@@ -1465,7 +1471,8 @@ fn has_aggregate(expr: &Expr) -> bool {
                 args.iter().any(has_aggregate)
             }
         }
-        Expr::Unary(_, inner)
+        Expr::At(inner, _)
+        | Expr::Unary(_, inner)
         | Expr::IsNull(inner, _)
         | Expr::Cast(inner, _)
         | Expr::Variadic(inner) => has_aggregate(inner),
@@ -1512,7 +1519,8 @@ fn collect_aggregate_keys<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
                 collect_aggregate_keys(arg, out);
             }
         }
-        Expr::Unary(_, inner)
+        Expr::At(inner, _)
+        | Expr::Unary(_, inner)
         | Expr::IsNull(inner, _)
         | Expr::Cast(inner, _)
         | Expr::Variadic(inner) => {
@@ -1780,6 +1788,8 @@ fn eval_with_aggs(
         return eval_function(name, &resolved, env, ctx, params);
     }
     match expr {
+        Expr::At(inner, position) => eval_with_aggs(inner, env, aggs, ctx, params)
+            .map_err(|error| error.with_position(*position)),
         Expr::Variadic(inner) => eval_with_aggs(inner, env, aggs, ctx, params),
         Expr::Unary(op, inner) => {
             let value = eval_with_aggs(inner, env, aggs, ctx, params)?;
@@ -1833,6 +1843,9 @@ fn eval_with_aggs(
 
 fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> Result<Value> {
     match expr {
+        Expr::At(inner, position) => {
+            eval(inner, env, ctx, params).map_err(|error| error.with_position(*position))
+        }
         Expr::Literal(value) => Ok(value.clone()),
         Expr::Param(index) => params
             .get(index - 1)
@@ -1853,11 +1866,15 @@ fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> 
         Expr::Unary(op, inner) => eval_unary(*op, eval(inner, env, ctx, params)?),
         Expr::Binary(op, left, right) => {
             if is_comparison(*op) {
+                let right_inner = match right.as_ref() {
+                    Expr::At(inner, _) => inner.as_ref(),
+                    other => other,
+                };
                 if let Expr::Func {
                     name: quantifier,
                     args,
                     ..
-                } = right.as_ref()
+                } = right_inner
                 {
                     if matches!(quantifier.as_str(), "any" | "all") {
                         let left_value = eval(left, env, ctx, params)?;
@@ -2108,7 +2125,7 @@ fn right_chars(text: &str, count: i64) -> String {
             .collect()
     } else {
         let drop = (-count) as usize;
-        text.chars().take(total.saturating_sub(drop)).collect()
+        text.chars().skip(drop).collect()
     }
 }
 
@@ -2236,8 +2253,19 @@ fn eval_scalar_function(
             }
         }
         "length" | "char_length" | "character_length" => {
-            let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
-                return Ok(Some(Value::Null));
+            let value = scalar_arg(args, 0, env, ctx, params, name)?;
+            let text = match &value {
+                Value::Null => return Ok(Some(Value::Null)),
+                Value::Text(text) => text,
+                _ => {
+                    return Err(Error::sql(
+                        "42883",
+                        format!("function {name}({}) does not exist", pg_type_name(&value)),
+                    )
+                    .with_hint(
+                        "No function matches the given name and argument types. You might need to add explicit type casts.",
+                    ));
+                }
             };
             Value::BigInt(text.chars().count() as i64)
         }
@@ -3868,6 +3896,26 @@ fn format_sql(pattern: &str, values: &[Value]) -> Result<String> {
     Ok(out)
 }
 
+fn pg_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::BigInt(number) if i32::try_from(*number).is_ok() => "integer",
+        Value::BigInt(_) => "bigint",
+        Value::Double(_) => "numeric",
+        Value::Numeric(_) => "numeric",
+        Value::Boolean(_) => "boolean",
+        Value::Text(_) => "text",
+        Value::Date(_) => "date",
+        Value::Time(_) => "time without time zone",
+        Value::Timestamp(_) => "timestamp without time zone",
+        Value::TimestampTz(_) => "timestamp with time zone",
+        Value::Interval { .. } => "interval",
+        Value::Bytea(_) => "bytea",
+        Value::Jsonb(_) => "jsonb",
+        Value::Uuid(_) => "uuid",
+        Value::Null => "unknown",
+    }
+}
+
 fn concat_text(value: &Value) -> String {
     match value {
         Value::Boolean(true) => "true".into(),
@@ -3891,9 +3939,12 @@ fn eval_concat(left: &Value, right: &Value) -> Result<Value> {
             "42883",
             format!(
                 "operator does not exist: {} || {}",
-                a.type_name(),
-                b.type_name()
+                pg_type_name(a),
+                pg_type_name(b)
             ),
+        )
+        .with_hint(
+            "No operator matches the given name and argument types. You might need to add explicit type casts.",
         )),
     }
 }
@@ -4267,6 +4318,7 @@ fn static_type(
     tx: Option<&dyn ReadTransaction>,
 ) -> Result<ColumnType> {
     match expr {
+        Expr::At(inner, _) => static_type(inner, columns, params, tx),
         Expr::Variadic(inner) => static_type(inner, columns, params, tx),
         Expr::Literal(value) => Ok(match value {
             Value::BigInt(_) => ColumnType::BigInt,
@@ -5208,6 +5260,7 @@ fn infer_query(
 
 fn infer_expr(expr: &Expr, columns: &[ColumnMeta], types: &mut [Option<ColumnType>]) {
     match expr {
+        Expr::At(inner, _) => infer_expr(inner, columns, types),
         Expr::Variadic(inner) => infer_expr(inner, columns, types),
         Expr::Cast(inner, target) => {
             assign_parameter(inner, target.ty, types);

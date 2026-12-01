@@ -77,6 +77,17 @@ impl Error {
         self
     }
 
+    /// 附加错误位置（字节偏移；服务端会转成 1-based 字符位置）。
+    #[must_use]
+    pub fn with_position(mut self, position: usize) -> Self {
+        if let Error::Sql { position: slot, .. } = &mut self {
+            if slot.is_none() {
+                *slot = Some(position);
+            }
+        }
+        self
+    }
+
     /// 附加修复建议（`ErrorResponse.H`）。
     #[must_use]
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {

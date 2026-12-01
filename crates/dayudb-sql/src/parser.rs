@@ -3941,9 +3941,16 @@ impl Parser<'_> {
 
     fn parse_concat(&mut self) -> Result<Expr> {
         let mut left = self.parse_additive()?;
-        while self.eat_symbol("||") {
+        loop {
+            let op_pos = self.pos();
+            if !self.eat_symbol("||") {
+                break;
+            }
             let right = self.parse_additive()?;
-            left = Expr::Binary(BinOp::Concat, Box::new(left), Box::new(right));
+            left = Expr::At(
+                Box::new(Expr::Binary(BinOp::Concat, Box::new(left), Box::new(right))),
+                op_pos,
+            );
         }
         Ok(left)
     }
@@ -4197,6 +4204,7 @@ impl Parser<'_> {
                         parts.push(self.ident()?);
                     }
                     if parts.len() == 1 && self.eat_symbol("(") {
+                        let arg_pos = self.pos();
                         let mut args = Vec::new();
                         let mut star = false;
                         let mut order_by = Vec::new();
@@ -4221,12 +4229,15 @@ impl Parser<'_> {
                             self.expect_symbol(")")?;
                         }
                         self.skip_window_clause()?;
-                        return Ok(Expr::Func {
-                            name: parts[0].clone(),
-                            args,
-                            star,
-                            order_by,
-                        });
+                        return Ok(Expr::At(
+                            Box::new(Expr::Func {
+                                name: parts[0].clone(),
+                                args,
+                                star,
+                                order_by,
+                            }),
+                            arg_pos,
+                        ));
                     }
                     let column = if parts.len() >= 2 {
                         format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
@@ -4237,6 +4248,7 @@ impl Parser<'_> {
                 }
                 if self.eat_symbol("(") {
                     let name = lower;
+                    let arg_pos = pos;
                     if name == "array" && self.tokens[self.pos].is_word("select") {
                         let query = self.parse_query()?;
                         self.expect_symbol(")")?;
@@ -4266,12 +4278,15 @@ impl Parser<'_> {
                         self.expect_symbol(")")?;
                     }
                     self.skip_window_clause()?;
-                    return Ok(Expr::Func {
-                        name,
-                        args,
-                        star,
-                        order_by,
-                    });
+                    return Ok(Expr::At(
+                        Box::new(Expr::Func {
+                            name,
+                            args,
+                            star,
+                            order_by,
+                        }),
+                        arg_pos,
+                    ));
                 }
                 const RESERVED: &[&str] = &[
                     "from",

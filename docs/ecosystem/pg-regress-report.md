@@ -272,3 +272,10 @@ scripts/pg-report test_setup boolean # 子集
 - `ALTER ROLE` 接受 CONNECTION LIMIT/VALID UNTIL/IN ROLE/ROLE/ADMIN；`RESET SESSION AUTHORIZATION`。
 - `create_role` 的 RENAME/CONNECTION LIMIT/RESET 错误消失，剩余 `CREATE SCHEMA`/
   `ALTER SCHEMA`/`REASSIGN OWNED`/`createrole_self_grant` 等。
+
+## 批 21：错误位置与 PG 类型名
+
+- 函数调用/`||` 通过 `Expr::At` 携带字节位置，求值错误输出 `LINE/caret`。
+- `length(42)` → `function length(integer) does not exist` + HINT；
+  `3 || 4.0` → `operator does not exist: integer || numeric` + HINT。
+- 修复 `right(text, 负数)`；`text` 只剩 `to_date` 的 DateStyle 输出与部分边界差异。
