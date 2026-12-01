@@ -380,3 +380,11 @@ scripts/pg-report test_setup boolean # 子集
 
 > 深度上限后续按实际栈帧收紧为：查询/函数 16、表达式 32、JSON 512；
 > 这是防止 2 MB 线程栈溢出的安全阈值，超限仍返回 `54001`。
+
+## 批 37：A4/A8
+
+- 数字 `to_char`：`9`/`0`/`,`/`.`/`FM`/`S`/`MI`/`PL`/`PR` 常用组合，补位/前导零/千分位/半入。
+- `to_date`/`to_timestamp`：`YYYY/MM/DD`、`DD-Mon-YYYY`、`Mon DD, YYYY`、`MM/DD/YYYY` 与时间后缀。
+- A8 GUC：`enable_*`、`parallel_*`、`vacuum_cost_*`、`jit*`、`constraint_exclusion` 接受并 `SHOW`，不改变计划。
+- EXPLAIN：增加 `Filter`、`Sort Key`、`Group Key`、`Hash Cond`、`Limit` 行。
+- 深度上限保持收紧值：查询/函数 16、表达式 32、JSON 512。

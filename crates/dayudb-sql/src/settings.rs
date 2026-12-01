@@ -25,14 +25,12 @@ const UNSUPPORTED: &[&str] = &[
     "autovacuum",
     "bytea_output",
     "checkpoint_timeout",
-    "constraint_exclusion",
     "default_transaction_read_only",
     "effective_cache_size",
     "fsync",
     "full_page_writes",
     "idle_in_transaction_session_timeout",
     "idle_session_timeout",
-    "jit",
     "lc_messages",
     "lc_monetary",
     "lc_numeric",
@@ -50,6 +48,56 @@ const UNSUPPORTED: &[&str] = &[
     "wal_buffers",
     "work_mem",
 ];
+
+/// 规划器/并行/成本 GUC：接受并 `SHOW`，但不改变实际计划。
+const PLANNER_DEFAULTS: &[(&str, &str)] = &[
+    ("constraint_exclusion", "partition"),
+    ("enable_async_append", "on"),
+    ("enable_bitmapscan", "on"),
+    ("enable_gathermerge", "on"),
+    ("enable_hashagg", "on"),
+    ("enable_hashjoin", "on"),
+    ("enable_incremental_sort", "on"),
+    ("enable_indexonlyscan", "on"),
+    ("enable_indexscan", "on"),
+    ("enable_material", "on"),
+    ("enable_memoize", "on"),
+    ("enable_mergejoin", "on"),
+    ("enable_nestloop", "on"),
+    ("enable_parallel_append", "on"),
+    ("enable_parallel_hash", "on"),
+    ("enable_partition_pruning", "on"),
+    ("enable_partitionwise_aggregate", "off"),
+    ("enable_partitionwise_join", "off"),
+    ("enable_presorted_aggregate", "on"),
+    ("enable_seqscan", "on"),
+    ("enable_sort", "on"),
+    ("enable_tidscan", "on"),
+    ("jit", "off"),
+    ("jit_above_cost", "100000"),
+    ("jit_inline_above_cost", "500000"),
+    ("jit_optimize_above_cost", "500000"),
+    ("max_parallel_maintenance_workers", "2"),
+    ("max_parallel_workers", "8"),
+    ("max_parallel_workers_per_gather", "2"),
+    ("min_parallel_index_scan_size", "64"),
+    ("min_parallel_table_scan_size", "1024"),
+    ("parallel_leader_participation", "on"),
+    ("parallel_setup_cost", "1000"),
+    ("parallel_tuple_cost", "0.1"),
+    ("vacuum_cost_delay", "0"),
+    ("vacuum_cost_limit", "200"),
+    ("vacuum_cost_page_dirty", "20"),
+    ("vacuum_cost_page_hit", "1"),
+    ("vacuum_cost_page_miss", "10"),
+];
+
+fn planner_default(key: &str) -> Option<&'static str> {
+    PLANNER_DEFAULTS
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| *value)
+}
 
 /// 默认值（键一律小写）。`SHOW ALL` 与 `RESET` 都以此为准。
 #[must_use]
@@ -76,6 +124,11 @@ pub fn defaults() -> HashMap<String, String> {
     ]
     .into_iter()
     .map(|(name, value)| (name.to_string(), value.to_string()))
+    .chain(
+        PLANNER_DEFAULTS
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string())),
+    )
     .collect()
 }
 
@@ -98,10 +151,7 @@ fn normalize_name(name: &str) -> String {
 
 fn is_unsupported(name: &str) -> bool {
     let name = normalize_name(name);
-    UNSUPPORTED.contains(&name.as_str())
-        || name.starts_with("enable_")
-        || name.starts_with("disable_")
-        || name.starts_with("log_")
+    UNSUPPORTED.contains(&name.as_str()) || name.starts_with("log_")
 }
 
 /// 解析并规范化一次 `SET`，返回 `(规范名, 规范值)`。
@@ -178,6 +228,24 @@ pub fn set(name: &str, raw: &str) -> Result<(String, String)> {
             _ => return Err(invalid_value("synchronous_commit", &value)),
         },
         "statement_timeout" => format_duration(parse_duration(&value)?),
+        _ if planner_default(&key).is_some() => {
+            let default = planner_default(&key).unwrap();
+            if matches!(default, "on" | "off") {
+                match value.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => "on".to_string(),
+                    "off" | "false" | "0" => "off".to_string(),
+                    "partition" if key == "constraint_exclusion" => "partition".to_string(),
+                    _ => return Err(invalid_value(&key, &value)),
+                }
+            } else if default.parse::<f64>().is_ok() {
+                value
+                    .parse::<f64>()
+                    .map_err(|_| invalid_value(&key, &value))?;
+                value
+            } else {
+                value
+            }
+        }
         _ if READ_ONLY.contains(&key.as_str()) => {
             return Err(Error::sql(
                 "55P02",

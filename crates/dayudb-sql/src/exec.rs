@@ -2470,6 +2470,140 @@ fn input_cast_type(name: &str) -> Option<(ColumnType, &'static str)> {
 }
 
 #[inline(never)]
+fn parse_datetime_format(text: &str, format: &str) -> Result<String> {
+    fn fail(text: &str, format: &str) -> Error {
+        Error::sql(
+            "22007",
+            format!("invalid value \"{text}\" for format \"{format}\""),
+        )
+    }
+    fn month_number(name: &str) -> Option<u32> {
+        const MONTHS: [&str; 12] = [
+            "JANUARY",
+            "FEBRUARY",
+            "MARCH",
+            "APRIL",
+            "MAY",
+            "JUNE",
+            "JULY",
+            "AUGUST",
+            "SEPTEMBER",
+            "OCTOBER",
+            "NOVEMBER",
+            "DECEMBER",
+        ];
+        let upper = name.to_ascii_uppercase();
+        MONTHS
+            .iter()
+            .position(|month| *month == upper || month[..3] == upper)
+            .map(|index| index as u32 + 1)
+    }
+    fn number(token: &str, field: &str, text: &str, format: &str) -> Result<u32> {
+        token
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| fail(text, format))
+            .and_then(|value| {
+                if (field == "MM" || field == "DD") && !(1..=31).contains(&value) {
+                    Err(fail(text, format))
+                } else {
+                    Ok(value)
+                }
+            })
+    }
+
+    let upper_format = format.to_ascii_uppercase();
+    let time_marker = ["HH24", "HH12", "HH"]
+        .iter()
+        .find_map(|token| upper_format.find(token));
+    let (date_text, date_format, time_text, time_format) = if let Some(marker) = time_marker {
+        let format_date = format[..marker].trim_end();
+        let format_time = format[marker..].trim();
+        let mut parts = text.splitn(2, char::is_whitespace);
+        let date = parts.next().unwrap_or_default();
+        let time = parts.next().unwrap_or_default().trim();
+        (date, format_date, time, format_time)
+    } else {
+        (text.trim(), format.trim(), "", "")
+    };
+
+    let iso_date = if format.len() == 8
+        && upper_format == "YYYYMMDD"
+        && upper_format.chars().all(|ch| ch.is_ascii_alphanumeric())
+    {
+        if date_text.len() != 8 {
+            return Err(fail(text, format));
+        }
+        format!(
+            "{}-{}-{}",
+            &date_text[0..4],
+            &date_text[4..6],
+            &date_text[6..8]
+        )
+    } else {
+        let separators = ['-', '/', '.', ' ', ','];
+        let format_tokens: Vec<String> = date_format
+            .split(|ch| separators.contains(&ch))
+            .filter(|token| !token.is_empty())
+            .map(|token| token.to_ascii_uppercase())
+            .collect();
+        let text_tokens: Vec<&str> = date_text
+            .split(|ch| separators.contains(&ch))
+            .filter(|token| !token.is_empty())
+            .collect();
+        if format_tokens.len() != text_tokens.len() || format_tokens.is_empty() {
+            return Err(fail(text, format));
+        }
+        let (mut year, mut month, mut day) = (1970u32, 1u32, 1u32);
+        for (token, value) in format_tokens.iter().zip(&text_tokens) {
+            match token.as_str() {
+                "YYYY" => year = number(value, "YYYY", text, format)?,
+                "YY" => {
+                    let short = number(value, "YY", text, format)?;
+                    year = 2000 + short;
+                }
+                "MM" => month = number(value, "MM", text, format)?,
+                "DD" => day = number(value, "DD", text, format)?,
+                "MON" | "MONTH" => month = month_number(value).ok_or_else(|| fail(text, format))?,
+                _ => {
+                    return Err(Error::sql(
+                        "0A000",
+                        format!("to_date/to_timestamp format token \"{token}\" is not supported"),
+                    ))
+                }
+            }
+        }
+        format!("{year:04}-{month:02}-{day:02}")
+    };
+
+    if time_format.is_empty() {
+        return Ok(format!("{iso_date} 00:00:00"));
+    }
+    let format_tokens: Vec<String> = time_format
+        .split(':')
+        .map(|token| token.to_ascii_uppercase())
+        .collect();
+    let text_tokens: Vec<&str> = time_text.split(':').collect();
+    if format_tokens.len() != text_tokens.len() {
+        return Err(fail(text, format));
+    }
+    let (mut hour, mut minute, mut second) = (0u32, 0u32, 0u32);
+    for (token, value) in format_tokens.iter().zip(&text_tokens) {
+        match token.as_str() {
+            "HH24" | "HH12" | "HH" => hour = number(value, "HH", text, format)?,
+            "MI" => minute = number(value, "MI", text, format)?,
+            "SS" => second = number(value, "SS", text, format)?,
+            _ => {
+                return Err(Error::sql(
+                    "0A000",
+                    format!("to_date/to_timestamp format token \"{token}\" is not supported"),
+                ))
+            }
+        }
+    }
+    Ok(format!("{iso_date} {hour:02}:{minute:02}:{second:02}"))
+}
+
 fn eval_scalar_function(
     name: &str,
     args: &[Expr],
@@ -2865,25 +2999,7 @@ fn eval_scalar_function(
             let Some(format) = text_of(&scalar_arg(args, 1, env, ctx, params, name)?, name)? else {
                 return Ok(Some(Value::Null));
             };
-            let iso = match format.to_ascii_uppercase().as_str() {
-                "YYYYMMDD" => {
-                    if text.len() != 8 {
-                        return Err(Error::sql(
-                            "22007",
-                            format!("invalid value \"{text}\" for \"YYYYMMDD\""),
-                        ));
-                    }
-                    format!("{}-{}-{} 00:00:00", &text[0..4], &text[4..6], &text[6..8])
-                }
-                "YYYY-MM-DD" => format!("{text} 00:00:00"),
-                "YYYY-MM-DD HH24:MI:SS" => text.clone(),
-                other => {
-                    return Err(Error::sql(
-                        "0A000",
-                        format!("to_timestamp format \"{other}\" is not supported"),
-                    ))
-                }
-            };
+            let iso = parse_datetime_format(&text, &format)?;
             Value::TimestampTz(crate::value::parse_timestamp(&iso)?)
         }
         "to_date" => {
@@ -2893,25 +3009,9 @@ fn eval_scalar_function(
             let Some(format) = text_of(&scalar_arg(args, 1, env, ctx, params, name)?, name)? else {
                 return Ok(Some(Value::Null));
             };
-            let iso = match format.to_ascii_uppercase().as_str() {
-                "YYYYMMDD" => {
-                    if text.len() != 8 {
-                        return Err(Error::sql(
-                            "22007",
-                            format!("invalid value \"{text}\" for \"YYYYMMDD\""),
-                        ));
-                    }
-                    format!("{}-{}-{}", &text[0..4], &text[4..6], &text[6..8])
-                }
-                "YYYY-MM-DD" => text.clone(),
-                other => {
-                    return Err(Error::sql(
-                        "0A000",
-                        format!("to_date format \"{other}\" is not supported"),
-                    ))
-                }
-            };
-            Value::Date(crate::value::parse_date(&iso)?)
+            let iso = parse_datetime_format(&text, &format)?;
+            let date = iso.split(' ').next().unwrap_or(&iso).to_string();
+            Value::Date(crate::value::parse_date(&date)?)
         }
         "left" | "right" => {
             let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
@@ -13942,7 +14042,18 @@ fn explain_query(
                     .iter()
                     .any(|item| matches!(item, SelectItem::Expr(expr, _) if has_aggregate(expr)));
             if aggregate {
-                lines.push(format!("{pad}HashAggregate"));
+                let keys = select
+                    .group_by
+                    .iter()
+                    .map(expression_label)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if keys.is_empty() {
+                    lines.push(format!("{pad}Aggregate"));
+                } else {
+                    lines.push(format!("{pad}HashAggregate"));
+                    lines.push(format!("{pad}  Group Key: {keys}"));
+                }
             }
             if let Some(FromItem::Table { name, .. }) = &select.from {
                 let table = load_table(tx, name)?;
@@ -13961,15 +14072,28 @@ fn explain_query(
             } else if let Some(from) = &select.from {
                 explain_from(tx, from, lines, indent + 1)?;
             }
-            if select.filter.is_some() {
-                lines.push(format!("{pad}Filter"));
+            if let Some(filter) = &select.filter {
+                lines.push(format!("{pad}Filter: {}", expression_label(filter)));
             }
             lines.push(format!("{pad}Project"));
             if !query.order_by.is_empty() {
                 lines.push(format!("{pad}Sort"));
+                let keys = query
+                    .order_by
+                    .iter()
+                    .map(|order| {
+                        format!(
+                            "{}{}",
+                            expression_label(&order.expr),
+                            if order.desc { " DESC" } else { "" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("{pad}  Sort Key: {keys}"));
             }
-            if query.limit.is_some() {
-                lines.push(format!("{pad}Limit"));
+            if let Some(limit) = query.limit {
+                lines.push(format!("{pad}Limit (rows={limit})"));
             }
         }
         QueryBody::Values(rows) => {
@@ -14157,6 +14281,9 @@ fn explain_from(
                 "NestedLoopJoin"
             };
             lines.push(format!("{pad}{join} (rows=?, cost=?)"));
+            if let Some(on) = on {
+                lines.push(format!("{pad}  Hash Cond: {}", expression_label(on)));
+            }
             explain_from(tx, left, lines, indent + 1)?;
             explain_from(tx, right, lines, indent + 1)?;
         }

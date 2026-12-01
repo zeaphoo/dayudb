@@ -846,7 +846,160 @@ pub fn parse_bytea(text: &str) -> Result<Vec<u8>> {
 }
 
 /// `to_char(date/time/timestamp, pattern)` 的常用日期时间子集。
+fn to_char_numeric(value: &Value, pattern: &str) -> Result<String> {
+    let number = match value {
+        Value::BigInt(value) => BigDecimal::from(*value),
+        Value::Numeric(value) => value.clone(),
+        Value::Double(value) => BigDecimal::from_str(&value.to_string())
+            .map_err(|_| Error::sql("22003", "numeric value out of range"))?,
+        _ => unreachable!(),
+    };
+    let fill_mode = pattern.to_ascii_uppercase().contains("FM");
+    let mut pattern = pattern.replace("FM", "").replace("fm", "");
+    let upper = pattern.to_ascii_uppercase();
+    // 去掉显式符号/括号标记，只保留数字骨架与前后缀。
+    let sign_style = if upper.contains("PR") {
+        "pr"
+    } else if upper.contains("MI") {
+        "mi"
+    } else if upper.contains("PL") {
+        "pl"
+    } else if upper.contains("SG") {
+        "sg"
+    } else if upper.contains('S') {
+        "s"
+    } else {
+        ""
+    };
+    for token in ["PR", "MI", "PL", "SG", "S"] {
+        pattern = pattern
+            .replace(token, "")
+            .replace(&token.to_ascii_lowercase(), "");
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let is_digit = |ch: char| matches!(ch, '9' | '0');
+    let is_numeric = |ch: char| matches!(ch, '9' | '0' | ',' | 'G' | 'D' | '.');
+    let Some(first) = chars.iter().position(|ch| is_numeric(*ch)) else {
+        return Err(Error::sql(
+            "22023",
+            format!("invalid number format \"{pattern}\""),
+        ));
+    };
+    let last = chars
+        .iter()
+        .rposition(|ch| is_numeric(*ch))
+        .unwrap_or(first);
+    let prefix: String = chars[..first].iter().collect();
+    let suffix: String = chars[last + 1..].iter().collect();
+    let skeleton: String = chars[first..=last].iter().collect();
+
+    let (integer_pattern, fraction_pattern) = match skeleton.split_once(['.', 'D']) {
+        Some((integer, fraction)) => (integer, fraction),
+        None => (skeleton.as_str(), ""),
+    };
+    let integer_digits = integer_pattern.chars().filter(|ch| is_digit(*ch)).count();
+    let fraction_digits = fraction_pattern.chars().filter(|ch| is_digit(*ch)).count();
+    if integer_digits == 0 {
+        return Err(Error::sql(
+            "22023",
+            format!("invalid number format \"{pattern}\""),
+        ));
+    }
+    let grouping =
+        integer_pattern.contains(',') || integer_pattern.to_ascii_uppercase().contains('G');
+    let decimal_char = ".";
+    let zero_pad = integer_pattern
+        .chars()
+        .find(|ch| is_digit(*ch))
+        .is_some_and(|ch| ch == '0');
+
+    let negative = number < 0;
+    let mut rounded = number
+        .abs()
+        .with_scale_round(fraction_digits as i64, RoundingMode::HalfUp);
+    if fraction_digits == 0 {
+        rounded = rounded.with_scale(0);
+    }
+    let rendered = rounded.to_string();
+    let (mut integer, fraction) = match rendered.split_once('.') {
+        Some((integer, fraction)) => (integer.to_string(), fraction.to_string()),
+        None => (rendered, String::new()),
+    };
+    if integer.is_empty() {
+        integer.push('0');
+    }
+    if integer.len() > integer_digits {
+        let overflow = "#".repeat(if fill_mode {
+            integer_digits
+        } else {
+            integer_digits + 1
+        });
+        return Ok(format!("{prefix}{overflow}{suffix}"));
+    }
+    if grouping {
+        let mut grouped = String::new();
+        for (index, ch) in integer.chars().rev().enumerate() {
+            if index > 0 && index % 3 == 0 {
+                grouped.push(',');
+            }
+            grouped.push(ch);
+        }
+        integer = grouped.chars().rev().collect();
+    }
+    let needed = if zero_pad {
+        format!("{integer:0>integer_digits$}")
+    } else {
+        integer.clone()
+    };
+    let mut body = if fill_mode {
+        if zero_pad {
+            needed
+        } else {
+            integer
+        }
+    } else {
+        format!(" {needed:>integer_digits$}")
+    };
+    let fraction = if fraction_digits == 0 {
+        String::new()
+    } else {
+        format!(
+            "{decimal_char}{:0<width$}",
+            fraction.chars().take(fraction_digits).collect::<String>(),
+            width = fraction_digits
+        )
+    };
+    let mut output = String::new();
+    if negative && sign_style == "pr" {
+        output.push('<');
+    }
+    output.push_str(&prefix);
+    if !fill_mode && !(sign_style == "mi" || sign_style == "pl") {
+        if negative {
+            body.replace_range(0..1, "-");
+        } else if matches!(sign_style, "s" | "sg") {
+            body.replace_range(0..1, "+");
+        }
+    }
+    output.push_str(&body);
+    output.push_str(&fraction);
+    output.push_str(&suffix);
+    match sign_style {
+        "mi" if negative => output.push('-'),
+        "pl" if !negative => output.push('+'),
+        "pr" if negative => output.push('>'),
+        _ => {}
+    }
+    Ok(output)
+}
+
 pub fn to_char(value: &Value, pattern: &str) -> Result<String> {
+    if matches!(
+        value,
+        Value::BigInt(_) | Value::Double(_) | Value::Numeric(_)
+    ) {
+        return to_char_numeric(value, pattern);
+    }
     let (date, time) = match value {
         Value::TimestampTz(micros) | Value::Timestamp(micros) => {
             let nanos = i128::from(*micros) * 1_000;

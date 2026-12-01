@@ -274,7 +274,10 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 使用 PG 风格的 `42883` 消息与 HINT。带类型前缀的字面量（`bool 'test'`）错误位置
 指向字符串字面量；显式 CAST 的输出列名使用声明类型（`0::boolean` → 列名 `bool`）。
 `to_char(date/time/timestamp, pattern)` 支持常用日期时间模式（`YYYY/YY/MM/Mon/Month/DD/`
-`Dy/Day/HH24/HH12/MI/SS/MS/US/AM/PM/Q/TZ`），数字格式化仍不支持。
+`Dy/Day/HH24/HH12/MI/SS/MS/US/AM/PM/Q/TZ`）；数字模式支持 `9`/`0`/`,`/`.`/`FM`/`S`/`MI`/
+`PL`/`PR` 的常用组合（补位、前导零、千分位、四舍五入）。
+`to_date`/`to_timestamp` 支持 `YYYYMMDD`、`YYYY-MM-DD`、`YYYY/MM/DD`、`DD-Mon-YYYY`、
+`Mon DD, YYYY`、`MM/DD/YYYY` 与 `HH24:MI[:SS]` 时间后缀。
 `GRANT/REVOKE ... MAINTAIN` 接受但不持久化。`generate_series` 已作为表达式与 `FROM` 表函数支持
 （整数、可选步长；上限 100 万行）；`FROM unnest(array)` 可用；嵌套 SRF 参数只在投影中展开。
 `num_nulls`/`num_nonnulls`、`pg_size_bytes`、`pg_size_pretty` 已支持；大小函数按 PG 的
@@ -356,9 +359,10 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | --- | --- | --- |
 | 实现 | `synchronous_commit` | `off` 提交不 fsync（可能丢失最近提交）；`on`/`local`/`remote_*` 同步 |
 | 实现 | `statement_timeout` | 毫秒或 `Nms`/`Ns`；`0` 关闭；超时 `57014`，事务内进入 aborted |
-| 存储 | `application_name`、`client_encoding`（仅 UTF8）、`DateStyle`（仅 ISO）、`TimeZone`（仅 UTC）、`extra_float_digits`、`standard_conforming_strings`（仅 on）、`search_path`（仅 `main`/`public`）、`default_transaction_isolation`（仅 `read committed`） | 接受并 `SHOW` 回显 |
+| 存储 | `application_name`、`client_encoding`（仅 UTF8）、`DateStyle`（ISO/Postgres/SQL/German）、`TimeZone`（仅 UTC）、`extra_float_digits`、`standard_conforming_strings`（仅 on）、`search_path`、`default_transaction_isolation`（仅 `read committed`） | 接受并 `SHOW` 回显 |
 | 只读 | `server_version`、`server_version_num`、`server_encoding`、`integer_datetimes`、`IntervalStyle`、`is_superuser`、`max_identifier_length`、`session_authorization` | `SET` 返回 `55P02` |
-| 不支持 | `work_mem`、`shared_buffers`、`jit`、`enable_*`、`lock_timeout` 等 | `0A000` |
+| 接受但无计划效果 | `enable_*`、`parallel_*`、`vacuum_cost_*`、`jit*`、`constraint_exclusion` | 校验值并 `SHOW`；不改变实际计划 |
+| 不支持 | `work_mem`、`shared_buffers`、`lock_timeout` 等 | `0A000` |
 | 未知 | 其他名字 | `42704` |
 
 - `SET LOCAL` 只在当前事务内生效；协议下每条查询批次都有隐式事务，因此不会泄漏到下一批次。

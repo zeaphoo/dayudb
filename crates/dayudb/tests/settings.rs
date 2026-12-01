@@ -261,3 +261,24 @@ fn duration_values_are_normalized() {
         .unwrap_err();
     assert_eq!(error.sqlstate(), "22023");
 }
+
+#[test]
+fn planner_gucs_are_accepted_and_shown() {
+    let (_dir, database) = open();
+    let mut session = database.connect();
+    assert_eq!(show(&mut session, "enable_seqscan"), "on");
+    session.execute("SET enable_seqscan = off", &[]).unwrap();
+    assert_eq!(show(&mut session, "enable_seqscan"), "off");
+    session
+        .execute("SET parallel_setup_cost = 42", &[])
+        .unwrap();
+    assert_eq!(show(&mut session, "parallel_setup_cost"), "42");
+    session.execute("SET enable_nestloop = false", &[]).unwrap();
+    assert_eq!(show(&mut session, "enable_nestloop"), "off");
+    session.execute("RESET enable_seqscan", &[]).unwrap();
+    assert_eq!(show(&mut session, "enable_seqscan"), "on");
+    let error = session
+        .execute("SET enable_no_such_thing = on", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42704");
+}
