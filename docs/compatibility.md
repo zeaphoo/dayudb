@@ -223,6 +223,13 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `SELECT t.*` / `RETURNING t.*` 已支持（按别名或表名展开，未知限定符 `42P01`）。
 
 `BETWEEN`/`NOT BETWEEN`/`BETWEEN SYMMETRIC`、`ILIKE`/`NOT ILIKE`、`||` 已支持；
+`||` 在一侧为 `TEXT` 时把另一侧转成文本（布尔输出 `true`/`false`），两侧皆非文本仍报 `42883`；
+`||` 的优先级低于 `+`/`-`、高于比较（`'four: ' || 2 + 2` = `four: 4`）。
+`concat_ws`、`quote_literal`、`format`（`%s/%I/%L/%%/%n$`）与 `to_date('YYYYMMDD')` 已支持；
+`format` 的 `variadic` 数组参数仍不支持。
+布尔文本输入接受 `true/t/tr/tru`、`false/f/fa/fal/fals`、`yes/y/ye`、`no/n`、`on`、
+`of/off`、`1/0`，忽略大小写与首尾空格；`boolean::text` 输出 `true`/`false`。
+`DELETE FROM t AS alias` 可用，指定别名后引用原表名报 `42P01`。
 `LIKE ... ESCAPE` 返回 `0A000`。
 
 非递归 CTE（`WITH ... AS`）同样已支持：改写成派生表，**每次引用重新执行**（PG12+ 内联语义），

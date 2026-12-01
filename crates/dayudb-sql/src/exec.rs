@@ -215,10 +215,30 @@ impl<'a> Env<'a> {
         }
         match self.outer {
             Some(outer) => outer.value(name),
-            None => Err(Error::sql(
-                "42703",
-                format!("column \"{name}\" does not exist"),
-            )),
+            None => {
+                if let Some((qualifier, column)) = name.split_once('.') {
+                    if let Some(meta) = self
+                        .columns
+                        .iter()
+                        .find(|meta| meta.name == column && meta.qualifier.is_some())
+                    {
+                        let alias = meta.qualifier.as_deref().unwrap_or_default();
+                        return Err(Error::sql(
+                            "42P01",
+                            format!(
+                                "invalid reference to FROM-clause entry for table \"{qualifier}\""
+                            ),
+                        )
+                        .with_hint(format!(
+                            "Perhaps you meant to reference the table alias \"{alias}\"."
+                        )));
+                    }
+                }
+                Err(Error::sql(
+                    "42703",
+                    format!("column \"{name}\" does not exist"),
+                ))
+            }
         }
     }
 
@@ -597,10 +617,7 @@ fn execute_select(
                     }
                 }
                 SelectItem::Expr(expr, alias) => {
-                    let name = alias.clone().unwrap_or_else(|| match expr {
-                        Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
-                        _ => "?column?".into(),
-                    });
+                    let name = alias.clone().unwrap_or_else(|| expression_label(expr));
                     output_columns.push(ColumnMeta {
                         qualifier: None,
                         name,
@@ -1051,6 +1068,15 @@ fn ordinal_index(position: i64, columns: usize) -> Option<usize> {
     (position >= 1 && position as usize <= columns).then(|| position as usize - 1)
 }
 
+/// 未显式起别名时的输出列名：列取列名，函数取函数名（与 PG 一致）。
+fn expression_label(expr: &Expr) -> String {
+    match expr {
+        Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
+        Expr::Func { name, .. } => name.rsplit('.').next().unwrap_or(name).to_string(),
+        _ => "?column?".into(),
+    }
+}
+
 fn output_meta(
     item: &SelectItem,
     columns: &[ColumnMeta],
@@ -1062,10 +1088,7 @@ fn output_meta(
             Err(Error::internal("star cannot appear here"))
         }
         SelectItem::Expr(expr, alias) => {
-            let name = alias.clone().unwrap_or_else(|| match expr {
-                Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
-                _ => "?column?".into(),
-            });
+            let name = alias.clone().unwrap_or_else(|| expression_label(expr));
             let declared = match expr {
                 // 直接投影列：继承声明类型（含 `t.*` 之外的 `SELECT t.c`）。
                 Expr::Column(reference) => {
@@ -1941,6 +1964,21 @@ fn eval_scalar_function(
             }
             best.unwrap_or(Value::Null)
         }
+        "booleq" | "boolne" => {
+            let left = scalar_arg(args, 0, env, ctx, params, name)?;
+            let right = scalar_arg(args, 1, env, ctx, params, name)?;
+            if left.is_null() || right.is_null() {
+                Value::Null
+            } else {
+                let (Value::Boolean(a), Value::Boolean(b)) = (&left, &right) else {
+                    return Err(Error::sql(
+                        "42883",
+                        format!("{name} expects boolean arguments"),
+                    ));
+                };
+                Value::Boolean(if name == "booleq" { a == b } else { a != b })
+            }
+        }
         "length" | "char_length" | "character_length" => {
             let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
                 return Ok(Some(Value::Null));
@@ -2038,6 +2076,72 @@ fn eval_scalar_function(
                 result.push_str(&value.format());
             }
             Value::Text(result)
+        }
+        "concat_ws" => {
+            let separator = scalar_arg(args, 0, env, ctx, params, name)?;
+            if separator.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let separator = separator.format();
+            let mut parts = Vec::new();
+            for arg in &args[1..] {
+                let value = eval(arg, env, ctx, params)?;
+                if !value.is_null() {
+                    parts.push(value.format());
+                }
+            }
+            Value::Text(parts.join(&separator))
+        }
+        "quote_literal" => {
+            let value = scalar_arg(args, 0, env, ctx, params, name)?;
+            if value.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let Some(text) = text_of(&value, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            Value::Text(quote_sql_literal(&text))
+        }
+        "format" => {
+            let value = scalar_arg(args, 0, env, ctx, params, name)?;
+            if value.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let Some(pattern) = text_of(&value, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            let mut values = Vec::with_capacity(args.len().saturating_sub(1));
+            for arg in &args[1..] {
+                values.push(eval(arg, env, ctx, params)?);
+            }
+            Value::Text(format_sql(&pattern, &values)?)
+        }
+        "to_date" => {
+            let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            let Some(format) = text_of(&scalar_arg(args, 1, env, ctx, params, name)?, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            let iso = match format.to_ascii_uppercase().as_str() {
+                "YYYYMMDD" => {
+                    if text.len() != 8 {
+                        return Err(Error::sql(
+                            "22007",
+                            format!("invalid value \"{text}\" for \"YYYYMMDD\""),
+                        ));
+                    }
+                    format!("{}-{}-{}", &text[0..4], &text[4..6], &text[6..8])
+                }
+                "YYYY-MM-DD" => text.clone(),
+                other => {
+                    return Err(Error::sql(
+                        "0A000",
+                        format!("to_date format \"{other}\" is not supported"),
+                    ))
+                }
+            };
+            Value::Date(crate::value::parse_date(&iso)?)
         }
         "left" | "right" => {
             let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
@@ -3082,10 +3186,143 @@ fn eval_like(op: BinOp, left: &Value, right: &Value) -> Result<Value> {
     }
 }
 
+fn quote_ident_if_needed(text: &str) -> String {
+    let simple = !text.is_empty()
+        && text
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_')
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_');
+    if simple {
+        text.to_string()
+    } else {
+        quote_ident_text(text)
+    }
+}
+
+fn quote_sql_literal(text: &str) -> String {
+    let escaped = text.replace('\'', "''").replace('\\', "\\\\");
+    if text.contains('\\') {
+        format!("E'{escaped}'")
+    } else {
+        format!("'{escaped}'")
+    }
+}
+
+/// PG `format()` 的常用子集：`%s`、`%I`、`%L`、`%%`，以及 `%n$s` 位置参数。
+fn format_sql(pattern: &str, values: &[Value]) -> Result<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut index = 0usize;
+    let mut next = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch != '%' {
+            out.push(ch);
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if index < chars.len() && chars[index] == '%' {
+            out.push('%');
+            index += 1;
+            continue;
+        }
+        let mut position = None;
+        let mut digits = String::new();
+        while index < chars.len() && chars[index].is_ascii_digit() {
+            digits.push(chars[index]);
+            index += 1;
+        }
+        if !digits.is_empty() && index < chars.len() && chars[index] == '$' {
+            let number: usize = digits
+                .parse()
+                .map_err(|_| Error::sql("22023", "format specifies an invalid argument number"))?;
+            if number == 0 {
+                return Err(Error::sql(
+                    "22023",
+                    "format specifies argument 0, but arguments are numbered from 1",
+                ));
+            }
+            position = Some(number - 1);
+            index += 1;
+        } else if !digits.is_empty() {
+            return Err(Error::sql("22023", "unterminated format() type specifier")
+                .with_hint("For a single \"%\" use \"%%\"."));
+        }
+        if index >= chars.len() {
+            return Err(Error::sql("22023", "unterminated format() type specifier")
+                .with_hint("For a single \"%\" use \"%%\"."));
+        }
+        let specifier = chars[index];
+        index += 1;
+        let slot = match position {
+            Some(slot) => slot,
+            None => {
+                let slot = next;
+                next += 1;
+                slot
+            }
+        };
+        if !matches!(specifier, 's' | 'I' | 'L') {
+            return Err(Error::sql(
+                "22023",
+                format!("unrecognized format() type specifier \"{specifier}\""),
+            )
+            .with_hint("For a single \"%\" use \"%%\"."));
+        }
+        let Some(value) = values.get(slot) else {
+            return Err(Error::sql("22023", "too few arguments for format()"));
+        };
+        match specifier {
+            's' => {
+                if !value.is_null() {
+                    out.push_str(&value.format());
+                }
+            }
+            'I' => {
+                if value.is_null() {
+                    return Err(Error::sql(
+                        "22023",
+                        "null values cannot be formatted as an SQL identifier",
+                    ));
+                }
+                out.push_str(&quote_ident_if_needed(&value.format()));
+            }
+            'L' => {
+                if value.is_null() {
+                    out.push_str("NULL");
+                } else {
+                    out.push_str(&quote_sql_literal(&value.format()));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(out)
+}
+
+fn concat_text(value: &Value) -> String {
+    match value {
+        Value::Boolean(true) => "true".into(),
+        Value::Boolean(false) => "false".into(),
+        other => other.format(),
+    }
+}
+
 fn eval_concat(left: &Value, right: &Value) -> Result<Value> {
     match (left, right) {
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         (Value::Text(a), Value::Text(b)) => Ok(Value::Text(format!("{a}{b}"))),
+        (Value::Text(a), b) => Ok(Value::Text(format!("{a}{}", concat_text(b)))),
+        (a, Value::Text(b)) => Ok(Value::Text(format!("{}{b}", concat_text(a)))),
+        (Value::Bytea(a), Value::Bytea(b)) => {
+            let mut bytes = a.clone();
+            bytes.extend_from_slice(b);
+            Ok(Value::Bytea(bytes))
+        }
         (a, b) => Err(Error::sql(
             "42883",
             format!(
@@ -3352,14 +3589,31 @@ fn cast(value: Value, ty: ColumnType) -> Result<Value> {
         ColumnType::Numeric { precision, scale } => {
             Value::Numeric(coerce_numeric(&value, precision, scale)?)
         }
-        ColumnType::Text => Value::Text(value.format()),
+        ColumnType::Text => Value::Text(match &value {
+            Value::Boolean(true) => "true".into(),
+            Value::Boolean(false) => "false".into(),
+            other => other.format(),
+        }),
         ColumnType::Boolean => match &value {
             Value::Boolean(v) => Value::Boolean(*v),
-            Value::Text(v) => match v.to_ascii_lowercase().as_str() {
-                "true" | "t" | "1" => Value::Boolean(true),
-                "false" | "f" | "0" => Value::Boolean(false),
-                _ => return Err(Error::sql("22P02", format!("invalid boolean: {v}"))),
-            },
+            Value::BigInt(v) => Value::Boolean(*v != 0),
+            Value::Text(v) => {
+                let text = v.trim().to_ascii_lowercase();
+                match text.as_str() {
+                    "true" | "t" | "tr" | "tru" | "yes" | "y" | "ye" | "on" | "1" => {
+                        Value::Boolean(true)
+                    }
+                    "false" | "f" | "fa" | "fal" | "fals" | "no" | "n" | "of" | "off" | "0" => {
+                        Value::Boolean(false)
+                    }
+                    _ => {
+                        return Err(Error::sql(
+                            "22P02",
+                            format!("invalid input syntax for type boolean: \"{v}\""),
+                        ))
+                    }
+                }
+            }
             other => return Err(unsupported_cast(other, ty)),
         },
         ColumnType::Date => match &value {
@@ -3532,9 +3786,11 @@ fn static_type(
             | "pg_get_constraintdef"
             | "pg_partition_ancestors"
             | "pg_get_statisticsobjdef_columns" => Ok(ColumnType::Text),
-            "pg_table_is_visible" | "pg_type_is_visible" | "pg_function_is_visible" => {
-                Ok(ColumnType::Boolean)
-            }
+            "pg_table_is_visible"
+            | "pg_type_is_visible"
+            | "pg_function_is_visible"
+            | "booleq"
+            | "boolne" => Ok(ColumnType::Boolean),
             "jsonb_typeof" | "jsonb_extract_path_text" | "jsonb_pretty" | "jsonb_strip_nulls" => {
                 Ok(ColumnType::Text)
             }
@@ -3588,9 +3844,9 @@ fn static_type(
             "length" | "char_length" | "character_length" | "octet_length" | "strpos"
             | "position" => Ok(ColumnType::BigInt),
             "upper" | "lower" | "substr" | "substring" | "replace" | "trim" | "btrim" | "ltrim"
-            | "rtrim" | "concat" | "left" | "right" | "repeat" | "reverse" | "lpad" | "rpad" => {
-                Ok(ColumnType::Text)
-            }
+            | "rtrim" | "concat" | "concat_ws" | "quote_literal" | "format" | "left" | "right"
+            | "repeat" | "reverse" | "lpad" | "rpad" => Ok(ColumnType::Text),
+            "to_date" => Ok(ColumnType::Date),
             "sqrt" | "power" => Ok(ColumnType::Double),
             "now" | "current_timestamp" | "localtimestamp" => Ok(ColumnType::TimestampTz),
             "current_date" => Ok(ColumnType::Date),
@@ -3955,7 +4211,7 @@ fn plan_query_columns(
                 .map(|expr| {
                     Ok(ColumnMeta {
                         qualifier: None,
-                        name: "?column?".into(),
+                        name: expression_label(expr),
                         ty: static_type(expr, &[], params, Some(rt))?,
                         declared: DeclaredColumn::default(),
                     })
@@ -4860,9 +5116,18 @@ pub(crate) fn execute_mutation(
         ),
         Statement::Delete {
             table,
+            alias,
             filter,
             returning,
-        } => delete(tx, ctx, &table, filter.as_ref(), &returning, params),
+        } => delete(
+            tx,
+            ctx,
+            &table,
+            alias.as_deref(),
+            filter.as_ref(),
+            &returning,
+            params,
+        ),
         Statement::CreateMaterializedView {
             name,
             columns,
@@ -6509,6 +6774,7 @@ fn delete(
     tx: &mut dyn WriteTransaction,
     ctx: &mut ExecContext,
     table_name: &str,
+    alias: Option<&str>,
     filter: Option<&Expr>,
     returning: &[SelectItem],
     params: &[Value],
@@ -6519,7 +6785,7 @@ fn delete(
         tx.lock(&table_lock_key(table_name), false)?;
         let mut result = QueryResult::default();
         for child in catalog::list_partition_children(tx.as_read(), table_name)? {
-            let one = delete(tx, ctx, &child.child, filter, returning, params)?;
+            let one = delete(tx, ctx, &child.child, alias, filter, returning, params)?;
             if result.columns.is_empty() {
                 result.columns = one.columns;
             }
@@ -6535,12 +6801,13 @@ fn delete(
     let mut result_rows: Vec<Vec<Value>> = Vec::new();
     tx.lock(&table_lock_key(table_name), false)?;
     let mut affected = 0;
+    let qualifier = Some(alias.unwrap_or(table_name).to_string());
     for (key, row) in candidate_rows(tx.as_read(), &table, filter, params)? {
         let columns = table
             .columns
             .iter()
             .map(|column| ColumnMeta {
-                qualifier: None,
+                qualifier: qualifier.clone(),
                 name: column.name.clone(),
                 ty: column.ty,
                 declared: DeclaredColumn::default(),
@@ -6643,10 +6910,9 @@ fn returning_columns(
                 }
             }
             SelectItem::Expr(expression, alias) => {
-                let name = alias.clone().unwrap_or_else(|| match expression {
-                    Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
-                    _ => "?column?".into(),
-                });
+                let name = alias
+                    .clone()
+                    .unwrap_or_else(|| expression_label(expression));
                 result.push(ColumnInfo {
                     name,
                     ty: static_type(expression, &columns, params, tx)?,

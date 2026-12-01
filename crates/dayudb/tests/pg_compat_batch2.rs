@@ -1,0 +1,202 @@
+//! PG 兼容小项：嵌套注释、POSITION、DELETE 别名、函数列名、布尔与 ||。
+
+use std::sync::Arc;
+
+use dayudb::{Session, Value};
+use dayudb_storage::{Engine, MemoryEngine};
+
+fn session() -> Session {
+    Session::new(Arc::new(MemoryEngine::new()) as Arc<dyn Engine>)
+}
+
+fn text(session: &mut Session, sql: &str) -> String {
+    session.query(sql, &[]).unwrap().rows[0][0].format()
+}
+
+#[test]
+fn nested_block_comments_and_position() {
+    let mut session = session();
+    assert_eq!(
+        text(&mut session, "SELECT /* outer /* inner */ still outer */ 1"),
+        "1"
+    );
+    assert_eq!(text(&mut session, "SELECT position('bc' IN 'abcd')"), "2");
+    assert_eq!(text(&mut session, "SELECT position('zz' IN 'abcd')"), "0");
+}
+
+#[test]
+fn function_output_labels() {
+    let mut session = session();
+    let result = session.query("SELECT char_length('abc')", &[]).unwrap();
+    assert_eq!(result.columns[0].name, "char_length");
+    let result = session.query("SELECT 1 + 1", &[]).unwrap();
+    assert_eq!(result.columns[0].name, "?column?");
+}
+
+#[test]
+fn delete_supports_alias() {
+    let mut session = session();
+    session
+        .execute(
+            "CREATE TABLE delete_alias (id BIGINT PRIMARY KEY, note TEXT)",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO delete_alias VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+            &[],
+        )
+        .unwrap();
+    let deleted = session
+        .execute("DELETE FROM delete_alias AS d WHERE d.id = 2", &[])
+        .unwrap();
+    assert_eq!(deleted.affected, 1);
+    let rows = session
+        .query("SELECT id FROM delete_alias ORDER BY id", &[])
+        .unwrap();
+    assert_eq!(rows.rows.len(), 2);
+
+    let error = session
+        .query("DELETE FROM delete_alias d WHERE delete_alias.id = 1", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42P01");
+    assert!(error.to_string().contains("delete_alias"));
+}
+
+#[test]
+fn boolean_input_casts_and_functions() {
+    let mut session = session();
+    for (input, expected) in [
+        ("t", "t"),
+        ("tr", "t"),
+        ("true", "t"),
+        ("y", "t"),
+        ("yes", "t"),
+        ("on", "t"),
+        ("1", "t"),
+        ("f", "f"),
+        ("fa", "f"),
+        ("false", "f"),
+        ("n", "f"),
+        ("no", "f"),
+        ("of", "f"),
+        ("off", "f"),
+        ("0", "f"),
+        ("   true   ", "t"),
+    ] {
+        assert_eq!(
+            text(&mut session, &format!("SELECT bool '{input}'")),
+            expected,
+            "{input}"
+        );
+    }
+    assert_eq!(text(&mut session, "SELECT 1::boolean"), "t");
+    assert_eq!(text(&mut session, "SELECT 0::boolean"), "f");
+    assert_eq!(
+        session
+            .query("SELECT bool 'test'", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "22P02"
+    );
+    assert_eq!(text(&mut session, "SELECT booleq(true, true)"), "t");
+    assert_eq!(text(&mut session, "SELECT booleq(true, false)"), "f");
+    assert_eq!(text(&mut session, "SELECT boolne(true, false)"), "t");
+    assert_eq!(text(&mut session, "SELECT true::text"), "true");
+    assert_eq!(text(&mut session, "SELECT false::text"), "false");
+}
+
+#[test]
+fn concat_coerces_other_side_to_text() {
+    let mut session = session();
+    assert_eq!(text(&mut session, "SELECT 'v: ' || 42"), "v: 42");
+    assert_eq!(text(&mut session, "SELECT 'four: ' || 2 + 2"), "four: 4");
+    assert_eq!(text(&mut session, "SELECT 42 || '!'"), "42!");
+    assert_eq!(text(&mut session, "SELECT 'a' || true"), "atrue");
+    let error = session.query("SELECT 1 || 2", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "42883");
+    let value = session
+        .query("SELECT '\\x61'::bytea || '\\x62'::bytea", &[])
+        .unwrap()
+        .rows[0][0]
+        .clone();
+    assert!(matches!(value, Value::Bytea(_)));
+}
+
+#[test]
+fn string_helpers_used_by_upstream() {
+    let mut session = session();
+    assert_eq!(
+        text(&mut session, "SELECT concat_ws('#', 1, 2, NULL, 3)"),
+        "1#2#3"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT concat_ws(',', 10, 20, NULL, 30)"),
+        "10,20,30"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT concat_ws(NULL, 10, 20) IS NULL"),
+        "t"
+    );
+    assert_eq!(text(&mut session, r"SELECT quote_literal('')"), "''");
+    assert_eq!(
+        text(&mut session, r"SELECT quote_literal('abc''')"),
+        "'abc'''"
+    );
+    assert_eq!(text(&mut session, r"SELECT quote_literal(E'\\')"), r"E'\\'");
+    assert_eq!(
+        text(&mut session, "SELECT to_date('20100309', 'YYYYMMDD')"),
+        "2010-03-09"
+    );
+}
+
+#[test]
+fn format_function() {
+    let mut session = session();
+    assert_eq!(text(&mut session, "SELECT format('Hello')"), "Hello");
+    assert_eq!(
+        text(&mut session, "SELECT format('Hello %s', 'World')"),
+        "Hello World"
+    );
+    assert_eq!(text(&mut session, "SELECT format('Hello %%')"), "Hello %");
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT format('INSERT INTO %I VALUES(%L,%L)', 'mytab', 10, 'Hello')"
+        ),
+        "INSERT INTO mytab VALUES('10','Hello')"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT format('%s%s%s', 'Hello', NULL, 'World')"
+        ),
+        "HelloWorld"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT format('%1$s %3$s', 1, 2, 3)"),
+        "1 3"
+    );
+    assert_eq!(
+        session
+            .query("SELECT format('Hello %s %s', 'World')", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "22023"
+    );
+    assert_eq!(
+        session
+            .query("SELECT format('INSERT INTO %I VALUES(%L)', NULL, 1)", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "22023"
+    );
+    assert_eq!(
+        session
+            .query("SELECT format('Hello %x', 1)", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "22023"
+    );
+}

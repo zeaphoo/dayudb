@@ -216,6 +216,7 @@ pub enum Statement {
     },
     Delete {
         table: String,
+        alias: Option<String>,
         filter: Option<Expr>,
         returning: Vec<SelectItem>,
     },

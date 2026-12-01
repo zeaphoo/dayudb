@@ -155,3 +155,10 @@ fn sql_standard_return_function_body() {
         .unwrap();
     assert_eq!(text(&mut session, "SELECT add1(41)"), "42");
 }
+
+#[test]
+fn position_in_syntax() {
+    let mut session = session();
+    assert_eq!(text(&mut session, "SELECT position('bc' IN 'abcd')"), "2");
+    assert_eq!(text(&mut session, "SELECT position('zz' IN 'abcd')"), "0");
+}

@@ -3165,6 +3165,7 @@ impl Parser<'_> {
     fn parse_delete(&mut self) -> Result<Statement> {
         self.expect_word("from")?;
         let table = self.object_name()?;
+        let alias = self.parse_optional_alias()?;
         let filter = if self.eat_word("where") {
             Some(self.parse_expr()?)
         } else {
@@ -3173,6 +3174,7 @@ impl Parser<'_> {
         let returning = self.parse_returning()?;
         Ok(Statement::Delete {
             table,
+            alias,
             filter,
             returning,
         })
@@ -3384,7 +3386,7 @@ impl Parser<'_> {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr> {
-        let left = self.parse_additive()?;
+        let left = self.parse_concat()?;
         let left = self.parse_collate(left)?;
         let op = if self.eat_word("operator") {
             Some(self.parse_operator_name()?)
@@ -3449,7 +3451,7 @@ impl Parser<'_> {
             });
         }
         if let Some(op) = op {
-            let right = self.parse_additive()?;
+            let right = self.parse_concat()?;
             let right = self.parse_collate(right)?;
             return Ok(Expr::Binary(op, Box::new(left), Box::new(right)));
         }
@@ -3564,7 +3566,7 @@ impl Parser<'_> {
     }
 
     fn parse_like_pattern(&mut self) -> Result<Expr> {
-        let pattern = self.parse_additive()?;
+        let pattern = self.parse_concat()?;
         if self.eat_word("escape") {
             return Err(Error::at(
                 "0A000",
@@ -3577,9 +3579,9 @@ impl Parser<'_> {
 
     fn parse_between(&mut self, left: Expr, negated: bool) -> Result<Expr> {
         let symmetric = self.eat_word("symmetric");
-        let low = self.parse_additive()?;
+        let low = self.parse_concat()?;
         self.expect_word("and")?;
-        let high = self.parse_additive()?;
+        let high = self.parse_concat()?;
         let (low, high) = if symmetric {
             let least = Expr::Func {
                 name: "least".into(),
@@ -3677,6 +3679,15 @@ impl Parser<'_> {
         }
     }
 
+    fn parse_concat(&mut self) -> Result<Expr> {
+        let mut left = self.parse_additive()?;
+        while self.eat_symbol("||") {
+            let right = self.parse_additive()?;
+            left = Expr::Binary(BinOp::Concat, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
     fn parse_additive(&mut self) -> Result<Expr> {
         let mut left = self.parse_multiplicative()?;
         loop {
@@ -3692,9 +3703,7 @@ impl Parser<'_> {
                 left = Expr::Binary(op, Box::new(left), Box::new(right));
                 continue;
             }
-            let op = if self.eat_symbol("||") {
-                Some(BinOp::Concat)
-            } else if self.eat_symbol("+") {
+            let op = if self.eat_symbol("+") {
                 Some(BinOp::Add)
             } else if self.eat_symbol("-") {
                 Some(BinOp::Sub)
@@ -3830,6 +3839,20 @@ impl Parser<'_> {
                     return Ok(Expr::Func {
                         name: "extract".into(),
                         args: vec![Expr::Literal(Value::Text(field)), value],
+                        star: false,
+                        order_by: Vec::new(),
+                    });
+                }
+                if lower == "position" && self.eat_symbol("(") {
+                    // SQL 标准 `POSITION(needle IN haystack)`；内部统一成
+                    // `position(haystack, needle)`。
+                    let needle = self.parse_additive()?;
+                    self.expect_word("in")?;
+                    let haystack = self.parse_expr()?;
+                    self.expect_symbol(")")?;
+                    return Ok(Expr::Func {
+                        name: "position".into(),
+                        args: vec![haystack, needle],
                         star: false,
                         order_by: Vec::new(),
                     });

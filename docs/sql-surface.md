@@ -40,7 +40,7 @@
 | | `INSERT ... ON CONFLICT DO NOTHING/DO UPDATE` | ✅ | 不支持 `ON CONSTRAINT` |
 | | `INSERT ... DEFAULT VALUES` | ❌ | |
 | | `UPDATE ... [RETURNING]` | ✅ | |
-| | `DELETE ... [RETURNING]` | ✅ | |
+| | `DELETE ... [AS alias] [RETURNING]` | ✅ | 指定别名后引用原表名 `42P01` |
 | | `MERGE INTO ... USING ...` | ✅ | 不支持 `WHEN MATCHED AND`、`BY SOURCE` |
 | 查询 | `SELECT`（`WHERE`/`GROUP BY`/`HAVING`/`DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`） | ✅ | 见第 2、3 节限制 |
 | | `FOR UPDATE` / `FOR SHARE` `[OF t]` `[NOWAIT\|SKIP LOCKED]` | ✅ | 行锁持有到事务结束；`NOWAIT` → `55P03`；`SKIP LOCKED` 先跳过再应用 `LIMIT` |
@@ -123,7 +123,7 @@
 | 聚合 | `count`（含 `count(*)`）、`sum`、`avg`、`min`、`max`、`array_agg`、`json_agg`、`jsonb_agg` |
 | 条件 | `coalesce`、`greatest`、`least`、`nullif` |
 | 数组/集合 | `array[...]`、`unnest`、`generate_subscripts`、`array_agg`（含 `ORDER BY`）、`bool_and`、`bool_or` |
-| 字符串 | `length`/`char_length`/`character_length`、`octet_length`、`upper`、`lower`、`substr`/`substring`、`replace`、`trim`/`btrim`/`ltrim`/`rtrim`、`concat`、`left`、`right`、`strpos`/`position`、`repeat`、`reverse`、`lpad`、`rpad` |
+| 字符串 | `length`/`char_length`/`character_length`、`octet_length`、`upper`、`lower`、`substr`/`substring`、`replace`、`trim`/`btrim`/`ltrim`/`rtrim`、`concat`、`concat_ws`、`quote_literal`、`format`、`left`、`right`、`strpos`/`position`（含 `POSITION(x IN y)`）、`repeat`、`reverse`、`lpad`、`rpad` |
 | 数学 | `abs`、`mod`、`sqrt`、`power`、`round`、`floor`、`ceil`/`ceiling`、`trunc` |
 | 时间 | `now`、`current_timestamp`、`current_date`、`current_time`、`localtimestamp`、`extract(field from value)`（`year`/`month`/`day`/`hour`/`minute`/`second`/`quarter`/`doy`/`dow`/`isodow`/`epoch`） |
 | 序列 | `nextval`、`currval`、`setval` |
@@ -176,7 +176,7 @@
 | 单语句 | 嵌入式 API 一次只能一条语句；多语句只在服务端 Simple Query 中拆分 |
 | 标识符大小写 | 未加引号折叠为小写，与 PG 一致 |
 | `$n` 参数 | 支持，位置从 1 开始 |
-| 注释 | `--` 与 `/* */`；**块注释不支持嵌套** |
+| 注释 | `--` 与 `/* */`；块注释支持嵌套 |
 | 美元引号 | `$$ ... $$`、`$tag$ ... $tag$` |
 
 ## 6. 相关测试

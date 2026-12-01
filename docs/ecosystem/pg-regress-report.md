@@ -149,3 +149,22 @@ scripts/pg-report test_setup boolean # 子集
 - SQL 标准 `CREATE FUNCTION ... RETURN expression` 与 `PARALLEL SAFE`/`LEAKPROOF` 已接受。
 - `test_setup` 现在只剩一个差异：`fipshash(bytea)` 与 `fipshash(text)` 重载，
   dayudb 不支持函数重载，第二条返回 `42723`（显式不支持，不静默覆盖）。
+
+## 批 6：小项清理（嵌套注释、布尔、文本函数）
+
+全量跑在 129/231 附近被环境终止；改为按 8–10 个文件分批，每批前后观察 `free`，
+单批峰值 RSS 约 2 GB。以下为已单独复测的文件：
+
+| 文件 | 结果 | 剩余差异 |
+| --- | --- | --- |
+| `comments` | ✅ 整文件通过 | 无（嵌套块注释已支持） |
+| `delete` | b（行为差异） | 只有错误位置 `LINE/caret`，语义与 `42P01` 已一致 |
+| `boolean` | b | 错误位置、`pg_input_error_info` 的 SRF、`0::boolean` 列名 |
+| `text` | a | `variadic` 数组、`format` 少数边界、`length(42)` 等 |
+
+本批落地：嵌套块注释、`POSITION(x IN y)`、`DELETE ... AS alias`、函数表达式列名、
+布尔输入前缀/`booleq`/`boolne`/`integer→boolean`/`boolean::text`、`||` 优先级与
+文本侧转换、`concat_ws`、`quote_literal`、`format` 子集、`to_date('YYYYMMDD')`。
+
+下一步优先级：`format` 的 variadic 数组参数、`CREATE INDEX`/`ALTER TABLE` 的语法缺口、
+`pg_input_error_info` 的 SRF，以及 `to_char`（覆盖多但实现量大）。

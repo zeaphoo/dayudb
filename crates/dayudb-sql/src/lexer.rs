@@ -48,15 +48,23 @@ pub fn lex(sql: &str) -> Result<Vec<Token>> {
         }
         if ch == '/' && chars.get(index + 1).map(|(_, c)| *c) == Some('*') {
             index += 2;
+            let mut depth = 1usize;
             loop {
                 if index + 1 >= chars.len() {
                     return Err(Error::at("42601", "unterminated block comment", pos));
                 }
-                if chars[index].1 == '*' && chars[index + 1].1 == '/' {
+                if chars[index].1 == '/' && chars[index + 1].1 == '*' {
+                    depth += 1;
                     index += 2;
-                    break;
+                } else if chars[index].1 == '*' && chars[index + 1].1 == '/' {
+                    depth -= 1;
+                    index += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    index += 1;
                 }
-                index += 1;
             }
             continue;
         }

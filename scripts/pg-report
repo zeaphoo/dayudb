@@ -13,7 +13,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-ROOT="target/pg-report"
+ROOT="${PG_REPORT_ROOT:-target/pg-report}"
 PG_BIN="${PG_BIN:-/usr/lib/postgresql/18/bin}"
 PG_REGRESS="${PG_REGRESS:-/usr/lib/postgresql/18/lib/pgxs/src/test/regress/pg_regress}"
 TEST_TIMEOUT="${TEST_TIMEOUT:-120}"

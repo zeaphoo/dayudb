@@ -104,6 +104,8 @@ OID 1009/1016/1000），由 `array[...]` 与 `array_agg` 产生，只用于表�
 | `WHERE d = '2020-01-01'` | ✅ | ✅ |
 | `WHERE ts > '2020-01-01'` | ✅ | ✅ |
 | `WHERE b`（`b BOOLEAN`） | ✅ | ✅ |
+| `INSERT ... ('t'/'yes'/'off'/'1')`（`BOOLEAN`） | ✅ 接受 PG 布尔前缀 | ✅ |
+| `BOOLEAN::TEXT` | ✅ 输出 `true`/`false` | ✅ |
 | `INSERT INTO t(b) VALUES ('t')` | ✅ | ✅ |
 | `WHERE d IN ('2020-01-01')` | ✅ | ✅ |
 | `INSERT INTO t(n) VALUES ('1.5')`（`n NUMERIC`） | ✅ 按列精度舍入 | ✅ |
