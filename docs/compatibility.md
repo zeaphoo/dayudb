@@ -142,6 +142,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
   报 `42P01`，写报 `3F000`。`current_schema()` 返回第一个存在的 schema，没有则 NULL。
 - 显式 `schema.t` 不受 `search_path` 影响；未知 schema 报 `3F000`。
   `pg_catalog.*`/`information_schema.*` 只读。
+- 已支持对象（表/视图/物化视图/序列/索引/类型/函数）共用同一套限定名与
+  `search_path` 解析。
 - 三段名（`db.schema.table`）返回 `42601`；单库，没有跨库限定。
 - `CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role]` 与
   `CREATE SCHEMA AUTHORIZATION role`（schema 名 = role）均支持；普通角色可创建

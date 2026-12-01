@@ -105,6 +105,33 @@ fn resolve_type_read(tx: &dyn ReadTransaction, name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
+fn resolve_function_read(tx: &dyn ReadTransaction, name: &str) -> Result<String> {
+    if name.contains('.') {
+        ensure_schema(tx, name)?;
+        let canonical = canonical_relation_name(name);
+        if catalog::get_function(tx, &canonical)?.is_some() {
+            return Ok(canonical);
+        }
+        if catalog::get_function(tx, name)?.is_some() {
+            return Ok(name.to_string());
+        }
+        return Ok(canonical);
+    }
+    for schema in search_path() {
+        let candidate = canonical_relation_name(&format!("{schema}.{name}"));
+        if catalog::get_function(tx, &candidate)?.is_some() {
+            return Ok(candidate);
+        }
+        if matches!(schema.as_str(), "public" | "main") {
+            let legacy = format!("{schema}.{name}");
+            if catalog::get_function(tx, &legacy)?.is_some() {
+                return Ok(legacy);
+            }
+        }
+    }
+    Ok(name.to_string())
+}
+
 fn resolve_index_read(tx: &dyn ReadTransaction, name: &str) -> Result<String> {
     if name.contains('.') {
         let canonical = canonical_relation_name(name);
@@ -3791,8 +3818,9 @@ fn eval_function(
             "aggregate function is not allowed here",
         )),
         other => {
-            // 内置函数优先；未命中时查用户定义函数。
+            // 内置函数优先；未命中时按 search_path 查用户定义函数。
             let read = ctx.engine.begin_read()?;
+            let other = &resolve_function_read(&*read, other)?;
             if let Some(function) = catalog::get_function(&*read, other)? {
                 if function.args.len() != args.len() {
                     return Err(Error::sql(
@@ -10197,7 +10225,7 @@ fn drop_function(
     name: &str,
     if_exists: bool,
 ) -> Result<QueryResult> {
-    let name = canonical_relation_name(name);
+    let name = resolve_function_read(tx.as_read(), name)?;
     let name = name.as_str();
     if !catalog::drop_function(tx, name)? && !if_exists {
         return Err(Error::sql(
@@ -10800,7 +10828,8 @@ fn create_trigger(
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
     require_owner(tx.as_read(), ctx, &table)?;
-    let function = catalog::get_function(tx.as_read(), function_name)?.ok_or_else(|| {
+    let function_name = resolve_function_read(tx.as_read(), function_name)?;
+    let function = catalog::get_function(tx.as_read(), &function_name)?.ok_or_else(|| {
         Error::sql(
             "42883",
             format!("function \"{function_name}\" does not exist"),
@@ -10823,7 +10852,7 @@ fn create_trigger(
             timing,
             events,
             when,
-            function: function_name.to_string(),
+            function: function_name.clone(),
         },
     )?;
     Ok(QueryResult::empty())

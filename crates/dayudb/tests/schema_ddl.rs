@@ -129,3 +129,17 @@ fn drop_schema_cascade_and_restrict() {
     );
     session.execute("CREATE SCHEMA a", &[]).unwrap();
 }
+
+#[test]
+fn functions_resolve_through_search_path() {
+    let mut session = session();
+    session.execute("CREATE SCHEMA a", &[]).unwrap();
+    session.execute("SET search_path = a", &[]).unwrap();
+    session
+        .execute("CREATE FUNCTION f() RETURNS BIGINT RETURN 42", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT f()"), "42");
+    session.execute("DROP FUNCTION f()", &[]).unwrap();
+    let error = session.execute("SELECT f()", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "42883");
+}
