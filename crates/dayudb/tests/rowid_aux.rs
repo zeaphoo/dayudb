@@ -322,16 +322,10 @@ fn row_level_security_on_no_pk_table() {
         .unwrap();
     let mut admin = database.connect();
     admin
-        .execute(
-            "CREATE TABLE owned (tenant_id BIGINT, name TEXT)",
-            &[],
-        )
+        .execute("CREATE TABLE owned (tenant_id BIGINT, name TEXT)", &[])
         .unwrap();
     admin
-        .execute(
-            "INSERT INTO owned VALUES (1, 'a'), (2, 'b')",
-            &[],
-        )
+        .execute("INSERT INTO owned VALUES (1, 'a'), (2, 'b')", &[])
         .unwrap();
     admin
         .execute("GRANT SELECT ON owned TO alice", &[])

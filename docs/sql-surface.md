@@ -69,7 +69,7 @@
 | `CREATE/DROP TABLESPACE`、`TABLESPACE` 子句 | ◐ | 接受为空操作 |
 | `ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON` | ◐ | 接受为空操作 |
 | `CREATE TEMP TABLE` | ◐ | 按普通表处理（无会话隔离） |
-| 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES` | ◐ | 无裁剪、无 `ATTACH/DETACH`、无 `DEFAULT`/`HASH` 分区 |
+| 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES` | ◐ | 父表 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 覆盖子表；无裁剪、无 `ATTACH/DETACH`、无 `DEFAULT`/`HASH` 分区；父表 `CREATE INDEX`/`MERGE`/`ON CONFLICT` 报 `0A000`（在子表上操作） |
 | 优化 | `ANALYZE`、`EXPLAIN`、`EXPLAIN ANALYZE` | ✅ | 无 `EXPLAIN (BUFFERS)` |
 | 会话 | `SET`/`SHOW`/`RESET` | ✅ | 白名单与语义见 `compatibility.md` 8.6；`SET LOCAL` 事务内有效 |
 | `PREPARE`/`EXECUTE`/`DEALLOCATE` | ✅ | 会话级，跨连接不保留 |
@@ -170,7 +170,7 @@
 
 | 差异 | 说明 |
 | --- | --- |
-| 无主键表 | 隐藏 rowid 行标识；`SELECT *`/`t.*`/`RETURNING *` 不暴露；快照/CDC 保留计数器，dump 重新分配；`ON CONFLICT`/`MERGE` 可用；分区表无主键仍 `0A000`；无 `ctid` |
+| 无主键表 | 隐藏 rowid 行标识；`SELECT *`/`t.*`/`RETURNING *` 不暴露；快照/CDC 保留计数器，dump 重新分配；`ON CONFLICT`/`MERGE` 可用；分区父表用每子表计数器；无 `ctid` |
 | 声明类型的语义 | 写入按声明校验：`VARCHAR(n)`/`CHAR(n)` 超长 `22001`、`SMALLINT`/`INTEGER` 越界 `22003`、`REAL` 溢出 `22003`；显式 `CAST` 按 PG 截断 |
 | `CHAR(n)` | 去尾随空格、不补齐、比较按文本语义（偏离；见 `type-mapping.md`） |
 | 单语句 | 嵌入式 API 一次只能一条语句；多语句只在服务端 Simple Query 中拆分 |

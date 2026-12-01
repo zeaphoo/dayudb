@@ -3814,8 +3814,9 @@ fn load_relation(
                 let Some(child_table) = catalog::get_table(rt, &child.child)? else {
                     continue;
                 };
-                for (_, row) in scan_rows(rt, &child_table)? {
+                for (key, row) in scan_rows(rt, &child_table)? {
                     rows.push(row);
+                    keys.push(key);
                 }
             }
         } else {
@@ -5068,12 +5069,6 @@ fn create_table(
     if columns.is_empty() {
         return Err(Error::sql("42601", "table must have at least one column"));
     }
-    if primary_key.is_empty() && partition_by.is_some() {
-        return Err(Error::sql(
-            "0A000",
-            "partitioned tables without PRIMARY KEY are not supported",
-        ));
-    }
     let mut seen = std::collections::HashSet::new();
     for column in &columns {
         if !seen.insert(column.name.clone()) {
@@ -5470,6 +5465,24 @@ fn scan_rows(tx: &dyn ReadTransaction, table: &Table) -> Result<Vec<(Vec<u8>, Ve
     Ok(rows)
 }
 
+/// 普通表直接扫描；分区父表按子表顺序合并所有子表行。
+fn scan_rows_with_partitions(
+    tx: &dyn ReadTransaction,
+    table: &Table,
+) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+    if catalog::get_partition_key(tx, &table.name)?.is_none() {
+        return scan_rows(tx, table);
+    }
+    let mut rows = Vec::new();
+    for child in catalog::list_partition_children(tx, &table.name)? {
+        let Some(child_table) = catalog::get_table(tx, &child.child)? else {
+            continue;
+        };
+        rows.extend(scan_rows(tx, &child_table)?);
+    }
+    Ok(rows)
+}
+
 fn encode_stored_row(values: &[Value]) -> Vec<u8> {
     let cells: Vec<Option<Vec<u8>>> = values.iter().map(Value::encode_cell).collect();
     encode_revisioned(ROW_TYPE, 1, &encode_row(&cells))
@@ -5844,6 +5857,13 @@ fn insert(
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
     require_privilege(tx.as_read(), ctx, &table, Privilege::Insert)?;
+    let partitioned = catalog::get_partition_key(tx.as_read(), table_name)?.is_some();
+    if partitioned && on_conflict.is_some() {
+        return Err(Error::sql(
+            "0A000",
+            "ON CONFLICT is not supported on partitioned tables",
+        ));
+    }
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
     let checks = load_checks(&table)?;
     // 有跨行唯一约束时串行化写事务，否则并发插入会同时通过唯一性检查。
@@ -6016,6 +6036,56 @@ fn insert(
         validate_row(&table, &values)?;
         evaluate_checks(&table, &checks, &values, ctx, params)?;
 
+        if let Some(partition_key) = catalog::get_partition_key(tx.as_read(), &table.name)? {
+            if let Some(policy) = insert_policy.as_ref() {
+                let columns = table_columns(&table);
+                if !policy_allows(policy, &columns, &values, ctx, params)? {
+                    return Err(policy_violation(&table.name, "INSERT"));
+                }
+            }
+            let target = route_partition(tx, ctx, &table, &partition_key, &values, params)?
+                .ok_or_else(|| {
+                    Error::sql(
+                        "23514",
+                        format!("no partition of relation \"{}\" found for row", table.name),
+                    )
+                })?;
+            let columns: Vec<String> = table
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect();
+            let literals: Vec<Expr> = values
+                .iter()
+                .map(|value| Expr::Literal(value.clone()))
+                .collect();
+            let inserted = insert(
+                tx,
+                ctx,
+                &target,
+                Some(columns.as_slice()),
+                &[literals],
+                None,
+                None,
+                &[],
+                None,
+                params,
+            )?;
+            if !returning.is_empty() {
+                push_returning(
+                    &mut result_rows,
+                    &mut result_columns,
+                    &table,
+                    returning,
+                    &values,
+                    ctx,
+                    params,
+                )?;
+            }
+            affected += inserted.affected;
+            continue;
+        }
+
         let key = if table.primary_key.is_empty() {
             row_key_from_rowid(&table, allocate_rowid(tx, &table)?)
         } else {
@@ -6127,49 +6197,6 @@ fn insert(
                 }
             }
         }
-        if let Some(partition_key) = catalog::get_partition_key(tx.as_read(), &table.name)? {
-            let target = route_partition(tx, ctx, &table, &partition_key, &values, params)?
-                .ok_or_else(|| {
-                    Error::sql(
-                        "23514",
-                        format!("no partition of relation \"{}\" found for row", table.name),
-                    )
-                })?;
-            let columns: Vec<String> = table
-                .columns
-                .iter()
-                .map(|column| column.name.clone())
-                .collect();
-            let literals: Vec<Expr> = values
-                .iter()
-                .map(|value| Expr::Literal(value.clone()))
-                .collect();
-            let inserted = insert(
-                tx,
-                ctx,
-                &target,
-                Some(columns.as_slice()),
-                &[literals],
-                None,
-                None,
-                &[],
-                None,
-                params,
-            )?;
-            if !returning.is_empty() {
-                push_returning(
-                    &mut result_rows,
-                    &mut result_columns,
-                    &table,
-                    returning,
-                    &values,
-                    ctx,
-                    params,
-                )?;
-            }
-            affected += inserted.affected;
-            continue;
-        }
         if let Some(policy) = insert_policy.as_ref() {
             let columns = table_columns(&table);
             if !policy_allows(policy, &columns, &values, ctx, params)? {
@@ -6242,6 +6269,27 @@ fn update(
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
     require_privilege(tx.as_read(), ctx, &table, Privilege::Update)?;
+    if catalog::get_partition_key(tx.as_read(), table_name)?.is_some() {
+        tx.lock(&table_lock_key(table_name), false)?;
+        let mut result = QueryResult::default();
+        for child in catalog::list_partition_children(tx.as_read(), table_name)? {
+            let one = update(
+                tx,
+                ctx,
+                &child.child,
+                assignments,
+                filter,
+                returning,
+                params,
+            )?;
+            if result.columns.is_empty() {
+                result.columns = one.columns;
+            }
+            result.rows.extend(one.rows);
+            result.affected += one.affected;
+        }
+        return Ok(result);
+    }
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
     let checks = load_checks(&table)?;
     let needs_serialization = table.primary_key.is_empty()
@@ -6467,6 +6515,19 @@ fn delete(
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
     require_privilege(tx.as_read(), ctx, &table, Privilege::Delete)?;
+    if catalog::get_partition_key(tx.as_read(), table_name)?.is_some() {
+        tx.lock(&table_lock_key(table_name), false)?;
+        let mut result = QueryResult::default();
+        for child in catalog::list_partition_children(tx.as_read(), table_name)? {
+            let one = delete(tx, ctx, &child.child, filter, returning, params)?;
+            if result.columns.is_empty() {
+                result.columns = one.columns;
+            }
+            result.rows.extend(one.rows);
+            result.affected += one.affected;
+        }
+        return Ok(result);
+    }
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
     let delete_policy = row_policy(tx.as_read(), ctx, &table, PolicyCommand::Delete, false)?;
     let policy_columns = table_columns(&table);
@@ -6865,6 +6926,12 @@ fn create_index(
     }
     let table = load_table(tx.as_read(), table_name)?;
     require_owner(tx.as_read(), ctx, &table)?;
+    if catalog::get_partition_key(tx.as_read(), table_name)?.is_some() {
+        return Err(Error::sql(
+            "0A000",
+            "CREATE INDEX on partitioned tables is not supported; create the index on each partition",
+        ));
+    }
     let mut index_columns = Vec::new();
     for column in &columns {
         if table.column(&column.name).is_none() {
@@ -8578,6 +8645,9 @@ fn create_partition(
         expression: bound_check,
     });
     catalog::create_table(tx, &child)?;
+    if child.primary_key.is_empty() {
+        catalog::put_rowid_counter(tx, &child.name, 0)?;
+    }
     catalog::put_partition_child(
         tx,
         &catalog::PartitionChild {
@@ -8673,6 +8743,12 @@ fn merge(
     params: &[Value],
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), target)?;
+    if catalog::get_partition_key(tx.as_read(), target)?.is_some() {
+        return Err(Error::sql(
+            "0A000",
+            "MERGE on partitioned tables is not supported",
+        ));
+    }
     let matched_update = whens.iter().find_map(|item| match item {
         MergeWhen::MatchedUpdate { assignments } => Some(assignments),
         MergeWhen::NotMatchedInsert { .. } => None,
@@ -9567,7 +9643,7 @@ fn copy_file(
             output.push('\n');
         }
         let mut count = 0u64;
-        for (_, row) in scan_rows(tx.as_read(), &table)? {
+        for (_, row) in scan_rows_with_partitions(tx.as_read(), &table)? {
             let fields = targets
                 .iter()
                 .map(|index| {

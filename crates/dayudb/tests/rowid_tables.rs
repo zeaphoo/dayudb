@@ -176,13 +176,35 @@ fn no_pk_table_copy_and_concurrency() {
 }
 
 #[test]
-fn partitioned_table_without_pk_is_rejected() {
+fn partitioned_table_without_pk_is_supported() {
     let (_dir, database) = open();
     let mut session = database.connect();
-    let error = session
+    session
         .execute("CREATE TABLE p (id BIGINT) PARTITION BY RANGE (id)", &[])
-        .unwrap_err();
-    assert_eq!(error.sqlstate(), "0A000");
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("INSERT INTO p VALUES (1), (2)", &[])
+        .unwrap();
+    session
+        .execute("UPDATE p SET id = 3 WHERE id = 2", &[])
+        .unwrap();
+    session.execute("DELETE FROM p WHERE id = 1", &[]).unwrap();
+    assert_eq!(
+        session
+            .execute("SELECT id FROM p ORDER BY id", &[])
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row[0].format())
+            .collect::<Vec<_>>(),
+        vec!["3"]
+    );
 }
 
 #[test]
