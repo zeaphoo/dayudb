@@ -386,8 +386,9 @@ fn add_unique_and_check_constraints() {
         state(&db, "ALTER TABLE t DROP CONSTRAINT t_n_check"),
         "42704"
     );
-    // 主键约束不可删除。
-    assert_eq!(state(&db, "ALTER TABLE t DROP CONSTRAINT t_pkey"), "0A000");
+    // 主键约束可删除：行重新分配 rowid。
+    exec(&db, "ALTER TABLE t DROP CONSTRAINT t_pkey");
+    exec(&db, "INSERT INTO t VALUES (1, 3)");
 }
 
 #[test]

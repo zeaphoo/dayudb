@@ -351,3 +351,11 @@ scripts/pg-report test_setup boolean # 子集
 - `pg_namespace`/`pg_class.relnamespace`/`pg_tables.schemaname`/`information_schema` 反映真实 schema。
 - `current_schemas(bool)` 返回 `{...}` 文本表示。
 - 单文件复测：`create_schema` 仍为 `a`（多语句/`\gexec` 等 harness 限制）；`schema` 为 `b`（格式差异）；`dependency` 剩余 `REASSIGN/DROP OWNED` 等角色依赖；`guc` 仅剩 `intervalstyle` 等 GUC 白名单。
+
+## 批 34：A2 DDL 迁移
+
+- 非空表 `ADD PRIMARY KEY`：校验 NULL/重复，重写行键，重建索引。
+- `DROP CONSTRAINT <pkey>`：重分配 rowid；外键依赖 `RESTRICT`/`CASCADE`。
+- `ADD/DROP COLUMN IF [NOT] EXISTS`、`RENAME CONSTRAINT`、`VALIDATE CONSTRAINT`。
+- `ALTER COLUMN TYPE ... USING expr`；旧类型解码后转换。
+- `CREATE TABLE ... LIKE` 的 `INCLUDING/EXCLUDING` 明确 `0A000`，不再静默忽略。

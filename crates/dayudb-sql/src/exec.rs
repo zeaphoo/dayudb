@@ -11946,8 +11946,15 @@ fn alter_table_action(
     match action {
         AlterTableAction::RenameTable(new_name) => rename_table(tx, table, new_name),
         AlterTableAction::RenameColumn { old, new } => rename_column(tx, table, &old, &new),
-        AlterTableAction::AddColumn(def) => add_column(tx, ctx, table, def, params),
-        AlterTableAction::DropColumn { name, cascade } => drop_column(tx, table, &name, cascade),
+        AlterTableAction::RenameConstraint { old, new } => rename_constraint(tx, table, &old, &new),
+        AlterTableAction::AddColumn { def, if_not_exists } => {
+            add_column(tx, ctx, table, def, if_not_exists, params)
+        }
+        AlterTableAction::DropColumn {
+            name,
+            cascade,
+            if_exists,
+        } => drop_column(tx, table, &name, cascade, if_exists),
         AlterTableAction::SetDefault { column, default } => {
             set_default(tx, table, &column, default)
         }
@@ -11960,20 +11967,22 @@ fn alter_table_action(
         AlterTableAction::AddCheck { name, expression } => {
             add_check_constraint(tx, ctx, table, name, expression, params)
         }
-        AlterTableAction::AlterColumnType { column, target } => {
-            alter_column_type(tx, ctx, table, &column, &target, params)
-        }
+        AlterTableAction::AlterColumnType {
+            column,
+            target,
+            using,
+        } => alter_column_type(tx, ctx, table, &column, &target, using.as_deref(), params),
         AlterTableAction::Noop(_) => Ok(QueryResult::empty()),
         AlterTableAction::AddForeignKey(def) => add_foreign_key(tx, ctx, table, def),
         AlterTableAction::AddPrimaryKey { name, columns } => {
-            add_primary_key(tx, table, name, columns)
+            add_primary_key(tx, ctx, table, name, columns)
         }
         AlterTableAction::SetSchema(schema) => set_table_schema(tx, table, schema),
         AlterTableAction::DropConstraint {
             name,
             if_exists,
             cascade,
-        } => drop_constraint(tx, table, &name, if_exists, cascade),
+        } => drop_constraint(tx, ctx, table, &name, if_exists, cascade),
         AlterTableAction::OwnerTo(_) => Err(Error::internal(
             "ALTER TABLE ... OWNER TO must be handled before generic actions",
         )),
@@ -11998,6 +12007,7 @@ fn alter_table_action(
 
 fn add_primary_key(
     tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
     mut table: Table,
     name: Option<String>,
     columns: Vec<String>,
@@ -12005,12 +12015,20 @@ fn add_primary_key(
     if !table.primary_key.is_empty() {
         return Err(Error::sql("42P16", "table already has a primary key"));
     }
-    if !scan_rows(tx.as_read(), &table)?.is_empty() {
+    if columns.is_empty() {
         return Err(Error::sql(
-            "0A000",
-            "adding PRIMARY KEY to a non-empty table is not supported yet",
+            "42601",
+            "PRIMARY KEY requires at least one column",
         ));
     }
+    if catalog::get_partition_key(tx.as_read(), &table.name)?.is_some() {
+        return Err(Error::sql(
+            "0A000",
+            "adding PRIMARY KEY to a partitioned table is not supported",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut indices = Vec::with_capacity(columns.len());
     for column in &columns {
         let Some((index, _)) = table.column(column) else {
             return Err(Error::sql(
@@ -12021,12 +12039,65 @@ fn add_primary_key(
                 ),
             ));
         };
-        table.columns[index].not_null = true;
+        if !seen.insert(index) {
+            return Err(Error::sql(
+                "42701",
+                format!("column \"{column}\" appears twice in primary key constraint"),
+            ));
+        }
+        indices.push(index);
     }
-    let _ = name;
-    table.primary_key = columns;
+
+    let old_rows = scan_rows(tx.as_read(), &table)?;
+    for index in &indices {
+        table.columns[*index].not_null = true;
+    }
+    table.primary_key = columns.clone();
+    let indexes = catalog::list_indexes(tx.as_read(), Some(&table.name))?;
+
+    let mut seen_keys = std::collections::HashSet::new();
+    let mut new_rows = Vec::with_capacity(old_rows.len());
+    for (old_key, row) in old_rows {
+        let new_key = row_key(&table, &row)?;
+        if !seen_keys.insert(new_key.clone()) {
+            let values = indices
+                .iter()
+                .map(|index| row[*index].format())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Error::sql(
+                "23505",
+                format!(
+                    "duplicate key value violates unique constraint \"{}\"",
+                    table.primary_key_constraint_name()
+                ),
+            )
+            .with_detail(format!(
+                "Key ({}) = ({values}) already exists.",
+                columns.join(", ")
+            )));
+        }
+        new_rows.push((old_key, new_key, row));
+    }
+
+    for (old_key, _, _) in &new_rows {
+        tx.delete(old_key)?;
+    }
+    for index in &indexes {
+        delete_all_index_entries(tx, &index.name)?;
+    }
+    for (_, new_key, row) in &new_rows {
+        tx.set(new_key, &encode_stored_row(row))?;
+    }
+    for (_, new_key, row) in &new_rows {
+        let pk = extract_pk(&table, new_key)?;
+        check_unique_indexes(tx.as_read(), ctx, &indexes, &table, row, None)?;
+        write_index_entries(tx, ctx, &indexes, &table, row, &pk)?;
+    }
+
     catalog::put_table(tx, &table)?;
     catalog::delete_rowid_counter(tx, &table.name)?;
+    let _ = name;
     Ok(QueryResult::empty())
 }
 
@@ -12054,6 +12125,7 @@ fn alter_column_type(
     mut table: Table,
     column: &str,
     target: &crate::ast::CastType,
+    using: Option<&str>,
     params: &[Value],
 ) -> Result<QueryResult> {
     if table.primary_key.iter().any(|name| name == column) {
@@ -12065,6 +12137,9 @@ fn alter_column_type(
     let (position, _) = table
         .column(column)
         .ok_or_else(|| Error::sql("42703", format!("column \"{column}\" does not exist")))?;
+    let old_table = table.clone();
+    let using = using.map(crate::parser::parse_expression).transpose()?;
+    let using_columns = table_column_meta(&old_table, None);
 
     table.columns[position].ty = target.ty;
     table.columns[position].declared_type = target.declared.clone();
@@ -12079,9 +12154,19 @@ fn alter_column_type(
         let Some(bytes) = tx.get(key)? else {
             continue;
         };
-        let mut row = decode_stored_row(&table, &bytes)?;
+        let mut row = decode_stored_row(&old_table, &bytes)?;
         // ALTER TYPE 不截断：超长要按声明约束报 22001（与 PG 一致）。
-        let value = cast(row[position].clone(), target.ty)?;
+        let value = if let Some(expression) = &using {
+            let env = Env {
+                columns: &using_columns,
+                row: &row,
+                outer: None,
+            };
+            let value = eval(expression, &env, ctx, params)?;
+            cast(value, target.ty)?
+        } else {
+            cast(row[position].clone(), target.ty)?
+        };
         row[position] = enforce_declared_write(value, &target.declared, target.modifier)?;
         validate_row(&table, &row)?;
         evaluate_checks(&table, &checks, &row, ctx, params)?;
@@ -12526,9 +12611,13 @@ fn add_column(
     ctx: &mut ExecContext,
     mut table: Table,
     def: ColumnDef,
+    if_not_exists: bool,
     params: &[Value],
 ) -> Result<QueryResult> {
     if table.column(&def.name).is_some() {
+        if if_not_exists {
+            return Ok(QueryResult::empty());
+        }
         return Err(Error::sql(
             "42701",
             format!(
@@ -12616,16 +12705,20 @@ fn drop_column(
     mut table: Table,
     name: &str,
     cascade: bool,
+    if_exists: bool,
 ) -> Result<QueryResult> {
-    let (index, _) = table.column(name).ok_or_else(|| {
-        Error::sql(
+    let Some((index, _)) = table.column(name) else {
+        if if_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
             "42703",
             format!(
                 "column \"{name}\" of relation \"{}\" does not exist",
                 table.name
             ),
-        )
-    })?;
+        ));
+    };
     if table.primary_key.iter().any(|column| column == name) {
         return Err(Error::sql(
             "2BP01",
@@ -12955,18 +13048,144 @@ fn add_foreign_key(
     Ok(QueryResult::empty())
 }
 
+fn drop_primary_key(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    mut table: Table,
+    name: &str,
+    cascade: bool,
+) -> Result<QueryResult> {
+    let primary_key = table.primary_key.clone();
+    let inbound = inbound_foreign_keys(tx.as_read(), &table.name)?;
+    let mut blocking = Vec::new();
+    for (child, fk) in inbound {
+        if child.name != table.name && same_column_set(&fk.referenced_columns, &primary_key) {
+            blocking.push((child, fk));
+        }
+    }
+    if !blocking.is_empty() {
+        if !cascade {
+            return Err(Error::sql(
+                "2BP01",
+                format!(
+                    "cannot drop constraint \"{name}\" of relation \"{}\" because other objects depend on it",
+                    table.name
+                ),
+            ));
+        }
+        for (mut child, fk) in blocking {
+            child.foreign_keys.retain(|item| item.name != fk.name);
+            catalog::put_table(tx, &child)?;
+        }
+    }
+
+    let old_rows = scan_rows(tx.as_read(), &table)?;
+    table.primary_key.clear();
+    let indexes = catalog::list_indexes(tx.as_read(), Some(&table.name))?;
+    let mut new_rows = Vec::with_capacity(old_rows.len());
+    let mut rowid = 0i64;
+    for (old_key, row) in old_rows {
+        rowid = rowid
+            .checked_add(1)
+            .ok_or_else(|| Error::sql("22003", "rowid exhausted"))?;
+        let new_key = row_key_from_rowid(&table, rowid);
+        new_rows.push((old_key, new_key, row));
+    }
+    for (old_key, _, _) in &new_rows {
+        tx.delete(old_key)?;
+    }
+    for index in &indexes {
+        delete_all_index_entries(tx, &index.name)?;
+    }
+    for (_, new_key, row) in &new_rows {
+        tx.set(new_key, &encode_stored_row(row))?;
+    }
+    for (_, new_key, row) in &new_rows {
+        let pk = extract_pk(&table, new_key)?;
+        check_unique_indexes(tx.as_read(), ctx, &indexes, &table, row, None)?;
+        write_index_entries(tx, ctx, &indexes, &table, row, &pk)?;
+    }
+    catalog::put_rowid_counter(tx, &table.name, rowid)?;
+    catalog::put_table(tx, &table)?;
+    catalog::delete_stats(tx, &table.name)?;
+    Ok(QueryResult::empty())
+}
+
+fn rename_constraint(
+    tx: &mut dyn WriteTransaction,
+    mut table: Table,
+    old: &str,
+    new: &str,
+) -> Result<QueryResult> {
+    if old == new {
+        return Ok(QueryResult::empty());
+    }
+    if table.primary_key_constraint_name() == old {
+        return Err(Error::sql(
+            "0A000",
+            "renaming a primary key constraint is not supported",
+        ));
+    }
+    let exists = table
+        .unique_constraints
+        .iter()
+        .any(|constraint| constraint.name == old)
+        || table.checks.iter().any(|check| check.name == old)
+        || table.foreign_keys.iter().any(|fk| fk.name == old);
+    if !exists {
+        return Err(Error::sql(
+            "42704",
+            format!(
+                "constraint \"{old}\" of relation \"{}\" does not exist",
+                table.name
+            ),
+        ));
+    }
+    let new_exists = table.primary_key_constraint_name() == new
+        || table
+            .unique_constraints
+            .iter()
+            .any(|constraint| constraint.name == new)
+        || table.checks.iter().any(|check| check.name == new)
+        || table.foreign_keys.iter().any(|fk| fk.name == new);
+    if new_exists {
+        return Err(Error::sql(
+            "42710",
+            format!(
+                "constraint \"{new}\" for relation \"{}\" already exists",
+                table.name
+            ),
+        ));
+    }
+    for constraint in &mut table.unique_constraints {
+        if constraint.name == old {
+            constraint.name = new.to_string();
+        }
+    }
+    for check in &mut table.checks {
+        if check.name == old {
+            check.name = new.to_string();
+        }
+    }
+    for fk in &mut table.foreign_keys {
+        if fk.name == old {
+            fk.name = new.to_string();
+        }
+    }
+    catalog::put_table(tx, &table)?;
+    Ok(QueryResult::empty())
+}
+
 fn drop_constraint(
     tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
     mut table: Table,
     name: &str,
     if_exists: bool,
     cascade: bool,
 ) -> Result<QueryResult> {
     if table.primary_key_constraint_name() == name {
-        return Err(Error::sql(
-            "0A000",
-            "dropping the primary key of an existing table is not supported",
-        ));
+        return drop_primary_key(tx, ctx, table, name, cascade);
     }
     if let Some(position) = table
         .unique_constraints

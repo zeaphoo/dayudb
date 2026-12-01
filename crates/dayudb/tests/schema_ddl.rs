@@ -143,3 +143,215 @@ fn functions_resolve_through_search_path() {
     let error = session.execute("SELECT f()", &[]).unwrap_err();
     assert_eq!(error.sqlstate(), "42883");
 }
+
+#[test]
+fn add_primary_key_rewrites_existing_rows() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE apk (id BIGINT, name TEXT)", &[])
+        .unwrap();
+    session
+        .execute("CREATE INDEX apk_name ON apk (name)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO apk VALUES (1, 'one'), (2, 'two')", &[])
+        .unwrap();
+    session
+        .execute("ALTER TABLE apk ADD PRIMARY KEY (id)", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT id FROM apk WHERE id = 2"), "2");
+    assert_eq!(
+        text(&mut session, "SELECT id FROM apk WHERE name = 'two'"),
+        "2"
+    );
+    session
+        .execute("UPDATE apk SET name = 'TWO' WHERE id = 2", &[])
+        .unwrap();
+    assert_eq!(
+        text(&mut session, "SELECT name FROM apk WHERE id = 2"),
+        "TWO"
+    );
+    let error = session
+        .execute("INSERT INTO apk VALUES (2, 'dup')", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23505");
+    let error = session
+        .execute("INSERT INTO apk VALUES (NULL, 'null')", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23502");
+}
+
+#[test]
+fn add_primary_key_rejects_duplicates_and_nulls() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE dup (id BIGINT)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO dup VALUES (1), (1)", &[])
+        .unwrap();
+    let error = session
+        .execute("ALTER TABLE dup ADD PRIMARY KEY (id)", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23505");
+    assert_eq!(text(&mut session, "SELECT count(*) FROM dup"), "2");
+
+    session
+        .execute("CREATE TABLE nulls (id BIGINT)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO nulls VALUES (NULL)", &[])
+        .unwrap();
+    let error = session
+        .execute("ALTER TABLE nulls ADD PRIMARY KEY (id)", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23502");
+}
+
+#[test]
+fn add_drop_column_if_exists_and_rename_constraint() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY)", &[])
+        .unwrap();
+    session
+        .execute("ALTER TABLE t ADD COLUMN IF NOT EXISTS note TEXT", &[])
+        .unwrap();
+    session
+        .execute("ALTER TABLE t ADD COLUMN IF NOT EXISTS note TEXT", &[])
+        .unwrap();
+    session
+        .execute("ALTER TABLE t DROP COLUMN IF EXISTS missing", &[])
+        .unwrap();
+    session
+        .execute("ALTER TABLE t ADD COLUMN email TEXT", &[])
+        .unwrap();
+    session
+        .execute(
+            "ALTER TABLE t ADD CONSTRAINT t_email_key UNIQUE (email)",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute(
+            "ALTER TABLE t RENAME CONSTRAINT t_email_key TO t_email_unique",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("ALTER TABLE t VALIDATE CONSTRAINT t_email_unique", &[])
+        .unwrap();
+    let error = session
+        .execute(
+            "ALTER TABLE t RENAME CONSTRAINT t_email_unique TO t_email_key",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT count(*) FROM pg_constraint WHERE conname = 't_email_key'"
+        ),
+        "1"
+    );
+    let _ = error;
+}
+
+#[test]
+fn drop_primary_key_rekeys_rows() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)", &[])
+        .unwrap();
+    session
+        .execute("CREATE INDEX t_name ON t (name)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1, 'one'), (2, 'two')", &[])
+        .unwrap();
+    session
+        .execute("ALTER TABLE t DROP CONSTRAINT t_pkey", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT count(*) FROM t"), "2");
+    assert_eq!(
+        text(&mut session, "SELECT id FROM t WHERE name = 'two'"),
+        "2"
+    );
+    session
+        .execute("INSERT INTO t VALUES (1, 'duplicate id now allowed')", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT count(*) FROM t"), "3");
+    assert_eq!(
+        text(&mut session, "SELECT count(*) FROM t WHERE name = 'two'"),
+        "1"
+    );
+}
+
+#[test]
+fn drop_primary_key_checks_inbound_foreign_keys() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE p (id BIGINT PRIMARY KEY)", &[])
+        .unwrap();
+    session
+        .execute(
+            "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p(id))",
+            &[],
+        )
+        .unwrap();
+    let error = session
+        .execute("ALTER TABLE p DROP CONSTRAINT p_pkey", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "2BP01");
+    session
+        .execute("ALTER TABLE p DROP CONSTRAINT p_pkey CASCADE", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO p VALUES (1), (1)", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT count(*) FROM p"), "2");
+}
+
+#[test]
+fn alter_column_type_with_using() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)", &[])
+        .unwrap();
+    session.execute("CREATE INDEX t_v ON t (v)", &[]).unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1, '1'), (2, '2')", &[])
+        .unwrap();
+    session
+        .execute(
+            "ALTER TABLE t ALTER COLUMN v TYPE BIGINT USING v::BIGINT",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT sum(v) FROM t"), "3");
+    assert_eq!(text(&mut session, "SELECT id FROM t WHERE v = 2"), "2");
+    session.execute("INSERT INTO t VALUES (3, 3)", &[]).unwrap();
+    assert_eq!(text(&mut session, "SELECT count(*) FROM t"), "3");
+}
+
+#[test]
+fn create_table_like_options_are_explicit() {
+    let mut session = session();
+    session
+        .execute(
+            "CREATE TABLE source (id BIGINT NOT NULL, note TEXT DEFAULT 'x')",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("CREATE TABLE copy (LIKE source)", &[])
+        .unwrap();
+    assert_eq!(
+        text(&mut session, "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'copy' AND column_name = 'id'"),
+        "NO"
+    );
+    let error = session
+        .execute("CREATE TABLE copy2 (LIKE source INCLUDING DEFAULTS)", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "0A000");
+}

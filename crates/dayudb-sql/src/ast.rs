@@ -523,10 +523,18 @@ pub enum AlterTableAction {
         old: String,
         new: String,
     },
-    AddColumn(ColumnDef),
+    AddColumn {
+        def: ColumnDef,
+        if_not_exists: bool,
+    },
     DropColumn {
         name: String,
         cascade: bool,
+        if_exists: bool,
+    },
+    RenameConstraint {
+        old: String,
+        new: String,
     },
     SetDefault {
         column: String,
@@ -547,6 +555,7 @@ pub enum AlterTableAction {
     AlterColumnType {
         column: String,
         target: CastType,
+        using: Option<String>,
     },
     /// `ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON`：接受为空操作。
     Noop(String),

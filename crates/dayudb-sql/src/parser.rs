@@ -1060,8 +1060,13 @@ impl Parser<'_> {
         loop {
             if self.eat_word("like") {
                 like.push(self.object_name()?);
-                while self.eat_word("including") || self.eat_word("excluding") {
-                    let _ = self.ident()?;
+                if self.eat_word("including") || self.eat_word("excluding") {
+                    let option = self.ident()?;
+                    return Err(Error::at(
+                        "0A000",
+                        format!("CREATE TABLE ... LIKE {option} is not supported"),
+                        self.pos(),
+                    ));
                 }
                 if !self.eat_symbol(",") {
                     break;
@@ -2101,6 +2106,14 @@ impl Parser<'_> {
             if self.eat_word("to") {
                 return Ok(AlterTableAction::RenameTable(self.ident()?));
             }
+            if self.eat_word("constraint") {
+                let old = self.ident()?;
+                self.expect_word("to")?;
+                return Ok(AlterTableAction::RenameConstraint {
+                    old,
+                    new: self.ident()?,
+                });
+            }
             self.eat_word("column");
             let old = self.ident()?;
             self.expect_word("to")?;
@@ -2150,7 +2163,11 @@ impl Parser<'_> {
                 ));
             }
             self.eat_word("column");
-            return Ok(AlterTableAction::AddColumn(self.parse_column_def()?));
+            let if_not_exists = self.parse_if_not_exists()?;
+            return Ok(AlterTableAction::AddColumn {
+                def: self.parse_column_def()?,
+                if_not_exists,
+            });
         }
         if self.eat_word("drop") {
             if self.eat_word("constraint") {
@@ -2164,9 +2181,21 @@ impl Parser<'_> {
                 });
             }
             self.eat_word("column");
+            let if_exists = self.parse_if_exists()?;
             let name = self.object_name()?;
             let cascade = self.parse_drop_behavior();
-            return Ok(AlterTableAction::DropColumn { name, cascade });
+            return Ok(AlterTableAction::DropColumn {
+                name,
+                cascade,
+                if_exists,
+            });
+        }
+        if self.eat_word("validate") {
+            self.expect_word("constraint")?;
+            let _ = self.ident()?;
+            return Ok(AlterTableAction::Noop(
+                "ALTER TABLE VALIDATE CONSTRAINT".into(),
+            ));
         }
         if self.eat_word("enable") {
             self.expect_word("row")?;
@@ -2246,27 +2275,31 @@ impl Parser<'_> {
             let column = self.ident()?;
             if self.eat_word("type") {
                 let target = self.cast_type()?;
-                if self.eat_word("using") {
-                    return Err(Error::at(
-                        "0A000",
-                        "ALTER COLUMN ... TYPE ... USING is not supported",
-                        self.pos(),
-                    ));
-                }
-                return Ok(AlterTableAction::AlterColumnType { column, target });
+                let using = if self.eat_word("using") {
+                    Some(self.parse_expression_text()?)
+                } else {
+                    None
+                };
+                return Ok(AlterTableAction::AlterColumnType {
+                    column,
+                    target,
+                    using,
+                });
             }
             if self.eat_word("set") {
                 if self.eat_word("data") {
                     self.expect_word("type")?;
                     let target = self.cast_type()?;
-                    if self.eat_word("using") {
-                        return Err(Error::at(
-                            "0A000",
-                            "ALTER COLUMN ... TYPE ... USING is not supported",
-                            self.pos(),
-                        ));
-                    }
-                    return Ok(AlterTableAction::AlterColumnType { column, target });
+                    let using = if self.eat_word("using") {
+                        Some(self.parse_expression_text()?)
+                    } else {
+                        None
+                    };
+                    return Ok(AlterTableAction::AlterColumnType {
+                        column,
+                        target,
+                        using,
+                    });
                 }
                 if self.eat_word("default") {
                     let default = self.parse_expression_text()?;

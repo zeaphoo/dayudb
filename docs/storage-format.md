@@ -240,6 +240,14 @@ Schema 元数据存放在 `!cat/sc/<name>`（name、owner）；`public`/`main` �
 搬移是 O(rows)；失败时事务回滚。视图 SQL、列默认值、CHECK 表达式中的 schema
 限定名用 token 级重写，避免误改字符串/注释。
 
+### 主键变更的行键
+
+`ALTER TABLE ... ADD PRIMARY KEY` 会把无主键表的 rowid 行键改写为编码后的主键，
+删除 `!cat/rid/<table>`，并重建全部索引数据。
+`DROP CONSTRAINT <pkey>` 反向重分配 rowid：逐行生成新行键、写回
+`!cat/rid/<table>`，再重建索引。两者都在单事务内完成；旧行键先删除再写入，
+避免新旧键空间重叠时覆盖。
+
 ## 注释
 
 对象注释存放在 `!cat/cmt/<kind>:<name>`（UTF-8 文本），`kind` 为 `role`/`table`/`column` 等；

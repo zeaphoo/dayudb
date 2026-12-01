@@ -82,7 +82,7 @@ fn type_change_enforces_new_declaration() {
 }
 
 #[test]
-fn primary_key_and_using_are_rejected() {
+fn primary_key_rejected_but_using_supported() {
     let (_dir, database) = open();
     let mut session = database.connect();
     session
@@ -92,11 +92,18 @@ fn primary_key_and_using_are_rejected() {
         .execute("ALTER TABLE t ALTER COLUMN id TYPE TEXT", &[])
         .unwrap_err();
     assert_eq!(error.sqlstate(), "0A000");
-    let error = session
+    session
         .execute(
             "ALTER TABLE t ALTER COLUMN v TYPE VARCHAR(10) USING v::VARCHAR(10)",
             &[],
         )
-        .unwrap_err();
-    assert_eq!(error.sqlstate(), "0A000");
+        .unwrap();
+    assert_eq!(
+        value(
+            &mut session,
+            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute \
+             WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't') AND attname = 'v'"
+        ),
+        "character varying(10)"
+    );
 }
