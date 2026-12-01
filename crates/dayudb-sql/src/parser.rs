@@ -1262,6 +1262,21 @@ impl Parser<'_> {
                     TokenKind::String(value) => body = Some(value),
                     _ => return Err(Error::at("42601", "expected a function body", pos)),
                 }
+            } else if self.eat_word("return") {
+                // SQL 标准写法：`RETURN expression`，等价于 `AS 'SELECT expression'`。
+                let expression = self.parse_expression_text()?;
+                body = Some(format!("SELECT {expression}"));
+            } else if self.eat_word("parallel") {
+                // PARALLEL { SAFE | UNSAFE | RESTRICTED }：接受但不并行执行。
+                let _ = self.ident()?;
+            } else if self.eat_word("leakproof") {
+                // LEAKPROOF：无执行语义。
+            } else if self.eat_word("not") {
+                self.expect_word("leakproof")?;
+            } else if self.eat_word("cost") || self.eat_word("rows") {
+                let _ = self.next();
+            } else if self.eat_word("window") {
+                // WINDOW：无执行语义。
             } else if self.eat_word("immutable")
                 || self.eat_word("stable")
                 || self.eat_word("volatile")

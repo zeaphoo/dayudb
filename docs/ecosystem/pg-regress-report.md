@@ -141,3 +141,11 @@ scripts/pg-report test_setup boolean # 子集
 无主键表、`CREATE TABLE AS SELECT`、文本→数值字面量、`varchar(n)` 尾随空格、
 `COPY` 文件、TABLESPACE/GRANT/TEMP 空操作均已通过；`test_setup` 不再是
 “无主键表”级联失败，而是逐条特性差异。
+
+## 批 5：无主键分区表与函数 RETURN
+
+- 无主键 `PARTITION BY` 已支持；`test_setup` 的分区建表不再因主键缺失失败。
+- 父表 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 已覆盖子表；子表各自维护 rowid。
+- SQL 标准 `CREATE FUNCTION ... RETURN expression` 与 `PARALLEL SAFE`/`LEAKPROOF` 已接受。
+- `test_setup` 现在只剩一个差异：`fipshash(bytea)` 与 `fipshash(text)` 重载，
+  dayudb 不支持函数重载，第二条返回 `42723`（显式不支持，不静默覆盖）。

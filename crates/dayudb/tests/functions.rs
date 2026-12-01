@@ -141,3 +141,17 @@ fn functions_work_in_where_and_order_by() {
         .unwrap();
     assert_eq!(rows.rows[2][0], Value::Text("?".into()));
 }
+
+#[test]
+fn sql_standard_return_function_body() {
+    let mut session = session();
+    session
+        .execute(
+            "CREATE FUNCTION add1(n BIGINT) RETURNS BIGINT
+             LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE LEAKPROOF
+             RETURN n + 1",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT add1(41)"), "42");
+}

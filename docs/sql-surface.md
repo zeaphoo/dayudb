@@ -61,7 +61,7 @@
 | 对象 | `CREATE/DROP VIEW` | ✅ | |
 | | `CREATE/DROP MATERIALIZED VIEW`、`REFRESH` | ✅ | 非并发 `REFRESH` |
 | | `CREATE/DROP SEQUENCE`、`nextval`/`currval`/`setval` | ✅ | |
-| | `CREATE [OR REPLACE] FUNCTION`（`sql`/`plpgsql` 子集） | ✅ | 无 `DECLARE`/循环/异常/`RAISE` |
+| | `CREATE [OR REPLACE] FUNCTION`（`sql`/`plpgsql` 子集） | ✅ | 支持 `AS '...'` 与 `RETURN expression`；接受 `PARALLEL`/`LEAKPROOF`/`COST`/`ROWS`/`WINDOW`；无 `DECLARE`/循环/异常/`RAISE`；无重载 |
 | | `CREATE/DROP TRIGGER` | ✅ | 仅 `FOR EACH ROW`；BEFORE 不能改写行 |
 | | `CREATE TYPE ... AS ENUM` / `CREATE DOMAIN` | ◐ | 存储为 `TEXT`；无 `ALTER TYPE/DOMAIN` |
 | | `CREATE/DROP POLICY` | ✅ | 无 `ALTER POLICY` |

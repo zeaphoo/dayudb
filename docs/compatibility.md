@@ -322,6 +322,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | `TRUNCATE ... RESTART IDENTITY`、`SET TRANSACTION READ ONLY`、`CREATE TABLE ... INHERITS` | 报错（`42601`/`0A000`） |
 | `INT[]` 列类型 | 报错（`0A000`）；表达式下标/字段访问保留解析（psql `\d` 依赖） |
 | `DROP FUNCTION f(types)` 的签名列表 | 接受（无函数重载，名字唯一） |
+| 函数体 | `AS '...'` 与 SQL 标准 `RETURN expression` 都支持；`PARALLEL`/`LEAKPROOF` 等选项被接受但无执行语义 |
+| 函数重载 | 不支持；同名函数返回 `42723`，不会静默覆盖 |
 
 维护规则：新增语法选项时，实现或报错 → 加矩阵测试 → 更新本表；解析器里被丢弃的
 `eat_word` 会被 `scripts/check-silent` 拦截（`// silent-ok:` 可豁免）。
