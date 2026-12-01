@@ -660,6 +660,9 @@ impl Session {
         statement: ast::Statement,
         params: &[Value],
     ) -> Result<QueryResult> {
+        let mut settings = self.settings.clone();
+        settings.extend(self.local.clone());
+        self.ctx.set_settings(settings);
         if self.aborted
             && !matches!(
                 statement,

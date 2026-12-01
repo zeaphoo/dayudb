@@ -235,7 +235,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `format(...)` 等标量函数参数中（如 `format(string_agg('%s', ','), VARIADIC array_agg(v))`）。
 `LIMIT ALL`、`OFFSET ... LIMIT ...` 顺序、`FETCH FIRST n ROWS ONLY` 已支持；
 `FETCH FIRST ... WITH TIES` 明确 `0A000`；`LIMIT (expression)` 仍未支持。
-`right(text, n)` 的负数语义与 PG 一致（`right('abcdef', -2)` → `cdef`）。
+`split_part`、`initcap`、`translate`、`regexp_replace`、`regexp_matches`（SRF）已支持；
+`regexp_matches` 支持 `g`/`i` 标志。`right(text, n)` 的负数语义与 PG 一致（`right('abcdef', -2)` → `cdef`）。
 求值期错误可携带字节位置（服务端转为 `LINE/caret`）；`length(42)`/`3 || 4.0`
 使用 PG 风格的 `42883` 消息与 HINT。带类型前缀的字面量（`bool 'test'`）错误位置
 指向字符串字面量；显式 CAST 的输出列名使用声明类型（`0::boolean` → 列名 `bool`）。
@@ -246,7 +247,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `num_nulls`/`num_nonnulls`、`pg_size_bytes`、`pg_size_pretty` 已支持；大小函数按 PG 的
 10×1024 单位边界与半数舍入输出，非法单位带 DETAIL/HINT，超出 `bigint` 返回 `22003`；
 `pg_get_viewdef`、`pg_index_has_property`、`pg_index_column_has_property` 可按名字/oid
-反查视图 SQL 与索引属性；`pg_input_error_info(text, type)` 作为表函数返回 `message/detail/hint/sql_error_code`，
+反查视图 SQL 与索引属性；`current_setting` 读取会话参数快照，`has_*_privilege` 覆盖表权限
+（schema/database/function 为近似判定）`pg_input_error_info(text, type)` 作为表函数返回 `message/detail/hint/sql_error_code`，
 输入合法时返回 0 行。
 超出 `i64` 的整数字面量按 `NUMERIC` 解析，`'-9223372036854775808'::bigint` 可正常转换。
 布尔文本输入接受 `true/t/tr/tru`、`false/f/fa/fal/fals`、`yes/y/ye`、`no/n`、`on`、

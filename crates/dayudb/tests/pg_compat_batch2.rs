@@ -835,3 +835,87 @@ fn catalog_introspection_minimal() {
         "t"
     );
 }
+
+#[test]
+fn current_setting_and_table_privileges() {
+    let mut session = session();
+    assert_eq!(
+        text(&mut session, "SELECT current_setting('server_version')"),
+        "16.0"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT current_setting('no_such_setting', true) IS NULL"
+        ),
+        "t"
+    );
+    assert_eq!(
+        session
+            .query("SELECT current_setting('no_such_setting')", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "42704"
+    );
+    session
+        .execute("CREATE TABLE priv_t (id BIGINT)", &[])
+        .unwrap();
+    session.execute("CREATE ROLE priv_role", &[]).unwrap();
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT has_table_privilege('priv_role', 'priv_t', 'SELECT')"
+        ),
+        "f"
+    );
+    session
+        .execute("GRANT SELECT ON priv_t TO priv_role", &[])
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT has_table_privilege('priv_role', 'priv_t', 'SELECT')"
+        ),
+        "t"
+    );
+}
+
+#[test]
+fn regex_and_string_helpers() {
+    let mut session = session();
+    assert_eq!(
+        text(&mut session, "SELECT split_part('a,b,c', ',', 2)"),
+        "b"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT initcap('hello world')"),
+        "Hello World"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT translate('12345', '143', 'ax')"),
+        "a2x5"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT regexp_replace('foobarbaz', 'b..', 'X')"
+        ),
+        "fooXbaz"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT regexp_replace('foobarbaz', 'b..', 'X', 'g')"
+        ),
+        "fooXX"
+    );
+    let result = session
+        .query("SELECT regexp_matches('foobarbequebaz', '(foo)(bar)')", &[])
+        .unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0][0].format(), "{foo,bar}");
+    let result = session
+        .query("SELECT regexp_matches('foobarbequebaz', 'b..', 'g')", &[])
+        .unwrap();
+    assert_eq!(result.rows.len(), 3);
+}

@@ -1736,3 +1736,39 @@ MUST 按零个参数处理。`VARIADIC` 参数不是数组时 MUST 返回 `42804
 
 - **WHEN** 对默认升序索引执行 `pg_index_column_has_property('i',1,'asc')`
 - **THEN** 返回 true；`desc` 返回 false
+
+### Requirement: current_setting 与权限反查
+
+`current_setting(name[, missing_ok])` MUST 返回当前会话参数；未知参数在
+`missing_ok=true` 时返回 NULL，否则 `42704`。
+`has_table_privilege([role,] table, privilege)` MUST 按超级用户/owner/grant 判定。
+`has_schema_privilege`/`has_database_privilege`/`has_function_privilege` MUST 可调用
+（当前为近似判定）。
+
+#### Scenario: current_setting
+
+- **WHEN** 执行 `current_setting('server_version')` 与 `current_setting('x', true)`
+- **THEN** 返回 `16.0` 与 NULL
+
+#### Scenario: 表权限
+
+- **WHEN** 角色无 SELECT 时 `has_table_privilege` 返回 false，`GRANT SELECT` 后返回 true
+- **THEN** 与权限表一致
+
+### Requirement: 字符串与正则函数
+
+`split_part(text, delim, n)` MUST 按 1-based（负数从末尾）返回分段，n=0 `22023`。
+`initcap` MUST 按单词首字母大写；`translate` MUST 按字符映射/删除。
+`regexp_replace` MUST 支持替换与 `g`/`i` 标志。
+`regexp_matches` MUST 作为 SRF 返回匹配数组，`g` 返回全部匹配。
+
+#### Scenario: split_part/initcap
+
+- **WHEN** 执行 `split_part('a,b,c', ',', 2)` 与 `initcap('hello world')`
+- **THEN** 返回 `b` 与 `Hello World`
+
+#### Scenario: regexp
+
+- **WHEN** 执行 `regexp_replace('foobarbaz','b..','X')` 与
+  `regexp_matches('foobarbequebaz','(foo)(bar)')`
+- **THEN** 返回 `fooXbaz` 与 `{foo,bar}`

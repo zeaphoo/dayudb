@@ -94,6 +94,8 @@ pub struct ExecContext {
     active_ctes: Vec<String>,
     /// 查询/函数递归深度；防止无限递归把进程栈打爆。
     query_depth: usize,
+    /// 当前会话参数快照，供 `current_setting` 读取。
+    pub(crate) settings: HashMap<String, String>,
 }
 
 impl ExecContext {
@@ -109,6 +111,7 @@ impl ExecContext {
             ctes: Vec::new(),
             active_ctes: Vec::new(),
             query_depth: 0,
+            settings: HashMap::new(),
         }
     }
 
@@ -119,6 +122,10 @@ impl ExecContext {
 
     pub fn set_user(&mut self, user: impl Into<String>) {
         self.user = user.into();
+    }
+
+    pub(crate) fn set_settings(&mut self, settings: HashMap<String, String>) {
+        self.settings = settings;
     }
 
     /// 内置 `dayudb` 与 `CREATE ROLE ... SUPERUSER` 创建的角色都是超级用户。
@@ -1254,7 +1261,7 @@ fn srf_name(expr: &Expr) -> Option<&str> {
         Expr::Func { name, .. }
             if matches!(
                 name.as_str(),
-                "unnest" | "generate_subscripts" | "generate_series"
+                "unnest" | "generate_subscripts" | "generate_series" | "regexp_matches"
             ) =>
         {
             Some(name)
@@ -1368,6 +1375,77 @@ fn eval_srf(
             parse_array_items(&value)
         }
         "generate_series" => eval_generate_series_values(args, env, ctx, params),
+        "regexp_matches" => {
+            let text = match scalar_arg(args, 0, env, ctx, params, name)? {
+                Value::Text(text) => text,
+                Value::Null => return Ok(Vec::new()),
+                other => {
+                    return Err(Error::sql(
+                        "42804",
+                        format!(
+                            "regexp_matches source must be text, got {}",
+                            other.type_name()
+                        ),
+                    ))
+                }
+            };
+            let pattern = match scalar_arg(args, 1, env, ctx, params, name)? {
+                Value::Text(text) => text,
+                Value::Null => return Ok(Vec::new()),
+                other => {
+                    return Err(Error::sql(
+                        "42804",
+                        format!(
+                            "regexp_matches pattern must be text, got {}",
+                            other.type_name()
+                        ),
+                    ))
+                }
+            };
+            let flags = match args.get(2) {
+                Some(_) => match scalar_arg(args, 2, env, ctx, params, name)? {
+                    Value::Text(text) => text,
+                    Value::Null => return Ok(Vec::new()),
+                    other => {
+                        return Err(Error::sql(
+                            "42804",
+                            format!(
+                                "regexp_matches flags must be text, got {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                },
+                None => String::new(),
+            };
+            let mut builder = regex::RegexBuilder::new(&pattern);
+            builder.case_insensitive(flags.contains('i'));
+            let regex = builder.build().map_err(|error| {
+                Error::sql("2201B", format!("invalid regular expression: {error}"))
+            })?;
+            let global = flags.contains('g');
+            let mut rows = Vec::new();
+            for captures in regex.captures_iter(&text) {
+                let mut groups = Vec::new();
+                for index in 1..captures.len() {
+                    groups.push(
+                        captures
+                            .get(index)
+                            .map_or(Value::Null, |m| Value::Text(m.as_str().into())),
+                    );
+                }
+                if groups.is_empty() {
+                    groups.push(Value::Text(
+                        captures.get(0).map_or("", |m| m.as_str()).into(),
+                    ));
+                }
+                rows.push(Value::Text(array_literal(&groups)));
+                if !global {
+                    break;
+                }
+            }
+            Ok(rows)
+        }
         "generate_subscripts" => {
             let value = scalar_arg(args, 0, env, ctx, params, name)?;
             let dimension = match args.get(1) {
@@ -2409,6 +2487,116 @@ fn eval_scalar_function(
             }
             Value::Text(format_sql(&pattern, &values)?)
         }
+        "split_part" => {
+            let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            let Some(delimiter) = text_of(&scalar_arg(args, 1, env, ctx, params, name)?, name)?
+            else {
+                return Ok(Some(Value::Null));
+            };
+            let index = match scalar_arg(args, 2, env, ctx, params, name)? {
+                Value::BigInt(value) => value,
+                Value::Null => return Ok(Some(Value::Null)),
+                other => {
+                    return Err(Error::sql(
+                        "42804",
+                        format!(
+                            "split_part index must be an integer, got {}",
+                            other.type_name()
+                        ),
+                    ))
+                }
+            };
+            if index == 0 {
+                return Err(Error::sql("22023", "field position must not be zero"));
+            }
+            let parts: Vec<&str> = text.split(&delimiter).collect();
+            let result = if index > 0 {
+                parts.get(index as usize - 1)
+            } else {
+                parts
+                    .len()
+                    .checked_sub((-index) as usize)
+                    .and_then(|i| parts.get(i))
+            };
+            Value::Text(result.unwrap_or(&"").to_string())
+        }
+        "initcap" => {
+            let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            let mut output = String::new();
+            let mut start = true;
+            for ch in text.chars() {
+                if ch.is_alphanumeric() {
+                    if start {
+                        output.extend(ch.to_uppercase());
+                    } else {
+                        output.extend(ch.to_lowercase());
+                    }
+                    start = false;
+                } else {
+                    output.push(ch);
+                    start = true;
+                }
+            }
+            Value::Text(output)
+        }
+        "translate" => {
+            let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            let Some(from) = text_of(&scalar_arg(args, 1, env, ctx, params, name)?, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            let Some(to) = text_of(&scalar_arg(args, 2, env, ctx, params, name)?, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            let from: Vec<char> = from.chars().collect();
+            let to: Vec<char> = to.chars().collect();
+            let mut output = String::new();
+            for ch in text.chars() {
+                if let Some(index) = from.iter().position(|item| *item == ch) {
+                    if let Some(replacement) = to.get(index) {
+                        output.push(*replacement);
+                    }
+                } else {
+                    output.push(ch);
+                }
+            }
+            Value::Text(output)
+        }
+        "regexp_replace" => {
+            let Some(text) = text_of(&scalar_arg(args, 0, env, ctx, params, name)?, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            let Some(pattern) = text_of(&scalar_arg(args, 1, env, ctx, params, name)?, name)?
+            else {
+                return Ok(Some(Value::Null));
+            };
+            let Some(replacement) = text_of(&scalar_arg(args, 2, env, ctx, params, name)?, name)?
+            else {
+                return Ok(Some(Value::Null));
+            };
+            let flags = match args.get(3) {
+                Some(_) => text_of(&scalar_arg(args, 3, env, ctx, params, name)?, name)?
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            let mut builder = regex::RegexBuilder::new(&pattern);
+            builder.case_insensitive(flags.contains('i'));
+            let regex = builder.build().map_err(|error| {
+                Error::sql("2201B", format!("invalid regular expression: {error}"))
+            })?;
+            let replacement = regex_replacement(&replacement);
+            let result = if flags.contains('g') {
+                regex.replace_all(&text, replacement.as_str())
+            } else {
+                regex.replace(&text, replacement.as_str())
+            };
+            Value::Text(result.into_owned())
+        }
         "to_char" => {
             let value = scalar_arg(args, 0, env, ctx, params, name)?;
             if value.is_null() {
@@ -2889,6 +3077,82 @@ fn eval_function(
         },
         "current_user" | "session_user" | "user" | "current_role" => {
             Ok(Value::Text(ctx.user().to_string()))
+        }
+        "current_setting" => {
+            let Some(first) = args.first() else {
+                return Ok(Value::Null);
+            };
+            let value = eval(first, env, ctx, params)?;
+            let Value::Text(setting) = value else {
+                return Ok(Value::Null);
+            };
+            let missing_ok = match args.get(1) {
+                Some(expr) => eval(expr, env, ctx, params)?.truth() == Some(true),
+                None => false,
+            };
+            match ctx.settings.get(&setting.to_ascii_lowercase()) {
+                Some(value) => Ok(Value::Text(value.clone())),
+                None if missing_ok => Ok(Value::Null),
+                None => Err(Error::sql(
+                    "42704",
+                    format!("unrecognized configuration parameter \"{setting}\""),
+                )),
+            }
+        }
+        "has_table_privilege"
+        | "has_schema_privilege"
+        | "has_database_privilege"
+        | "has_function_privilege" => {
+            let mut values = Vec::new();
+            for arg in args {
+                values.push(eval(arg, env, ctx, params)?);
+            }
+            let (role, privilege) = if values.len() >= 3 {
+                let Value::Text(role) = &values[0] else {
+                    return Ok(Value::Null);
+                };
+                let Value::Text(privilege) = &values[2] else {
+                    return Ok(Value::Null);
+                };
+                (role.clone(), privilege.clone())
+            } else if values.len() == 2 {
+                let Value::Text(privilege) = &values[1] else {
+                    return Ok(Value::Null);
+                };
+                (ctx.user().to_string(), privilege.clone())
+            } else {
+                return Ok(Value::Null);
+            };
+            let read = ctx.engine.begin_read()?;
+            let is_superuser = role == catalog::BOOTSTRAP_USER
+                || catalog::get_role(&*read, &role)?.is_some_and(|role| role.superuser);
+            if is_superuser {
+                return Ok(Value::Boolean(true));
+            }
+            if name == "has_table_privilege" {
+                let Some(Value::Text(table)) = values.get(if values.len() >= 3 { 1 } else { 0 })
+                else {
+                    return Ok(Value::Null);
+                };
+                let Some(table) = catalog::get_table(&*read, table)? else {
+                    return Ok(Value::Null);
+                };
+                if table.owner == role {
+                    return Ok(Value::Boolean(true));
+                }
+                let privilege = if privilege.eq_ignore_ascii_case("all") {
+                    Some(Privilege::Select)
+                } else {
+                    Privilege::parse(&privilege)
+                };
+                let Some(privilege) = privilege else {
+                    return Ok(Value::Null);
+                };
+                let allowed = catalog::get_grant(&*read, &table.name, &role)?
+                    .is_some_and(|grant| grant.grants(privilege));
+                return Ok(Value::Boolean(allowed));
+            }
+            Ok(Value::Boolean(role == ctx.user()))
         }
         "shobj_description" | "obj_description" | "col_description" => {
             let Some(first) = args.first() else {
@@ -3792,6 +4056,23 @@ fn format_size_pretty(value: &Value) -> Result<String> {
     }
 }
 
+fn regex_replacement(replacement: &str) -> String {
+    let mut output = String::new();
+    let chars: Vec<char> = replacement.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\\' && index + 1 < chars.len() && chars[index + 1].is_ascii_digit() {
+            output.push('$');
+            output.push(chars[index + 1]);
+            index += 2;
+        } else {
+            output.push(chars[index]);
+            index += 1;
+        }
+    }
+    output
+}
+
 fn quote_sql_literal(text: &str) -> String {
     let escaped = text.replace('\'', "''").replace('\\', "\\\\");
     if text.contains('\\') {
@@ -4512,6 +4793,7 @@ fn static_type(
             | "pg_partition_ancestors"
             | "pg_get_statisticsobjdef_columns"
             | "pg_get_viewdef"
+            | "current_setting"
             | "shobj_description"
             | "obj_description"
             | "col_description" => Ok(ColumnType::Text),
@@ -4520,6 +4802,10 @@ fn static_type(
             | "pg_function_is_visible"
             | "pg_index_column_has_property"
             | "pg_index_has_property"
+            | "has_table_privilege"
+            | "has_schema_privilege"
+            | "has_database_privilege"
+            | "has_function_privilege"
             | "booleq"
             | "boolne" => Ok(ColumnType::Boolean),
             "jsonb_typeof" | "jsonb_extract_path_text" | "jsonb_pretty" | "jsonb_strip_nulls" => {
@@ -4578,7 +4864,8 @@ fn static_type(
             "pg_size_pretty" => Ok(ColumnType::Text),
             "upper" | "lower" | "substr" | "substring" | "replace" | "trim" | "btrim" | "ltrim"
             | "rtrim" | "concat" | "concat_ws" | "quote_literal" | "format" | "left" | "right"
-            | "repeat" | "reverse" | "lpad" | "rpad" => Ok(ColumnType::Text),
+            | "repeat" | "reverse" | "lpad" | "rpad" | "split_part" | "initcap" | "translate"
+            | "regexp_replace" => Ok(ColumnType::Text),
             "to_date" => Ok(ColumnType::Date),
             "to_char" => Ok(ColumnType::Text),
             "sqrt" | "power" => Ok(ColumnType::Double),

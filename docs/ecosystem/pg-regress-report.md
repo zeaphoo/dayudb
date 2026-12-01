@@ -303,3 +303,9 @@ scripts/pg-report test_setup boolean # 子集
 - `pg_get_viewdef`、`pg_index_has_property`、`pg_index_column_has_property` 已实现。
 - `current_setting`/`has_*_privilege` 仍需会话设置/权限上下文，留 A3.2。
 - 兼容性收敛计划见 `docs/ecosystem/pg-compat-gaps.md`。
+
+## 批 26：A3.2 + A5
+
+- `current_setting`、`has_table_privilege`，以及 `has_schema/database/function_privilege` 近似实现。
+- `split_part`/`initcap`/`translate`/`regexp_replace`/`regexp_matches` 已实现。
+- `strings` 的 `regexp_matches` 缺失已消除，剩余主要是 `&` 位运算与规则差异。
