@@ -250,3 +250,9 @@ scripts/pg-report test_setup boolean # 子集
 - `current_user`/`current_schema`/`current_database` 等支持无括号写法。
 - `shobj_description`/`obj_description`/`col_description` 返回 NULL。
 - `create_role` 剩余 `GRANT CREATE ON DATABASE`、`CREATE DATABASE`、`COMMENT ON` 等明确缺口。
+
+## 批 18：GROUP 别名
+
+- `CREATE/DROP GROUP` 映射为无 LOGIN 的 ROLE；`GRANT/REVOKE ... GROUP` 可用。
+- 含 `test_setup` 的批量复测：`select_views` 仍卡在视图依赖/几何类型；
+  `guc` 卡在 GUC 白名单；`dependency` 仍缺 `DROP OWNED`/`REASSIGN OWNED`/`MAINTAIN`。

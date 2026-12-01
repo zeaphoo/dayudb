@@ -580,3 +580,19 @@ fn keyword_functions_and_description_helpers() {
         "t"
     );
 }
+
+#[test]
+fn create_group_aliases_role() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE group_t (id BIGINT)", &[])
+        .unwrap();
+    session.execute("CREATE GROUP regress_group", &[]).unwrap();
+    session
+        .execute("GRANT SELECT ON group_t TO GROUP regress_group", &[])
+        .unwrap();
+    session
+        .execute("REVOKE SELECT ON group_t FROM GROUP regress_group", &[])
+        .unwrap();
+    session.execute("DROP GROUP regress_group", &[]).unwrap();
+}

@@ -772,6 +772,9 @@ impl Parser<'_> {
         if self.eat_word("role") {
             return self.parse_create_role(false);
         }
+        if self.eat_word("group") {
+            return self.parse_create_role(false);
+        }
         if self.eat_word("user") {
             return self.parse_create_role(true);
         }
@@ -1644,6 +1647,7 @@ impl Parser<'_> {
         self.expect_word("to")?;
         let mut grantees = Vec::new();
         loop {
+            self.eat_word("group");
             if self.eat_word("public") {
                 grantees.push("public".to_string());
             } else {
@@ -1685,6 +1689,7 @@ impl Parser<'_> {
         self.expect_word("from")?;
         let mut grantees = Vec::new();
         loop {
+            self.eat_word("group");
             if self.eat_word("public") {
                 grantees.push("public".to_string());
             } else {
@@ -2685,7 +2690,7 @@ impl Parser<'_> {
                 if_exists,
             });
         }
-        if self.eat_word("role") || self.eat_word("user") {
+        if self.eat_word("role") || self.eat_word("user") || self.eat_word("group") {
             let if_exists = self.parse_if_exists()?;
             return Ok(Statement::DropRole {
                 name: self.ident()?,

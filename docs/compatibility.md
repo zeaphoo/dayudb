@@ -269,6 +269,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
   只用于权限、`SET SESSION AUTHORIZATION` 与 RLS 判定。
 - `current_user`/`session_user`/`user`/`current_role`/`current_schema`/`current_database`
   可省略括号；`shobj_description`/`obj_description`/`col_description` 返回 NULL（无注释存储）。
+- `CREATE/DROP GROUP` 等价于 `CREATE ROLE`（无 LOGIN）；`GRANT ... TO GROUP`/`REVOKE ... FROM GROUP`
+  按角色处理。
 - `CREATE/ALTER ROLE` 持久化 `SUPERUSER`、`LOGIN`、`CREATEROLE`、`CREATEDB`；
   `SET SESSION AUTHORIZATION role|DEFAULT` 切换当前会话用户，未知角色返回 `42704`。
 - SCRAM 的凭据来自命令行，不落盘。
