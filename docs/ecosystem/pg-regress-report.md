@@ -336,3 +336,9 @@ scripts/pg-report test_setup boolean # 子集
 
 - 空表 `ADD PRIMARY KEY` 与 `SET SCHEMA` 已支持；非空表明确 `0A000`（需行键重写）。
 - `CREATE TABLE LIKE`、Schema/search_path、Catalog 反查、正则函数、EXPLAIN VERBOSE 已落地。
+
+## 批 32：DateStyle
+
+- `SET datestyle` 支持 ISO/Postgres/SQL/German 与 MDY/DMY/YMD，日期输出随会话切换。
+- 默认仍 ISO；时区固定 UTC。
+- `text` 的 `to_date` 差异在 pg-report harness 默认 DateStyle 下仍存在（expected 为 Postgres）。

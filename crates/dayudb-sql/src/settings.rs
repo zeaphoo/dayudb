@@ -235,19 +235,25 @@ fn normalize_datestyle(value: &str) -> Result<String> {
         .split(',')
         .map(|part| part.trim().to_ascii_uppercase());
     let style = parts.next().unwrap_or_default();
-    if style != "ISO" {
-        return Err(Error::sql(
-            "0A000",
-            format!("DateStyle \"{value}\" is not supported (ISO only)"),
-        ));
-    }
+    let style = match style.as_str() {
+        "ISO" => "ISO",
+        "POSTGRES" => "Postgres",
+        "SQL" => "SQL",
+        "GERMAN" => "German",
+        _ => {
+            return Err(Error::sql(
+                "0A000",
+                format!("DateStyle \"{value}\" is not supported"),
+            ))
+        }
+    };
     let order = parts.next().unwrap_or_default();
     let order = match order.as_str() {
         "" => "MDY",
         "MDY" | "DMY" | "YMD" => order.as_str(),
         _ => return Err(invalid_value("DateStyle", value)),
     };
-    Ok(format!("ISO, {order}"))
+    Ok(format!("{style}, {order}"))
 }
 
 fn normalize_search_path(value: &str) -> Result<String> {

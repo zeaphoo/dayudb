@@ -236,7 +236,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `CREATE TABLE ... (LIKE source)` 复制列定义（不含默认值/约束/索引）。
 `ALTER TABLE ... ADD PRIMARY KEY`/`SET SCHEMA` 目前仅支持空表；非空表明确 `0A000`。
 `to_timestamp` 支持数值秒与 `YYYYMMDD`/`YYYY-MM-DD[ HH24:MI:SS]`。
-`EXPLAIN (VERBOSE)` 接受并输出基础 `Output` 行（非完整 PG 计划）。
+`DateStyle` 支持 `ISO`/`Postgres`/`SQL`/`German`（MDY/DMY/YMD），日期输出随会话切换；
+时区仍固定 UTC。`EXPLAIN (VERBOSE)` 接受并输出基础 `Output` 行（非完整 PG 计划）。
 `LIMIT ALL`、`OFFSET ... LIMIT ...` 顺序、`FETCH FIRST n ROWS ONLY` 已支持；
 `FETCH FIRST ... WITH TIES` 明确 `0A000`；`LIMIT (expression)` 仍未支持。
 `split_part`、`initcap`、`translate`、`regexp_replace`、`regexp_matches`（SRF）已支持；

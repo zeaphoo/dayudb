@@ -1095,3 +1095,19 @@ fn add_primary_key_and_set_schema() {
         "1"
     );
 }
+
+#[test]
+fn datestyle_changes_date_output() {
+    let mut session = session();
+    assert_eq!(text(&mut session, "SELECT date '2010-03-09'"), "2010-03-09");
+    session.execute("SET datestyle = 'SQL, MDY'", &[]).unwrap();
+    assert_eq!(text(&mut session, "SELECT date '2010-03-09'"), "03/09/2010");
+    session
+        .execute("SET datestyle = 'Postgres, DMY'", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT date '2010-03-09'"), "09-03-2010");
+    session.execute("SET datestyle = 'German'", &[]).unwrap();
+    assert_eq!(text(&mut session, "SELECT date '2010-03-09'"), "09.03.2010");
+    session.execute("SET datestyle = 'ISO, MDY'", &[]).unwrap();
+    assert_eq!(text(&mut session, "SELECT date '2010-03-09'"), "2010-03-09");
+}

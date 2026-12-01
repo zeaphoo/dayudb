@@ -673,6 +673,7 @@ impl Session {
                 .filter(|item| !item.is_empty())
                 .collect(),
         );
+        crate::value::set_date_style(settings.get("datestyle").map_or("ISO, MDY", String::as_str));
         self.ctx.set_settings(settings);
         if self.aborted
             && !matches!(

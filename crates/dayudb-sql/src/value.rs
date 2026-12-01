@@ -702,13 +702,82 @@ pub fn add_interval(timestamp: i64, months: i32, days: i32, micros: i64) -> Resu
     Ok(new_days * MICROS_PER_DAY + time + micros)
 }
 
-fn format_date(days: i32) -> String {
-    days_to_date(days)
-        .map(|date| {
-            date.format(&format_description!("[year]-[month]-[day]"))
-                .unwrap_or_else(|_| days.to_string())
+#[derive(Debug, Clone, Copy)]
+enum DateStyleKind {
+    Iso,
+    Postgres,
+    Sql,
+    German,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DateStyle {
+    kind: DateStyleKind,
+    mdy: bool,
+    dmy: bool,
+}
+
+thread_local! {
+    static DATE_STYLE: std::cell::Cell<DateStyle> = const {
+        std::cell::Cell::new(DateStyle {
+            kind: DateStyleKind::Iso,
+            mdy: true,
+            dmy: false,
         })
-        .unwrap_or_else(|_| days.to_string())
+    };
+}
+
+pub fn set_date_style(setting: &str) {
+    let mut parts = setting.split(',');
+    let style = parts.next().unwrap_or("ISO").trim().to_ascii_lowercase();
+    let order = parts.next().unwrap_or("MDY").trim().to_ascii_uppercase();
+    let kind = match style.as_str() {
+        "postgres" => DateStyleKind::Postgres,
+        "sql" => DateStyleKind::Sql,
+        "german" => DateStyleKind::German,
+        _ => DateStyleKind::Iso,
+    };
+    DATE_STYLE.with(|current| {
+        current.set(DateStyle {
+            kind,
+            mdy: order != "DMY",
+            dmy: order == "DMY",
+        });
+    });
+}
+
+fn format_date(days: i32) -> String {
+    let Ok(date) = days_to_date(days) else {
+        return days.to_string();
+    };
+    let year = date.year();
+    let month = u8::from(date.month());
+    let day = date.day();
+    DATE_STYLE.with(|current| {
+        let style = current.get();
+        match style.kind {
+            DateStyleKind::Iso => format!("{year:04}-{month:02}-{day:02}"),
+            DateStyleKind::Postgres => {
+                if style.dmy {
+                    format!("{day:02}-{month:02}-{year:04}")
+                } else if style.mdy {
+                    format!("{month:02}-{day:02}-{year:04}")
+                } else {
+                    format!("{year:04}-{month:02}-{day:02}")
+                }
+            }
+            DateStyleKind::Sql => {
+                if style.dmy {
+                    format!("{day:02}/{month:02}/{year:04}")
+                } else if style.mdy {
+                    format!("{month:02}/{day:02}/{year:04}")
+                } else {
+                    format!("{year:04}/{month:02}/{day:02}")
+                }
+            }
+            DateStyleKind::German => format!("{day:02}.{month:02}.{year:04}"),
+        }
+    })
 }
 
 fn format_time(micros: i64) -> String {
