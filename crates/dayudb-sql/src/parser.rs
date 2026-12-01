@@ -3060,7 +3060,12 @@ impl Parser<'_> {
             let mut args = Vec::new();
             if !self.eat_symbol(")") {
                 loop {
-                    args.push(self.parse_expr()?);
+                    let arg = if self.eat_word("variadic") {
+                        Expr::Variadic(Box::new(self.parse_expr()?))
+                    } else {
+                        self.parse_expr()?
+                    };
+                    args.push(arg);
                     if !self.eat_symbol(",") {
                         break;
                     }
@@ -3938,7 +3943,12 @@ impl Parser<'_> {
                             // 无参数函数
                         } else {
                             loop {
-                                args.push(self.parse_expr()?);
+                                let arg = if self.eat_word("variadic") {
+                                    Expr::Variadic(Box::new(self.parse_expr()?))
+                                } else {
+                                    self.parse_expr()?
+                                };
+                                args.push(arg);
                                 if !self.eat_symbol(",") {
                                     break;
                                 }
@@ -3978,7 +3988,12 @@ impl Parser<'_> {
                         // 无参数函数
                     } else {
                         loop {
-                            args.push(self.parse_expr()?);
+                            let arg = if self.eat_word("variadic") {
+                                Expr::Variadic(Box::new(self.parse_expr()?))
+                            } else {
+                                self.parse_expr()?
+                            };
+                            args.push(arg);
                             if !self.eat_symbol(",") {
                                 break;
                             }

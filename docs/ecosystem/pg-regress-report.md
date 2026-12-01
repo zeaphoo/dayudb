@@ -189,3 +189,9 @@ scripts/pg-report test_setup boolean # 子集
 - `FROM` 中嵌套 SRF 返回 `0A000`，文案与 PG 一致。
 - `tsrf` 前半部分已能执行；剩余差异为 `EXPLAIN (VERBOSE)`、多个顶层 SRF 的
   ProjectSet 交错顺序，以及聚合/HAVING 中的 SRF。
+
+## 批 9：VARIADIC 数组参数
+
+- `format`/`concat`/`concat_ws` 的 `VARIADIC array[...]` 已展开；NULL 数组展开为零参数。
+- `text` 的 `variadic` 相关语法错误已消失，剩余为 `format` 宽度/精度修饰符
+  （`%*s`、`%-10s`）、`string_agg`、`length(42)` 错误措辞与 `BIGINT || DOUBLE`。

@@ -134,6 +134,9 @@
 **仍不存在**（会报 `42883`）：`to_char`、`to_timestamp`、`date_trunc`、`age`、`random`、
 `md5`/`sha256`、`encode`/`decode`、`split_part`、`initcap`、`translate`。
 
+`VARIADIC array_expr` 参数（`format`/`concat`/`concat_ws` 等）在调用前展开为普通参数；
+`FROM` 表函数的参数不支持 `VARIADIC`。
+
 **语义说明**：
 
 - `round` 对 `NUMERIC` 使用「四舍五入、远离零」（`2.5 → 3`、`-2.5 → -3`），与 PG 一致；

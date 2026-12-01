@@ -307,3 +307,30 @@ fn generate_series_in_from_and_nested_srf() {
         .unwrap_err();
     assert_eq!(error.sqlstate(), "0A000");
 }
+
+#[test]
+fn variadic_array_arguments() {
+    let mut session = session();
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT format('%s, %s', variadic array['Hello', 'World'])"
+        ),
+        "Hello, World"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT concat(variadic array[1, 2, 3])"),
+        "123"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT concat_ws(',', variadic array[1, 2, 3])"
+        ),
+        "1,2,3"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT concat_ws(',', variadic NULL::int[])"),
+        ""
+    );
+}

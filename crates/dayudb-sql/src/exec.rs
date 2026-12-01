@@ -1732,6 +1732,7 @@ fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> 
             .ok_or_else(|| Error::sql("42P02", format!("there is no parameter ${index}"))),
         Expr::Column(name) => Ok(env.value(name)?.clone()),
         Expr::Default => Err(Error::sql("42601", "DEFAULT is only allowed in INSERT")),
+        Expr::Variadic(inner) => eval(inner, env, ctx, params),
         Expr::IsNull(inner, negated) => {
             let value = eval(inner, env, ctx, params)?;
             Ok(Value::Boolean(value.is_null() != *negated))
@@ -2478,6 +2479,29 @@ fn eval_scalar_function(
     Ok(Some(value))
 }
 
+fn expand_variadic_args(
+    args: &[Expr],
+    env: &Env<'_>,
+    ctx: &mut ExecContext,
+    params: &[Value],
+) -> Result<Vec<Expr>> {
+    let mut expanded = Vec::new();
+    for arg in args {
+        if let Expr::Variadic(inner) = arg {
+            let value = eval(inner, env, ctx, params)?;
+            if value.is_null() {
+                continue;
+            }
+            for item in parse_array_items(&value)? {
+                expanded.push(Expr::Literal(item));
+            }
+        } else {
+            expanded.push(arg.clone());
+        }
+    }
+    Ok(expanded)
+}
+
 fn eval_function(
     name: &str,
     args: &[Expr],
@@ -2485,6 +2509,8 @@ fn eval_function(
     ctx: &mut ExecContext,
     params: &[Value],
 ) -> Result<Value> {
+    let expanded = expand_variadic_args(args, env, ctx, params)?;
+    let args = expanded.as_slice();
     let text_arg = |index: usize, args: &[Expr], ctx: &mut ExecContext| -> Result<String> {
         let expr = args
             .get(index)
@@ -3944,6 +3970,7 @@ fn static_type(
     tx: Option<&dyn ReadTransaction>,
 ) -> Result<ColumnType> {
     match expr {
+        Expr::Variadic(inner) => static_type(inner, columns, params, tx),
         Expr::Literal(value) => Ok(match value {
             Value::BigInt(_) => ColumnType::BigInt,
             Value::Double(_) => ColumnType::Double,
@@ -4808,6 +4835,7 @@ fn infer_query(
 
 fn infer_expr(expr: &Expr, columns: &[ColumnMeta], types: &mut [Option<ColumnType>]) {
     match expr {
+        Expr::Variadic(inner) => infer_expr(inner, columns, types),
         Expr::Cast(inner, target) => {
             assign_parameter(inner, target.ty, types);
             infer_expr(inner, columns, types);

@@ -623,6 +623,7 @@ pub enum Expr {
     /// `IS [NOT] TRUE|FALSE`；`None` 表示 `IS [NOT] UNKNOWN`（等价 IS NULL）。
     IsTruth(Box<Expr>, Option<bool>, bool),
     Cast(Box<Expr>, CastType),
+    Variadic(Box<Expr>),
     Func {
         name: String,
         args: Vec<Expr>,
