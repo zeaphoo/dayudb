@@ -334,3 +334,41 @@ fn variadic_array_arguments() {
         ""
     );
 }
+
+#[test]
+fn string_agg_aggregate() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE agg_test (g TEXT, v TEXT)", &[])
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO agg_test VALUES ('a', 'x'), ('a', 'y'), ('b', 'z'), ('a', NULL)",
+            &[],
+        )
+        .unwrap();
+    let result = session
+        .query(
+            "SELECT g, string_agg(v, ',') FROM agg_test GROUP BY g ORDER BY g",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| (row[0].format(), row[1].format()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("a".to_string(), "x,y".to_string()),
+            ("b".to_string(), "z".to_string()),
+        ]
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT string_agg(v, '-') FROM agg_test WHERE v IS NOT NULL"
+        ),
+        "x-y-z"
+    );
+}

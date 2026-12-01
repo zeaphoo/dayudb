@@ -120,7 +120,7 @@
 
 | 类别 | 函数 |
 | --- | --- |
-| 聚合 | `count`（含 `count(*)`）、`sum`、`avg`、`min`、`max`、`array_agg`、`json_agg`、`jsonb_agg` |
+| 聚合 | `count`（含 `count(*)`）、`sum`、`avg`、`min`、`max`、`array_agg`、`string_agg`、`json_agg`、`jsonb_agg` |
 | 条件 | `coalesce`、`greatest`、`least`、`nullif`、`num_nulls`、`num_nonnulls` |
 | 数组/集合 | `array[...]`、`unnest`、`generate_subscripts`、`generate_series`、`array_agg`（含 `ORDER BY`）、`bool_and`、`bool_or` |
 | 字符串 | `length`/`char_length`/`character_length`、`octet_length`、`upper`、`lower`、`substr`/`substring`、`replace`、`trim`/`btrim`/`ltrim`/`rtrim`、`concat`、`concat_ws`、`quote_literal`、`format`、`left`、`right`、`strpos`/`position`（含 `POSITION(x IN y)`）、`repeat`、`reverse`、`lpad`、`rpad` |

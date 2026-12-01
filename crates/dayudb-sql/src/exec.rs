@@ -1435,7 +1435,15 @@ fn has_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::Func { name, .. } => matches!(
             name.as_str(),
-            "count" | "sum" | "avg" | "min" | "max" | "array_agg" | "bool_and" | "bool_or"
+            "count"
+                | "sum"
+                | "avg"
+                | "min"
+                | "max"
+                | "array_agg"
+                | "bool_and"
+                | "bool_or"
+                | "string_agg"
         ),
         Expr::Unary(_, inner) | Expr::IsNull(inner, _) | Expr::Cast(inner, _) => {
             has_aggregate(inner)
@@ -1463,7 +1471,15 @@ fn collect_aggregate_keys<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         Expr::Func { name, .. }
             if matches!(
                 name.as_str(),
-                "count" | "sum" | "avg" | "min" | "max" | "array_agg" | "bool_and" | "bool_or"
+                "count"
+                    | "sum"
+                    | "avg"
+                    | "min"
+                    | "max"
+                    | "array_agg"
+                    | "bool_and"
+                    | "bool_or"
+                    | "string_agg"
             ) =>
         {
             if !out.iter().any(|item| std::ptr::eq(*item, expr)) {
@@ -1538,6 +1554,7 @@ fn compute_aggregates(
             continue;
         };
         let mut values = Vec::new();
+        let mut delimiters = Vec::new();
         let mut ordered = Vec::new();
         for row in rows {
             let env = Env {
@@ -1552,18 +1569,27 @@ fn compute_aggregates(
             } else {
                 Value::Null
             };
+            let delimiter = if name == "string_agg" {
+                match args.get(1) {
+                    Some(delimiter) => eval(delimiter, &env, ctx, params)?,
+                    None => Value::Null,
+                }
+            } else {
+                Value::Null
+            };
             if order_by.is_empty() {
                 values.push(value);
+                delimiters.push(delimiter);
             } else {
                 let mut keys = Vec::new();
                 for order in order_by {
                     keys.push(eval(&order.expr, &env, ctx, params)?);
                 }
-                ordered.push((keys, value));
+                ordered.push((keys, value, delimiter));
             }
         }
         if !order_by.is_empty() {
-            ordered.sort_by(|(left, _), (right, _)| {
+            ordered.sort_by(|(left, _, _), (right, _, _)| {
                 for (index, order) in order_by.iter().enumerate() {
                     let ordering = left[index].total_cmp_for_sort(&right[index]);
                     if ordering != Ordering::Equal {
@@ -1576,7 +1602,14 @@ fn compute_aggregates(
                 }
                 Ordering::Equal
             });
-            values = ordered.into_iter().map(|(_, value)| value).collect();
+            let mut sorted_values = Vec::with_capacity(ordered.len());
+            let mut sorted_delimiters = Vec::with_capacity(ordered.len());
+            for (_, value, delimiter) in ordered {
+                sorted_values.push(value);
+                sorted_delimiters.push(delimiter);
+            }
+            values = sorted_values;
+            delimiters = sorted_delimiters;
         }
         let value = match name.as_str() {
             "count" => Value::BigInt(values.iter().filter(|value| !value.is_null()).count() as i64),
@@ -1627,6 +1660,25 @@ fn compute_aggregates(
                     .collect();
                 Value::Text(array_literal(&items))
             }
+            "string_agg" => {
+                let mut result = String::new();
+                let mut first = true;
+                for (index, value) in values.into_iter().enumerate() {
+                    if value.is_null() {
+                        continue;
+                    }
+                    if !first {
+                        if let Some(delimiter) = delimiters.get(index) {
+                            if !delimiter.is_null() {
+                                result.push_str(&delimiter.format());
+                            }
+                        }
+                    }
+                    result.push_str(&value.format());
+                    first = false;
+                }
+                Value::Text(result)
+            }
             "bool_and" | "bool_or" => {
                 let mut result = name == "bool_and";
                 let mut seen = false;
@@ -1664,7 +1716,15 @@ fn eval_with_aggs(
     if let Expr::Func { name, .. } = expr {
         if matches!(
             name.as_str(),
-            "count" | "sum" | "avg" | "min" | "max" | "array_agg" | "bool_and" | "bool_or"
+            "count"
+                | "sum"
+                | "avg"
+                | "min"
+                | "max"
+                | "array_agg"
+                | "bool_and"
+                | "bool_or"
+                | "string_agg"
         ) {
             return Ok(aggs
                 .get(&format!("{expr:?}"))
@@ -4076,6 +4136,7 @@ fn static_type(
                 }))
             }
             "bool_and" | "bool_or" => Ok(ColumnType::Boolean),
+            "string_agg" => Ok(ColumnType::Text),
             "unnest" | "generate_subscripts" | "generate_series" => Ok(ColumnType::BigInt),
             "pg_encoding_to_char"
             | "getdatabaseencoding"

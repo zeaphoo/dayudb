@@ -195,3 +195,9 @@ scripts/pg-report test_setup boolean # 子集
 - `format`/`concat`/`concat_ws` 的 `VARIADIC array[...]` 已展开；NULL 数组展开为零参数。
 - `text` 的 `variadic` 相关语法错误已消失，剩余为 `format` 宽度/精度修饰符
   （`%*s`、`%-10s`）、`string_agg`、`length(42)` 错误措辞与 `BIGINT || DOUBLE`。
+
+## 批 10：`string_agg`
+
+- 聚合白名单/执行器支持 `string_agg(value, delimiter)`，忽略 NULL，支持聚合内 `ORDER BY`。
+- `text` 剩余差异集中在 `format` 宽度/精度（`%*s`、`%-10s`）、`length(42)` 错误措辞、
+  `BIGINT || DOUBLE` 的错误文本，以及 `pg_input_error_info` 等 SRF。

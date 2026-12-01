@@ -226,8 +226,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `||` 在一侧为 `TEXT` 时把另一侧转成文本（布尔输出 `true`/`false`），两侧皆非文本仍报 `42883`；
 `||` 的优先级低于 `+`/`-`、高于比较（`'four: ' || 2 + 2` = `four: 4`）。
 `concat_ws`、`quote_literal`、`format`（`%s/%I/%L/%%/%n$`）与 `to_date('YYYYMMDD')` 已支持；
-`format`/`concat`/`concat_ws` 的 `VARIADIC array_expr` 参数已支持；`format` 的
-宽度/精度修饰符（`%*s`、`%-10s`）与 `string_agg` 仍未支持。`generate_series` 已作为表达式与 `FROM` 表函数支持
+`format`/`concat`/`concat_ws` 的 `VARIADIC array_expr` 参数已支持；`string_agg(value, delimiter)`
+已支持（忽略 NULL，支持 `ORDER BY`）；`format` 的宽度/精度修饰符（`%*s`、`%-10s`）仍未支持。`generate_series` 已作为表达式与 `FROM` 表函数支持
 （整数、可选步长；上限 100 万行）；`FROM unnest(array)` 可用；嵌套 SRF 参数只在投影中展开。
 `num_nulls`/`num_nonnulls`、`pg_size_bytes`、`pg_size_pretty` 已支持。
 超出 `i64` 的整数字面量按 `NUMERIC` 解析，`'-9223372036854775808'::bigint` 可正常转换。
