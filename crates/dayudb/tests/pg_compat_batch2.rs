@@ -1032,3 +1032,33 @@ fn explain_verbose_accepts_option() {
         .join("\n");
     assert!(text.contains("Output: id"), "{text}");
 }
+
+#[test]
+fn search_path_resolves_unqualified_names() {
+    let mut session = session();
+    session.execute("CREATE SCHEMA sp", &[]).unwrap();
+    session.execute("SET search_path = sp", &[]).unwrap();
+    assert_eq!(text(&mut session, "SELECT current_schema"), "sp");
+    session.execute("CREATE TABLE t (id BIGINT)", &[]).unwrap();
+    session.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    assert_eq!(
+        session.query("SELECT count(*) FROM t", &[]).unwrap().rows[0][0].format(),
+        "1"
+    );
+    assert_eq!(
+        session
+            .query("SELECT count(*) FROM sp.t", &[])
+            .unwrap()
+            .rows[0][0]
+            .format(),
+        "1"
+    );
+    session.execute("SET search_path = public", &[]).unwrap();
+    assert_eq!(
+        session
+            .query("SELECT * FROM t", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "42P01"
+    );
+}

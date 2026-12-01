@@ -7,6 +7,57 @@ use std::sync::{Arc, Mutex};
 
 /// 序列分配必须全局串行：`nextval` 自身是独立事务，不能与本会话的锁串行化。
 static SEQUENCE_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static SEARCH_PATH: std::cell::RefCell<Vec<String>> =
+        std::cell::RefCell::new(vec!["main".to_string()]);
+}
+
+pub(crate) fn set_search_path(path: Vec<String>) {
+    SEARCH_PATH.with(|current| *current.borrow_mut() = path);
+}
+
+fn search_path() -> Vec<String> {
+    SEARCH_PATH.with(|current| current.borrow().clone())
+}
+
+fn resolve_relation_read(tx: &dyn ReadTransaction, name: &str) -> Result<String> {
+    if name.contains('.') {
+        return Ok(name.to_string());
+    }
+    if catalog::get_table(tx, name)?.is_some()
+        || catalog::get_view(tx, name)?.is_some()
+        || catalog::get_materialized_view(tx, name)?.is_some()
+    {
+        return Ok(name.to_string());
+    }
+    for schema in search_path() {
+        if matches!(schema.as_str(), "main" | "public") {
+            continue;
+        }
+        let candidate = format!("{schema}.{name}");
+        if ensure_schema(tx, &candidate).is_ok()
+            && (catalog::get_table(tx, &candidate)?.is_some()
+                || catalog::get_view(tx, &candidate)?.is_some()
+                || catalog::get_materialized_view(tx, &candidate)?.is_some())
+        {
+            return Ok(candidate);
+        }
+    }
+    Ok(name.to_string())
+}
+
+fn resolve_relation_write(name: &str) -> String {
+    if name.contains('.') {
+        return name.to_string();
+    }
+    match search_path().into_iter().next() {
+        Some(schema) if !matches!(schema.as_str(), "main" | "public") => {
+            format!("{schema}.{name}")
+        }
+        _ => name.to_string(),
+    }
+}
 use std::time::Instant;
 
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
@@ -3545,7 +3596,12 @@ fn eval_function(
 
         "current_database" | "current_catalog" => Ok(Value::Text("main".into())),
         "getdatabaseencoding" => Ok(Value::Text("UTF8".into())),
-        "current_schema" => Ok(Value::Text("main".into())),
+        "current_schema" => Ok(Value::Text(
+            search_path()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "main".to_string()),
+        )),
         "pg_backend_pid" => Ok(Value::BigInt(std::process::id() as i64)),
         "count" | "sum" | "avg" | "min" | "max" => Err(Error::sql(
             "42803",
@@ -5234,6 +5290,8 @@ fn load_relation(
             keys,
         });
     }
+    let resolved_name = resolve_relation_read(rt, name)?;
+    let name = resolved_name.as_str();
     if let Some(table) = catalog::get_table(rt, name)? {
         require_privilege(rt, ctx, &table, Privilege::Select)?;
         let columns = table_column_meta(&table, Some(alias.unwrap_or(name).to_string()));
@@ -6524,6 +6582,7 @@ fn create_table_as(
     if_not_exists: bool,
     params: &[Value],
 ) -> Result<QueryResult> {
+    let name = resolve_relation_write(&name);
     ensure_schema(tx.as_read(), &name)?;
     ensure_schema(tx.as_read(), &name)?;
     if catalog::get_table(tx.as_read(), &name)?.is_some()
@@ -6597,6 +6656,7 @@ fn create_table(
     partition_by: Option<(String, PartitionKind)>,
     if_not_exists: bool,
 ) -> Result<QueryResult> {
+    let name = resolve_relation_write(&name);
     ensure_schema(tx.as_read(), &name)?;
     if catalog::get_table(tx.as_read(), &name)?.is_some()
         || catalog::get_view(tx.as_read(), &name)?.is_some()
@@ -6847,6 +6907,7 @@ fn create_view(
     sql: String,
     or_replace: bool,
 ) -> Result<QueryResult> {
+    let name = resolve_relation_write(&name);
     ensure_schema(tx.as_read(), &name)?;
     if catalog::get_table(tx.as_read(), &name)?.is_some() {
         return Err(Error::sql(
@@ -6967,8 +7028,9 @@ fn ensure_schema(tx: &dyn ReadTransaction, name: &str) -> Result<()> {
 }
 
 fn load_table(tx: &dyn ReadTransaction, name: &str) -> Result<Table> {
-    ensure_schema(tx, name)?;
-    catalog::get_table(tx, name)?
+    let name = resolve_relation_read(tx, name)?;
+    ensure_schema(tx, &name)?;
+    catalog::get_table(tx, &name)?
         .ok_or_else(|| Error::sql("42P01", format!("relation \"{name}\" does not exist")))
 }
 

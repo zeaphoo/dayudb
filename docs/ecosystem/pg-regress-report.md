@@ -326,3 +326,8 @@ scripts/pg-report test_setup boolean # 子集
 
 - `EXPLAIN (VERBOSE)` 接受并输出基础 `Output:` 行，不再 `0A000`。
 - 计划树细节仍简化。
+
+## 批 30：search_path（A1 续）
+
+- `SET search_path` 校验已存在 schema；未限定读/写按 search_path 解析。
+- `current_schema` 返回首项；schema rename 仍 `0A000`。

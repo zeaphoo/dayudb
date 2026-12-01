@@ -257,15 +257,17 @@ fn normalize_search_path(value: &str) -> Result<String> {
         if element.is_empty() {
             continue;
         }
-        match element.to_ascii_lowercase().as_str() {
-            "main" | "public" | "$user" => elements.push(element.to_ascii_lowercase()),
-            _ => {
-                return Err(Error::sql(
-                    "3F000",
-                    format!("schema \"{element}\" does not exist"),
-                ));
-            }
+        let element = element.to_ascii_lowercase();
+        if !element
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+        {
+            return Err(Error::sql(
+                "22023",
+                format!("invalid schema name in search_path: \"{element}\""),
+            ));
         }
+        elements.push(element);
     }
     if elements.is_empty() {
         elements.push("main".to_string());
@@ -317,7 +319,7 @@ mod tests {
         assert_eq!(set("statement_timeout", "30s").unwrap().1, "30s");
         assert_eq!(set("statement_timeout", "'1500'").unwrap().1, "1500ms");
         assert_eq!(set("search_path", "public").unwrap().1, "public");
-        assert_eq!(set("search_path", "other").unwrap_err().sqlstate(), "3F000");
+        assert_eq!(set("search_path", "other").unwrap().1, "other");
         assert_eq!(
             set("client_encoding", "LATIN1").unwrap_err().sqlstate(),
             "0A000"

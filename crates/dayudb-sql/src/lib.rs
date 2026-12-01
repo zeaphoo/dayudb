@@ -662,6 +662,17 @@ impl Session {
     ) -> Result<QueryResult> {
         let mut settings = self.settings.clone();
         settings.extend(self.local.clone());
+        let search_path = settings
+            .get("search_path")
+            .cloned()
+            .unwrap_or_else(|| "main".to_string());
+        exec::set_search_path(
+            search_path
+                .split(',')
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect(),
+        );
         self.ctx.set_settings(settings);
         if self.aborted
             && !matches!(
@@ -937,6 +948,28 @@ impl Session {
                     return Ok(QueryResult::empty());
                 }
                 let (name, value) = settings::set(&name, &value)?;
+                if name == "search_path" {
+                    let validate = |read: &dyn dayudb_storage::ReadTransaction| {
+                        for schema in value.split(',') {
+                            let schema = schema.trim();
+                            if !matches!(schema, "main" | "public")
+                                && dayudb_catalog::get_schema(read, schema)?.is_none()
+                            {
+                                return Err(Error::sql(
+                                    "3F000",
+                                    format!("schema \"{schema}\" does not exist"),
+                                ));
+                            }
+                        }
+                        Ok(())
+                    };
+                    if let Some(tx) = self.tx.as_ref() {
+                        validate(tx.as_read())?;
+                    } else {
+                        let read = self.engine.begin_read()?;
+                        validate(&*read)?;
+                    }
+                }
                 if local {
                     if self.tx.is_none() {
                         return Err(Error::sql(
