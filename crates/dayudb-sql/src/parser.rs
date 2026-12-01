@@ -3782,9 +3782,10 @@ impl Parser<'_> {
                         .map(Value::Double)
                         .map_err(|_| Error::at("22P02", "invalid numeric literal", pos))?
                 } else {
-                    text.parse::<i64>()
-                        .map(Value::BigInt)
-                        .map_err(|_| Error::at("22P02", "invalid integer literal", pos))?
+                    match text.parse::<i64>() {
+                        Ok(value) => Value::BigInt(value),
+                        Err(_) => Value::Numeric(crate::value::parse_numeric(&text)?),
+                    }
                 };
                 Ok(Expr::Literal(value))
             }

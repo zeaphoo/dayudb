@@ -200,3 +200,59 @@ fn format_function() {
         "22023"
     );
 }
+
+#[test]
+fn generate_series_as_srf() {
+    let mut session = session();
+    let result = session.query("SELECT generate_series(1, 3)", &[]).unwrap();
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row[0].format())
+            .collect::<Vec<_>>(),
+        vec!["1", "2", "3"]
+    );
+    let result = session
+        .query("SELECT generate_series(1, 5, 2)", &[])
+        .unwrap();
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row[0].format())
+            .collect::<Vec<_>>(),
+        vec!["1", "3", "5"]
+    );
+    assert_eq!(
+        session
+            .query("SELECT generate_series(1, 5, 0)", &[])
+            .unwrap_err()
+            .sqlstate(),
+        "22023"
+    );
+}
+
+#[test]
+fn null_counts_and_size_helpers() {
+    let mut session = session();
+    assert_eq!(text(&mut session, "SELECT num_nulls(1, NULL, NULL)"), "2");
+    assert_eq!(text(&mut session, "SELECT num_nonnulls(1, NULL, 2)"), "2");
+    assert_eq!(text(&mut session, "SELECT pg_size_bytes('1kB')"), "1024");
+    assert_eq!(
+        text(&mut session, "SELECT pg_size_bytes('1.5 GB')"),
+        "1610612736"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT pg_size_pretty(10239::bigint)"),
+        "10239 bytes"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT pg_size_pretty(1000000::bigint)"),
+        "977 kB"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT pg_size_pretty(10240::bigint)"),
+        "10 kB"
+    );
+}

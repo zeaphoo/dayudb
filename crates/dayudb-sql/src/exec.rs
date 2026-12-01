@@ -1234,7 +1234,12 @@ fn parse_pg_array(inner: &str) -> Vec<Value> {
 
 fn srf_name(expr: &Expr) -> Option<&str> {
     match expr {
-        Expr::Func { name, .. } if matches!(name.as_str(), "unnest" | "generate_subscripts") => {
+        Expr::Func { name, .. }
+            if matches!(
+                name.as_str(),
+                "unnest" | "generate_subscripts" | "generate_series"
+            ) =>
+        {
             Some(name)
         }
         _ => None,
@@ -1255,6 +1260,69 @@ fn eval_srf(
         "unnest" => {
             let value = scalar_arg(args, 0, env, ctx, params, name)?;
             parse_array_items(&value)
+        }
+        "generate_series" => {
+            let start = match scalar_arg(args, 0, env, ctx, params, name)? {
+                Value::BigInt(value) => value,
+                Value::Null => return Ok(Vec::new()),
+                other => {
+                    return Err(Error::sql(
+                        "42804",
+                        format!(
+                            "generate_series start must be an integer, got {}",
+                            other.type_name()
+                        ),
+                    ))
+                }
+            };
+            let stop = match scalar_arg(args, 1, env, ctx, params, name)? {
+                Value::BigInt(value) => value,
+                Value::Null => return Ok(Vec::new()),
+                other => {
+                    return Err(Error::sql(
+                        "42804",
+                        format!(
+                            "generate_series stop must be an integer, got {}",
+                            other.type_name()
+                        ),
+                    ))
+                }
+            };
+            let step = match args.get(2) {
+                Some(_) => match scalar_arg(args, 2, env, ctx, params, name)? {
+                    Value::BigInt(value) => value,
+                    Value::Null => return Ok(Vec::new()),
+                    other => {
+                        return Err(Error::sql(
+                            "42804",
+                            format!(
+                                "generate_series step must be an integer, got {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                },
+                None => 1,
+            };
+            if step == 0 {
+                return Err(Error::sql("22023", "step size cannot equal zero"));
+            }
+            let mut values = Vec::new();
+            let mut current = start;
+            while (step > 0 && current <= stop) || (step < 0 && current >= stop) {
+                values.push(Value::BigInt(current));
+                if values.len() > 1_000_000 {
+                    return Err(Error::sql(
+                        "54000",
+                        "generate_series result exceeds 1000000 rows",
+                    ));
+                }
+                let Some(next) = current.checked_add(step) else {
+                    break;
+                };
+                current = next;
+            }
+            Ok(values)
         }
         "generate_subscripts" => {
             let value = scalar_arg(args, 0, env, ctx, params, name)?;
@@ -1963,6 +2031,35 @@ fn eval_scalar_function(
                 });
             }
             best.unwrap_or(Value::Null)
+        }
+        "num_nulls" | "num_nonnulls" => {
+            let mut count = 0i64;
+            for arg in args {
+                let value = eval(arg, env, ctx, params)?;
+                let matched = if name == "num_nulls" {
+                    value.is_null()
+                } else {
+                    !value.is_null()
+                };
+                if matched {
+                    count += 1;
+                }
+            }
+            Value::BigInt(count)
+        }
+        "pg_size_bytes" => {
+            let value = scalar_arg(args, 0, env, ctx, params, name)?;
+            let Some(text) = text_of(&value, name)? else {
+                return Ok(Some(Value::Null));
+            };
+            Value::BigInt(parse_size_bytes(&text)?)
+        }
+        "pg_size_pretty" => {
+            let value = scalar_arg(args, 0, env, ctx, params, name)?;
+            if value.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            Value::Text(format_size_pretty(&value)?)
         }
         "booleq" | "boolne" => {
             let left = scalar_arg(args, 0, env, ctx, params, name)?;
@@ -3202,6 +3299,127 @@ fn quote_ident_if_needed(text: &str) -> String {
     }
 }
 
+fn parse_size_bytes(text: &str) -> Result<i64> {
+    let trimmed = text.trim();
+    let mut split = 0;
+    for (index, ch) in trimmed.char_indices() {
+        if ch.is_ascii_digit()
+            || ch == '.'
+            || ch == '+'
+            || ch == '-'
+            || ((ch == 'e' || ch == 'E') && split > 0)
+        {
+            split = index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let (number, unit) = trimmed.split_at(split);
+    let unit = unit.trim().to_ascii_lowercase();
+    let factor: f64 = match unit.as_str() {
+        "" | "b" | "bytes" => 1.0,
+        "kb" => 1024.0,
+        "mb" => 1024.0 * 1024.0,
+        "gb" => 1024.0 * 1024.0 * 1024.0,
+        "tb" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "pb" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "eb" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return Err(Error::sql("22023", format!("invalid size: \"{text}\""))),
+    };
+    let number: f64 = number
+        .parse()
+        .map_err(|_| Error::sql("22023", format!("invalid size: \"{text}\"")))?;
+    let bytes = number * factor;
+    if !bytes.is_finite() || bytes.abs() > i64::MAX as f64 {
+        return Err(Error::sql("22003", "bigint out of range"));
+    }
+    Ok(bytes as i64)
+}
+
+fn half_round_i64(value: i64) -> i64 {
+    (value + if value < 0 { -1 } else { 1 }) / 2
+}
+
+fn half_round_f64(value: f64) -> f64 {
+    (value + if value < 0.0 { -1.0 } else { 1.0 }) / 2.0
+}
+
+const SIZE_UNITS: [(&str, u64, bool, u32); 6] = [
+    ("bytes", 10 * 1024, false, 0),
+    ("kB", 20 * 1024 - 1, true, 10),
+    ("MB", 20 * 1024 - 1, true, 20),
+    ("GB", 20 * 1024 - 1, true, 30),
+    ("TB", 20 * 1024 - 1, true, 40),
+    ("PB", 20 * 1024 - 1, true, 50),
+];
+
+fn format_size_pretty_int(mut size: i64) -> String {
+    let mut index = 0usize;
+    loop {
+        let (name, limit, round, bits) = SIZE_UNITS[index];
+        let absolute = size.unsigned_abs();
+        let next = SIZE_UNITS.get(index + 1);
+        if next.is_none() || absolute < limit {
+            if round {
+                size = half_round_i64(size);
+            }
+            return format!("{size} {name}");
+        }
+        let (_, _, next_round, next_bits) = *next.expect("checked above");
+        let shift = next_bits as i32 - bits as i32 - i32::from(next_round) + i32::from(round);
+        size /= 1i64 << shift;
+        index += 1;
+    }
+}
+
+fn format_size_pretty_numeric(number: f64, original: &str, negative: bool) -> String {
+    let sign = if negative { "-" } else { "" };
+    let mut size = number.abs();
+    let mut index = 0usize;
+    loop {
+        let (name, limit, round, bits) = SIZE_UNITS[index];
+        let next = SIZE_UNITS.get(index + 1);
+        if next.is_none() || size < limit as f64 {
+            if round {
+                size = half_round_f64(size);
+            }
+            if index == 0 {
+                return format!("{sign}{} bytes", original.trim_start_matches('-'));
+            }
+            return format!("{sign}{:.0} {name}", size);
+        }
+        let (_, _, next_round, next_bits) = *next.expect("checked above");
+        let shift = next_bits as i32 - bits as i32 - i32::from(next_round) + i32::from(round);
+        size = (size / (1u64 << shift) as f64).trunc();
+        index += 1;
+    }
+}
+
+fn format_size_pretty(value: &Value) -> Result<String> {
+    match value {
+        Value::BigInt(value) => Ok(format_size_pretty_int(*value)),
+        Value::Numeric(value) => {
+            let number = value
+                .to_f64()
+                .ok_or_else(|| Error::sql("22003", "value overflows numeric format"))?;
+            Ok(format_size_pretty_numeric(
+                number,
+                &value.to_string(),
+                number < 0.0,
+            ))
+        }
+        Value::Double(value) => Ok(format_size_pretty_numeric(
+            *value,
+            &value.to_string(),
+            *value < 0.0,
+        )),
+        other => Err(Error::sql(
+            "42804",
+            format!("pg_size_pretty does not accept {}", other.type_name()),
+        )),
+    }
+}
+
 fn quote_sql_literal(text: &str) -> String {
     let escaped = text.replace('\'', "''").replace('\\', "\\\\");
     if text.contains('\\') {
@@ -3548,15 +3766,10 @@ fn parse_int_text(text: &str) -> Result<i64> {
     } else {
         (10, digits)
     };
-    let value = i64::from_str_radix(digits, radix)
+    let value = i128::from_str_radix(digits, radix)
         .map_err(|_| Error::sql("22P02", format!("invalid input syntax for bigint: {text}")))?;
-    if negative {
-        value
-            .checked_neg()
-            .ok_or_else(|| Error::sql("22003", "bigint out of range"))
-    } else {
-        Ok(value)
-    }
+    let value = if negative { -value } else { value };
+    i64::try_from(value).map_err(|_| Error::sql("22003", "bigint out of range"))
 }
 
 fn cast(value: Value, ty: ColumnType) -> Result<Value> {
@@ -3813,7 +4026,7 @@ fn static_type(
                 }))
             }
             "bool_and" | "bool_or" => Ok(ColumnType::Boolean),
-            "unnest" | "generate_subscripts" => Ok(ColumnType::BigInt),
+            "unnest" | "generate_subscripts" | "generate_series" => Ok(ColumnType::BigInt),
             "pg_encoding_to_char"
             | "getdatabaseencoding"
             | "pg_input_is_valid"
@@ -3842,7 +4055,8 @@ fn static_type(
                 })
             }
             "length" | "char_length" | "character_length" | "octet_length" | "strpos"
-            | "position" => Ok(ColumnType::BigInt),
+            | "position" | "num_nulls" | "num_nonnulls" | "pg_size_bytes" => Ok(ColumnType::BigInt),
+            "pg_size_pretty" => Ok(ColumnType::Text),
             "upper" | "lower" | "substr" | "substring" | "replace" | "trim" | "btrim" | "ltrim"
             | "rtrim" | "concat" | "concat_ws" | "quote_literal" | "format" | "left" | "right"
             | "repeat" | "reverse" | "lpad" | "rpad" => Ok(ColumnType::Text),
@@ -6051,6 +6265,18 @@ fn enforce_declared_write(value: Value, declared: &str, modifier: i32) -> Result
 
 /// 显式 `CAST`：先规范转换，再按 PG 语义截断/检查范围（不报长度错误）。
 fn cast_typed(value: Value, target: &crate::ast::CastType) -> Result<Value> {
+    if target.declared == "numeric" && target.modifier == -1 {
+        let natural = match value {
+            Value::Numeric(number) => number,
+            Value::BigInt(number) => BigDecimal::from(number),
+            Value::Double(number) => BigDecimal::from_str(&number.to_string())
+                .map_err(|_| Error::sql("22P02", format!("invalid numeric literal: {number}")))?,
+            Value::Text(text) => crate::value::parse_numeric(&text)?,
+            Value::Null => return Ok(Value::Null),
+            other => return Err(unsupported_cast(&other, target.ty)),
+        };
+        return Ok(Value::Numeric(natural));
+    }
     let value = cast(value, target.ty)?;
     match (target.declared.as_str(), &value) {
         ("varchar", Value::Text(text)) => {

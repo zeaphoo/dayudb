@@ -168,3 +168,15 @@ scripts/pg-report test_setup boolean # 子集
 
 下一步优先级：`format` 的 variadic 数组参数、`CREATE INDEX`/`ALTER TABLE` 的语法缺口、
 `pg_input_error_info` 的 SRF，以及 `to_char`（覆盖多但实现量大）。
+
+## 批 7：集合/大小函数与数值字面量
+
+- 新增 `generate_series`（表达式 SRF）、`num_nulls`/`num_nonnulls`、
+  `pg_size_bytes`/`pg_size_pretty`。
+- 超出 `i64` 的整数字面量改为 `NUMERIC`；`i64::MIN` 文本转换修复；
+  无修饰符 `numeric` 的显式 CAST 保留 scale。
+- 运行第 140–147 个 schedule 文件（`dbsize`、`merge`、`misc_functions`、`sysviews`、
+  `tsrf`、`tid*`）：均未整文件通过，但错误类从“函数不存在”转向
+  `variadic`/`FROM generate_series`/`tid` 类型/`DECLARE` 段等明确缺口。
+- `dbsize` 已能执行全部 `pg_size_bytes` 输入，剩余是 `pg_size_pretty` 在个别
+  单位边界的舍入差异与 numeric 输出格式；`tsrf` 还缺 `FROM generate_series` 和嵌套 SRF。

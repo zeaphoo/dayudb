@@ -121,19 +121,18 @@
 | 类别 | 函数 |
 | --- | --- |
 | 聚合 | `count`（含 `count(*)`）、`sum`、`avg`、`min`、`max`、`array_agg`、`json_agg`、`jsonb_agg` |
-| 条件 | `coalesce`、`greatest`、`least`、`nullif` |
-| 数组/集合 | `array[...]`、`unnest`、`generate_subscripts`、`array_agg`（含 `ORDER BY`）、`bool_and`、`bool_or` |
+| 条件 | `coalesce`、`greatest`、`least`、`nullif`、`num_nulls`、`num_nonnulls` |
+| 数组/集合 | `array[...]`、`unnest`、`generate_subscripts`、`generate_series`、`array_agg`（含 `ORDER BY`）、`bool_and`、`bool_or` |
 | 字符串 | `length`/`char_length`/`character_length`、`octet_length`、`upper`、`lower`、`substr`/`substring`、`replace`、`trim`/`btrim`/`ltrim`/`rtrim`、`concat`、`concat_ws`、`quote_literal`、`format`、`left`、`right`、`strpos`/`position`（含 `POSITION(x IN y)`）、`repeat`、`reverse`、`lpad`、`rpad` |
 | 数学 | `abs`、`mod`、`sqrt`、`power`、`round`、`floor`、`ceil`/`ceiling`、`trunc` |
-| 时间 | `now`、`current_timestamp`、`current_date`、`current_time`、`localtimestamp`、`extract(field from value)`（`year`/`month`/`day`/`hour`/`minute`/`second`/`quarter`/`doy`/`dow`/`isodow`/`epoch`） |
+| 时间 | `now`、`current_timestamp`、`current_date`、`current_time`、`localtimestamp`、`to_date`（`YYYYMMDD`/`YYYY-MM-DD`）、`extract(field from value)`（`year`/`month`/`day`/`hour`/`minute`/`second`/`quarter`/`doy`/`dow`/`isodow`/`epoch`） |
 | 序列 | `nextval`、`currval`、`setval` |
 | JSON | `jsonb_typeof`、`jsonb_array_length`、`jsonb_extract_path[_text]`、`jsonb_pretty`、`jsonb_strip_nulls`、`jsonb_build_object`、`json_build_object`、`to_json`、`to_jsonb` |
 | 会话 | `version`、`current_schema`、`current_database`、`current_catalog`、`current_user`、`session_user`、`user`、`current_role`、`pg_backend_pid` |
-| Catalog 辅助 | `format_type`、`pg_get_expr`、`pg_get_indexdef`、`pg_get_constraintdef`、`pg_table_is_visible`、`pg_type_is_visible`、`pg_function_is_visible`、`pg_get_userbyid`、`pg_get_serial_sequence`、`pg_encoding_to_char`、`pg_partition_ancestors`、`_pg_expandarray` |
+| Catalog 辅助 | `format_type`、`pg_get_expr`、`pg_get_indexdef`、`pg_get_constraintdef`、`pg_table_is_visible`、`pg_type_is_visible`、`pg_function_is_visible`、`pg_get_userbyid`、`pg_get_serial_sequence`、`pg_encoding_to_char`、`pg_partition_ancestors`、`pg_size_bytes`、`pg_size_pretty`、`_pg_expandarray` |
 
-**仍不存在**（会报 `42883`）：`to_char`、`to_date`、`to_timestamp`、`date_trunc`、`age`、
-`random`、`md5`/`sha256`、`encode`/`decode`、`generate_series`、`format`、`pg_size_pretty`、
-`split_part`、`initcap`、`translate`。
+**仍不存在**（会报 `42883`）：`to_char`、`to_timestamp`、`date_trunc`、`age`、`random`、
+`md5`/`sha256`、`encode`/`decode`、`split_part`、`initcap`、`translate`。
 
 **语义说明**：
 
@@ -143,7 +142,8 @@
 - `extract` 返回 `NUMERIC`，字段名不认识时返回 `22023`。
 - 字符串函数遇到 `NULL` 返回 `NULL`（`concat` 例外，跳过 `NULL`）；非文本参数报 `42804`。
 - 数组只存在于运行期（`array[...]`、`array_agg`），不能作为列类型存储；只支持文本数组格式，
-  `generate_series` 与数组运算符（`@>`/`&&`/下标）未实现。
+  数组运算符（`@>`/`&&`/下标）未实现。`generate_series` 仅支持整数参数与表达式位置，
+  `FROM generate_series(...)` 尚未实现。
 - `unnest` 可接受 `{a,b}` 或 int2vector 风格 `1 2`；`generate_subscripts` 只支持一维。
 
 `DEFAULT now()` 这类写法在 DDL 阶段不报错，到 `INSERT` 时才会求值。
