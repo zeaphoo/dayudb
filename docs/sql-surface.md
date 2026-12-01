@@ -21,7 +21,7 @@
 | | `ALTER TABLE ADD/DROP COLUMN [IF NOT EXISTS/IF EXISTS]` | ✅ | |
 | | `ALTER TABLE ALTER COLUMN SET/DROP DEFAULT` | ✅ | |
 | | `ALTER TABLE ALTER COLUMN SET/DROP NOT NULL` | ✅ | |
-| | `ALTER TABLE ADD CONSTRAINT`（`UNIQUE`/`CHECK`/`FOREIGN KEY`/`PRIMARY KEY`） | ✅ | 非空表加 PK 会重写行键并重建索引；CHECK/FK 支持 `NOT VALID` |
+| | `ALTER TABLE ADD CONSTRAINT`（`UNIQUE`/`CHECK`/`FOREIGN KEY`/`PRIMARY KEY`） | ✅ | 非空表加 PK 会重写行键并重建索引；CHECK/FK 支持 `NOT VALID`；`DEFERRABLE` 明确 `0A000` |
 | | `ALTER TABLE DROP CONSTRAINT` | ✅ | 支持 DROP PRIMARY KEY（重分配 rowid）；有外键依赖需 `CASCADE` |
 | | `ALTER TABLE RENAME CONSTRAINT` / `VALIDATE CONSTRAINT` | ✅ | `VALIDATE` 校验已有行并把 `convalidated` 置 true；UNIQUE 无需校验 |
 | | `ALTER TABLE OWNER TO` | ✅ | |
@@ -37,7 +37,7 @@
 | 数据 | `INSERT ... VALUES` | ✅ | |
 | | `INSERT ... SELECT` | ✅ | 源查询先物化；列数不匹配 `42601`；`ON CONFLICT`/`RETURNING` 可用 |
 | | `CREATE TABLE [IF NOT EXISTS] [ (col...) ] AS SELECT` | ✅ | 结果为无主键表（rowid）；列名数量不匹配 `42601` |
-| | `CREATE TABLE ... (LIKE source, ...)` | ✅ | 复制列定义与 NOT NULL；支持 `INCLUDING DEFAULTS`、`INCLUDING INDEXES`（含主键/唯一约束）；其他选项 `0A000` |
+| | `CREATE TABLE ... (LIKE source, ...)` | ✅ | 支持 `INCLUDING DEFAULTS/CONSTRAINTS/INDEXES/IDENTITY/GENERATED/COMMENTS/ALL`；`STATISTICS/STORAGE` 无可复制内容 |
 | | `ALTER TABLE ... ADD PRIMARY KEY`、`SET SCHEMA` | ✅ | 非空表可用；ADD PK 重写行键/索引，SET SCHEMA 迁移数据；`ADD COLUMN ... PRIMARY KEY/UNIQUE` 也支持 |
 | | `INSERT ... RETURNING` | ✅ | |
 | | `INSERT ... ON CONFLICT DO NOTHING/DO UPDATE` | ✅ | 不支持 `ON CONSTRAINT` |
@@ -73,7 +73,7 @@
 | `ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON` | ◐ | 接受为空操作 |
 | `CREATE TEMP TABLE` | ◐ | 按普通表处理（无会话隔离） |
 | Schema | `CREATE/ALTER/DROP SCHEMA`、`schema.table`、`search_path`、`ALTER SCHEMA RENAME` | ✅ | 规范名 `public`/`main`；未限定表/视图/序列/索引/类型/函数按路径解析；rename 迁移数据与依赖对象 |
-| 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES` | ◐ | 父表 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 覆盖子表；无裁剪、无 `ATTACH/DETACH`、无 `DEFAULT`/`HASH` 分区；父表 `CREATE INDEX`/`MERGE`/`ON CONFLICT` 报 `0A000`（在子表上操作） |
+| 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES`、`ATTACH/DETACH PARTITION` | ◐ | 父表 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 覆盖子表；ATTACH 校验列/边界；无裁剪、无 `DEFAULT`/`HASH` 分区；父表 `CREATE INDEX`/`MERGE`/`ON CONFLICT` 报 `0A000`（在子表上操作） |
 | 优化 | `ANALYZE`、`EXPLAIN`、`EXPLAIN ANALYZE` | ✅ | 无 `EXPLAIN (BUFFERS)` |
 | 会话 | `SET`/`SHOW`/`RESET` | ✅ | 白名单与语义见 `compatibility.md` 8.6；`DateStyle` 支持 ISO/Postgres/SQL/German；`SET LOCAL` 事务内有效 |
 | `PREPARE`/`EXECUTE`/`DEALLOCATE` | ✅ | 会话级，跨连接不保留 |
@@ -100,7 +100,7 @@
 | `~` / `!~`（正则） | ✅ | |
 | `\|\|`（字符串拼接） | ✅ | NULL 传播；非文本 → `42883` |
 | 数组列 `INT[]` | ❌ `0A000` | 运行期数组仅来自 `array[...]`/`array_agg`；表达式下标/字段访问按原值解析（psql introspection 依赖） |
-| 嵌套深度 | ✅ | 查询/表达式上限 64、JSON 1000；超限 `54001`（不再栈溢出） |
+| 嵌套深度 | ✅ | 查询/函数 16、表达式 32、JSON 512；超限 `54001`（不再栈溢出） |
 | `type 'literal'`（`bool`/`int2`/`int4`/`int8`/`float4`/`float8`/`numeric`/`text`/`varchar`/`char`/`uuid`/`jsonb`/日期时间） | ✅ | 走显式 CAST；`numeric` 保留字面量 scale |
 | `EXPLAIN [(options)]` | ✅ | 支持 `ANALYZE`/`COSTS`/`FORMAT TEXT`/`VERBOSE`（基础 Output 行）；计划细节仍简化 |
 | 进制字面量 `0b`/`0o`/`0x` | ✅ | 也用于字符串→整数的隐式转换 |

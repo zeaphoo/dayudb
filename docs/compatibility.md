@@ -212,7 +212,7 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `type 'literal'` 字面量、`EXPLAIN (COSTS OFF/FORMAT TEXT/ANALYZE)`、`getdatabaseencoding()` 已支持；
 `UNLOGGED TABLE` 按普通表处理（Fjall 统一持久化，无 unlogged 崩溃清空语义）。
 
-极深嵌套（查询/函数 64 层、JSON 1000 层）返回 `54001`，`BIGINT` 取负/interval 溢出
+极深嵌套（查询/函数 16 层、表达式 32 层、JSON 512 层）返回 `54001`，`BIGINT` 取负/interval 溢出
 返回 `22003`/`22007`，不再 panic 或 abort 进程。
 
 并发写：跨行唯一约束存在时写事务串行化（锁后刷新快照），序列分配全局串行；
@@ -235,7 +235,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 无 `ctid`/`tableoid`。无主键分区表按子表维护 rowid 计数器；父表
 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 会路由/覆盖所有子表。
 分区父表的 `CREATE INDEX`、`MERGE`、`ON CONFLICT` 明确返回 `0A000`，
-需在具体子表上操作。
+需在具体子表上操作。`ALTER TABLE ... ATTACH PARTITION` 校验列定义与边界（已有越界行
+返回 `23514`），`DETACH PARTITION` 保留子表数据；`CONCURRENTLY`/`FINALIZE` 明确 `0A000`。
 
 部分索引（`CREATE INDEX ... WHERE`）已支持：写入/唯一约束/查询规划都按谓词过滤，
 `pg_index.indpred` 可查；索引元数据版本 2 向后兼容 v1。
@@ -251,14 +252,17 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 已支持（忽略 NULL，支持 `ORDER BY`）；`format` 支持位置参数、`-`/`0` 标志、宽度
 （含 `*`）与精度（`%.3s`），NULL 宽度/精度按无宽度处理。聚合结果可以嵌套在
 `format(...)` 等标量函数参数中（如 `format(string_agg('%s', ','), VARIADIC array_agg(v))`）。
-`CREATE TABLE ... (LIKE source)` 复制列定义与 NOT NULL；支持 `INCLUDING DEFAULTS` 与
-`INCLUDING INDEXES`（索引、主键、唯一约束），其他 `INCLUDING/EXCLUDING` 选项明确 `0A000`。
+`CREATE TABLE ... (LIKE source)` 复制列定义与 NOT NULL；支持 `INCLUDING DEFAULTS`、
+`CONSTRAINTS`（CHECK）、`INDEXES`（索引/主键/唯一约束）、`IDENTITY`、`GENERATED`、
+`COMMENTS` 与 `ALL`；`STATISTICS`/`STORAGE` 没有可复制内容。
 `ALTER TABLE ... ADD PRIMARY KEY` 支持非空表：校验 NULL/重复后重写行键、重建全部索引；
 `DROP CONSTRAINT <pkey>` 重新分配 rowid，若有外键依赖需 `CASCADE`；`SET SCHEMA` 支持非空表。
 `ADD COLUMN ... PRIMARY KEY/UNIQUE` 会回填后加约束；`ADD/DROP COLUMN IF [NOT] EXISTS`、
 `RENAME CONSTRAINT` 已支持。
 `CHECK`/`FOREIGN KEY` 支持 `NOT VALID`：已有行跳过校验，新写入仍检查；
 `ALTER TABLE ... VALIDATE CONSTRAINT` 校验已有行并把 `pg_constraint.convalidated` 置 true。
+`DEFERRABLE`/`INITIALLY DEFERRED` 尚未实现，明确 `0A000`；`NOT DEFERRABLE INITIALLY IMMEDIATE`
+可接受。
 `to_timestamp` 支持数值秒与 `YYYYMMDD`/`YYYY-MM-DD[ HH24:MI:SS]`。
 `DateStyle` 支持 `ISO`/`Postgres`/`SQL`/`German`（MDY/DMY/YMD），日期输出随会话切换；
 时区仍固定 UTC。`EXPLAIN (VERBOSE)` 接受并输出基础 `Output` 行（非完整 PG 计划）。

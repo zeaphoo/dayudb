@@ -189,11 +189,11 @@ impl Parser {
 
     fn parse_value(&mut self) -> Result<Json> {
         self.depth += 1;
-        if self.depth > 1000 {
+        if self.depth > 512 {
             self.depth -= 1;
             return Err(Error::sql(
                 "54001",
-                "JSON nesting depth exceeds the maximum of 1000",
+                "JSON nesting depth exceeds the maximum of 512",
             ));
         }
         let result = self.parse_value_inner();

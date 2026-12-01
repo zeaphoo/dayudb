@@ -56,7 +56,7 @@
 | ID | 缺口 | 影响 | 复杂度 | 决策 / 验收 |
 | --- | --- | --- | --- | --- |
 | A1 | 多 schema：`CREATE/ALTER/DROP SCHEMA`、schema 限定对象、`search_path` | ORM、psql `\dn`、迁移脚本 | L | **已完成**：规范名、`$user`/空路径、`ALTER SCHEMA RENAME`、非空 `SET SCHEMA`、动态 catalog |
-| A2 | DDL 迁移：`ALTER TABLE ADD/DROP CONSTRAINT`、`ADD PRIMARY KEY`、`SET SCHEMA`、`CREATE TABLE LIKE` | Flyway/Liquibase/Django | L | **基本完成**：非空 ADD/DROP PK、SET SCHEMA、IF [NOT] EXISTS、RENAME/VALIDATE、ALTER TYPE USING、ADD COLUMN PK/UNIQUE、LIKE INCLUDING DEFAULTS/INDEXES、NOT VALID；`LIKE INCLUDING CONSTRAINTS/ALL` 与 deferrable 待做 |
+| A2 | DDL 迁移：`ALTER TABLE ADD/DROP CONSTRAINT`、`ADD PRIMARY KEY`、`SET SCHEMA`、`CREATE TABLE LIKE` | Flyway/Liquibase/Django | L | **已完成（当前范围）**：ADD/DROP PK、SET SCHEMA、IF [NOT] EXISTS、RENAME/VALIDATE、ALTER TYPE USING、ADD COLUMN PK/UNIQUE、LIKE INCLUDING ALL、NOT VALID、ATTACH/DETACH PARTITION；DEFERRABLE 明确 `0A000` |
 | A3 | Catalog/introspection：`pg_get_viewdef`、`pg_index*_has_property`、`has_*_privilege`、`current_setting`、`pg_get_function_*` | psql `\d`、ORM 反射 | M | **大部分完成**：viewdef/索引属性/current_setting/has_table_privilege；`pg_get_function_*` 待补 |
 | A4 | 日期时间/格式化：DateStyle（`ISO`/`Postgres`/`SQL`/`German`）、`to_timestamp`、数字 `to_char`、`to_date` 更多掩码 | 报表、ORM 默认值 | L | **大部分完成**：DateStyle、`to_timestamp`、日期 `to_char`；数字 `to_char`/更多掩码待做 |
 | A5 | 字符串/正则：`regexp_matches/replace/split_part`、`initcap`、`translate` | 应用查询 | M | **已完成**（当前函数集） |

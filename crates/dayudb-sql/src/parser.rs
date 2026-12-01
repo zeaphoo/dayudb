@@ -1063,7 +1063,11 @@ impl Parser<'_> {
                 let mut clause = crate::ast::LikeClause {
                     source,
                     include_defaults: false,
+                    include_constraints: false,
                     include_indexes: false,
+                    include_identity: false,
+                    include_generated: false,
+                    include_comments: false,
                 };
                 loop {
                     let including = if self.eat_word("including") {
@@ -1076,7 +1080,29 @@ impl Parser<'_> {
                     let option = self.ident()?.to_ascii_lowercase();
                     match option.as_str() {
                         "defaults" => clause.include_defaults = including,
+                        "constraints" => clause.include_constraints = including,
                         "indexes" => clause.include_indexes = including,
+                        "identity" => clause.include_identity = including,
+                        "generated" => clause.include_generated = including,
+                        "comments" => clause.include_comments = including,
+                        // 项目没有扩展统计/列存储属性；这些选项没有可复制的内容。
+                        "statistics" | "storage" => {}
+                        "all" if including => {
+                            clause.include_defaults = true;
+                            clause.include_constraints = true;
+                            clause.include_indexes = true;
+                            clause.include_identity = true;
+                            clause.include_generated = true;
+                            clause.include_comments = true;
+                        }
+                        "all" => {
+                            clause.include_defaults = false;
+                            clause.include_constraints = false;
+                            clause.include_indexes = false;
+                            clause.include_identity = false;
+                            clause.include_generated = false;
+                            clause.include_comments = false;
+                        }
                         _ => {
                             return Err(Error::at(
                                 "0A000",
@@ -2120,6 +2146,80 @@ impl Parser<'_> {
         }
     }
 
+    fn parse_not_valid(&mut self) -> Result<bool> {
+        if self.tokens[self.pos].is_word("not") && self.peek_at(1).is_word("valid") {
+            self.eat_word("not");
+            self.eat_word("valid");
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn parse_constraint_timing(&mut self) -> Result<()> {
+        let mut deferrable = false;
+        if self.eat_word("not") {
+            self.expect_word("deferrable")?;
+        } else if self.eat_word("deferrable") {
+            deferrable = true;
+        }
+        let mut deferred = false;
+        if self.eat_word("initially") {
+            if self.eat_word("deferred") {
+                deferred = true;
+            } else {
+                self.expect_word("immediate")?;
+            }
+        }
+        if deferrable || deferred {
+            return Err(Error::at(
+                "0A000",
+                "DEFERRABLE constraints are not supported",
+                self.pos(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_partition_bounds(&mut self) -> Result<PartitionBounds> {
+        if self.eat_word("from") {
+            self.expect_symbol("(")?;
+            let from = self.parse_expression_text()?;
+            self.expect_symbol(")")?;
+            self.expect_word("to")?;
+            self.expect_symbol("(")?;
+            let to = self.parse_expression_text()?;
+            self.expect_symbol(")")?;
+            return Ok(PartitionBounds {
+                kind: PartitionKind::Range,
+                from: Some(from),
+                to: Some(to),
+                values: Vec::new(),
+            });
+        }
+        if self.eat_word("in") {
+            self.expect_symbol("(")?;
+            let mut values = Vec::new();
+            loop {
+                values.push(self.parse_expression_text()?);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+            return Ok(PartitionBounds {
+                kind: PartitionKind::List,
+                from: None,
+                to: None,
+                values,
+            });
+        }
+        Err(Error::at(
+            "42601",
+            "expected FROM or IN after FOR VALUES",
+            self.pos(),
+        ))
+    }
+
     fn parse_alter_table_action(&mut self) -> Result<AlterTableAction> {
         if self.eat_word("rename") {
             if self.eat_word("to") {
@@ -2141,6 +2241,26 @@ impl Parser<'_> {
                 new: self.ident()?,
             });
         }
+        if self.eat_word("attach") {
+            self.expect_word("partition")?;
+            let child = self.object_name()?;
+            self.expect_word("for")?;
+            self.expect_word("values")?;
+            let bounds = self.parse_partition_bounds()?;
+            return Ok(AlterTableAction::AttachPartition { child, bounds });
+        }
+        if self.eat_word("detach") {
+            self.expect_word("partition")?;
+            let child = self.object_name()?;
+            if self.eat_word("concurrently") || self.eat_word("finalize") {
+                return Err(Error::at(
+                    "0A000",
+                    "DETACH PARTITION CONCURRENTLY/FINALIZE is not supported",
+                    self.pos(),
+                ));
+            }
+            return Ok(AlterTableAction::DetachPartition { child });
+        }
         if self.eat_word("add") {
             if self.eat_word("primary") {
                 self.expect_word("key")?;
@@ -2158,10 +2278,8 @@ impl Parser<'_> {
                 }
                 if self.eat_word("check") {
                     let expression = self.parse_parenthesized_expression_text()?;
-                    let not_valid = self.eat_word("not") && {
-                        self.expect_word("valid")?;
-                        true
-                    };
+                    let not_valid = self.parse_not_valid()?;
+                    self.parse_constraint_timing()?;
                     return Ok(AlterTableAction::AddCheck {
                         name,
                         expression,
@@ -2172,10 +2290,8 @@ impl Parser<'_> {
                     self.expect_word("key")?;
                     let columns = self.parse_column_list()?;
                     let reference = self.parse_reference_clause()?;
-                    let not_valid = self.eat_word("not") && {
-                        self.expect_word("valid")?;
-                        true
-                    };
+                    let not_valid = self.parse_not_valid()?;
+                    self.parse_constraint_timing()?;
                     return Ok(AlterTableAction::AddForeignKey {
                         def: ForeignDef {
                             name,
@@ -3758,9 +3874,10 @@ impl Parser<'_> {
         }
     }
 
+    #[inline(never)]
     fn parse_expr(&mut self) -> Result<Expr> {
         self.depth += 1;
-        if self.depth > 64 {
+        if self.depth > 32 {
             self.depth -= 1;
             return Err(Error::at("54001", "stack depth limit exceeded", self.pos()));
         }
@@ -3769,6 +3886,7 @@ impl Parser<'_> {
         result
     }
 
+    #[inline(never)]
     fn parse_expr_inner(&mut self) -> Result<Expr> {
         self.parse_or()
     }
@@ -4180,6 +4298,267 @@ impl Parser<'_> {
         Ok(expr)
     }
 
+    #[inline(never)]
+    fn parse_word_primary(&mut self, word: String, pos: usize) -> Result<Expr> {
+        let lower = word.to_ascii_lowercase();
+        if lower == "e" {
+            if let TokenKind::String(text) = self.peek().clone() {
+                self.next();
+                return Ok(Expr::Literal(Value::Text(unescape_string(&text))));
+            }
+        }
+        if matches!(
+            lower.as_str(),
+            "current_timestamp"
+                | "current_date"
+                | "current_time"
+                | "localtimestamp"
+                | "current_user"
+                | "session_user"
+                | "current_role"
+                | "current_schema"
+                | "current_database"
+                | "current_catalog"
+                | "user"
+        ) && !matches!(self.peek(), TokenKind::Symbol("("))
+        {
+            return Ok(Expr::Func {
+                name: lower,
+                args: Vec::new(),
+                star: false,
+                order_by: Vec::new(),
+            });
+        }
+        if lower == "extract" && self.eat_symbol("(") {
+            let field = match self.next() {
+                TokenKind::Word(word) => word.to_ascii_lowercase(),
+                TokenKind::QuotedIdent(word) => word,
+                _ => {
+                    return Err(Error::at("42601", "expected a field name", self.pos()));
+                }
+            };
+            self.expect_word("from")?;
+            let value = self.parse_expr()?;
+            self.expect_symbol(")")?;
+            return Ok(Expr::Func {
+                name: "extract".into(),
+                args: vec![Expr::Literal(Value::Text(field)), value],
+                star: false,
+                order_by: Vec::new(),
+            });
+        }
+        if lower == "position" && self.eat_symbol("(") {
+            // SQL 标准 `POSITION(needle IN haystack)`；内部统一成
+            // `position(haystack, needle)`。
+            let needle = self.parse_additive()?;
+            self.expect_word("in")?;
+            let haystack = self.parse_expr()?;
+            self.expect_symbol(")")?;
+            return Ok(Expr::Func {
+                name: "position".into(),
+                args: vec![haystack, needle],
+                star: false,
+                order_by: Vec::new(),
+            });
+        }
+        let literal_pos = self.pos();
+        if let Some(expr) = self.try_typed_literal(&lower)? {
+            return Ok(Expr::At(Box::new(expr), literal_pos));
+        }
+        if lower == "cast" && self.eat_symbol("(") {
+            let inner = self.parse_expr()?;
+            self.expect_word("as")?;
+            let target = self.cast_type()?;
+            self.expect_symbol(")")?;
+            return Ok(Expr::Cast(Box::new(inner), target));
+        }
+        if lower == "exists" {
+            self.expect_symbol("(")?;
+            let query = self.parse_query()?;
+            self.expect_symbol(")")?;
+            return Ok(Expr::Exists(Box::new(query)));
+        }
+        if lower == "case" {
+            let operand = if self.tokens[self.pos].is_word("when") {
+                None
+            } else {
+                Some(Box::new(self.parse_expr()?))
+            };
+            let mut branches = Vec::new();
+            while self.eat_word("when") {
+                let condition = self.parse_expr()?;
+                self.expect_word("then")?;
+                let value = self.parse_expr()?;
+                branches.push((condition, value));
+            }
+            let else_expr = if self.eat_word("else") {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            self.expect_word("end")?;
+            return Ok(Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            });
+        }
+        if lower == "default" {
+            return Ok(Expr::Default);
+        }
+        if lower == "array" && self.eat_symbol("[") {
+            let mut list = Vec::new();
+            if !self.eat_symbol("]") {
+                loop {
+                    list.push(self.parse_expr()?);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol("]")?;
+            }
+            return Ok(Expr::Func {
+                name: "array".into(),
+                args: list,
+                star: false,
+                order_by: Vec::new(),
+            });
+        }
+        if self.eat_symbol(".") {
+            let mut parts = vec![self.ident()?];
+            while self.eat_symbol(".") {
+                parts.push(self.ident()?);
+            }
+            if parts.len() == 1 && self.eat_symbol("(") {
+                let arg_pos = self.pos();
+                let mut args = Vec::new();
+                let mut star = false;
+                let mut order_by = Vec::new();
+                if self.eat_symbol("*") {
+                    star = true;
+                    self.expect_symbol(")")?;
+                } else if self.eat_symbol(")") {
+                    // 无参数函数
+                } else {
+                    loop {
+                        let arg = if self.eat_word("variadic") {
+                            Expr::Variadic(Box::new(self.parse_expr()?))
+                        } else {
+                            self.parse_expr()?
+                        };
+                        args.push(arg);
+                        if !self.eat_symbol(",") {
+                            break;
+                        }
+                    }
+                    order_by = self.parse_in_function_order_by()?;
+                    self.expect_symbol(")")?;
+                }
+                self.skip_window_clause()?;
+                return Ok(Expr::At(
+                    Box::new(Expr::Func {
+                        name: parts[0].clone(),
+                        args,
+                        star,
+                        order_by,
+                    }),
+                    arg_pos,
+                ));
+            }
+            let column = if parts.len() >= 2 {
+                format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+            } else {
+                format!("{lower}.{}", parts[0])
+            };
+            return Ok(Expr::Column(column));
+        }
+        if self.eat_symbol("(") {
+            let name = lower;
+            let arg_pos = pos;
+            if name == "array" && self.tokens[self.pos].is_word("select") {
+                let query = self.parse_query()?;
+                self.expect_symbol(")")?;
+                return Ok(Expr::Subquery(Box::new(query)));
+            }
+            let mut args = Vec::new();
+            let mut star = false;
+            let mut order_by = Vec::new();
+            if self.eat_symbol("*") {
+                star = true;
+                self.expect_symbol(")")?;
+            } else if self.eat_symbol(")") {
+                // 无参数函数
+            } else {
+                loop {
+                    let arg = if self.eat_word("variadic") {
+                        Expr::Variadic(Box::new(self.parse_expr()?))
+                    } else {
+                        self.parse_expr()?
+                    };
+                    args.push(arg);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                order_by = self.parse_in_function_order_by()?;
+                self.expect_symbol(")")?;
+            }
+            self.skip_window_clause()?;
+            return Ok(Expr::At(
+                Box::new(Expr::Func {
+                    name,
+                    args,
+                    star,
+                    order_by,
+                }),
+                arg_pos,
+            ));
+        }
+        const RESERVED: &[&str] = &[
+            "from",
+            "where",
+            "group",
+            "order",
+            "having",
+            "limit",
+            "offset",
+            "join",
+            "on",
+            "union",
+            "intersect",
+            "except",
+            "values",
+            "set",
+            "into",
+            "as",
+            "then",
+            "else",
+            "end",
+            "when",
+            "collate",
+        ];
+        if RESERVED.iter().any(|kw| lower == *kw) {
+            return Err(Error::at(
+                "42601",
+                format!("expected an expression, found `{word}`"),
+                pos,
+            ));
+        }
+        if lower == "select" {
+            return Err(Error::at("0A000", "subqueries are not supported here", pos));
+        }
+        if lower == "null" {
+            Ok(Expr::Literal(Value::Null))
+        } else if lower == "true" {
+            Ok(Expr::Literal(Value::Boolean(true)))
+        } else if lower == "false" {
+            Ok(Expr::Literal(Value::Boolean(false)))
+        } else {
+            Ok(Expr::Column(lower))
+        }
+    }
+
+    #[inline(never)]
     fn parse_primary(&mut self) -> Result<Expr> {
         let pos = self.pos();
         match self.next() {
@@ -4227,264 +4606,7 @@ impl Parser<'_> {
                     Ok(Expr::Column(name))
                 }
             }
-            TokenKind::Word(word) => {
-                let lower = word.to_ascii_lowercase();
-                if lower == "e" {
-                    if let TokenKind::String(text) = self.peek().clone() {
-                        self.next();
-                        return Ok(Expr::Literal(Value::Text(unescape_string(&text))));
-                    }
-                }
-                if matches!(
-                    lower.as_str(),
-                    "current_timestamp"
-                        | "current_date"
-                        | "current_time"
-                        | "localtimestamp"
-                        | "current_user"
-                        | "session_user"
-                        | "current_role"
-                        | "current_schema"
-                        | "current_database"
-                        | "current_catalog"
-                        | "user"
-                ) && !matches!(self.peek(), TokenKind::Symbol("("))
-                {
-                    return Ok(Expr::Func {
-                        name: lower,
-                        args: Vec::new(),
-                        star: false,
-                        order_by: Vec::new(),
-                    });
-                }
-                if lower == "extract" && self.eat_symbol("(") {
-                    let field = match self.next() {
-                        TokenKind::Word(word) => word.to_ascii_lowercase(),
-                        TokenKind::QuotedIdent(word) => word,
-                        _ => {
-                            return Err(Error::at("42601", "expected a field name", self.pos()));
-                        }
-                    };
-                    self.expect_word("from")?;
-                    let value = self.parse_expr()?;
-                    self.expect_symbol(")")?;
-                    return Ok(Expr::Func {
-                        name: "extract".into(),
-                        args: vec![Expr::Literal(Value::Text(field)), value],
-                        star: false,
-                        order_by: Vec::new(),
-                    });
-                }
-                if lower == "position" && self.eat_symbol("(") {
-                    // SQL 标准 `POSITION(needle IN haystack)`；内部统一成
-                    // `position(haystack, needle)`。
-                    let needle = self.parse_additive()?;
-                    self.expect_word("in")?;
-                    let haystack = self.parse_expr()?;
-                    self.expect_symbol(")")?;
-                    return Ok(Expr::Func {
-                        name: "position".into(),
-                        args: vec![haystack, needle],
-                        star: false,
-                        order_by: Vec::new(),
-                    });
-                }
-                let literal_pos = self.pos();
-                if let Some(expr) = self.try_typed_literal(&lower)? {
-                    return Ok(Expr::At(Box::new(expr), literal_pos));
-                }
-                if lower == "cast" && self.eat_symbol("(") {
-                    let inner = self.parse_expr()?;
-                    self.expect_word("as")?;
-                    let target = self.cast_type()?;
-                    self.expect_symbol(")")?;
-                    return Ok(Expr::Cast(Box::new(inner), target));
-                }
-                if lower == "exists" {
-                    self.expect_symbol("(")?;
-                    let query = self.parse_query()?;
-                    self.expect_symbol(")")?;
-                    return Ok(Expr::Exists(Box::new(query)));
-                }
-                if lower == "case" {
-                    let operand = if self.tokens[self.pos].is_word("when") {
-                        None
-                    } else {
-                        Some(Box::new(self.parse_expr()?))
-                    };
-                    let mut branches = Vec::new();
-                    while self.eat_word("when") {
-                        let condition = self.parse_expr()?;
-                        self.expect_word("then")?;
-                        let value = self.parse_expr()?;
-                        branches.push((condition, value));
-                    }
-                    let else_expr = if self.eat_word("else") {
-                        Some(Box::new(self.parse_expr()?))
-                    } else {
-                        None
-                    };
-                    self.expect_word("end")?;
-                    return Ok(Expr::Case {
-                        operand,
-                        branches,
-                        else_expr,
-                    });
-                }
-                if lower == "default" {
-                    return Ok(Expr::Default);
-                }
-                if lower == "array" && self.eat_symbol("[") {
-                    let mut list = Vec::new();
-                    if !self.eat_symbol("]") {
-                        loop {
-                            list.push(self.parse_expr()?);
-                            if !self.eat_symbol(",") {
-                                break;
-                            }
-                        }
-                        self.expect_symbol("]")?;
-                    }
-                    return Ok(Expr::Func {
-                        name: "array".into(),
-                        args: list,
-                        star: false,
-                        order_by: Vec::new(),
-                    });
-                }
-                if self.eat_symbol(".") {
-                    let mut parts = vec![self.ident()?];
-                    while self.eat_symbol(".") {
-                        parts.push(self.ident()?);
-                    }
-                    if parts.len() == 1 && self.eat_symbol("(") {
-                        let arg_pos = self.pos();
-                        let mut args = Vec::new();
-                        let mut star = false;
-                        let mut order_by = Vec::new();
-                        if self.eat_symbol("*") {
-                            star = true;
-                            self.expect_symbol(")")?;
-                        } else if self.eat_symbol(")") {
-                            // 无参数函数
-                        } else {
-                            loop {
-                                let arg = if self.eat_word("variadic") {
-                                    Expr::Variadic(Box::new(self.parse_expr()?))
-                                } else {
-                                    self.parse_expr()?
-                                };
-                                args.push(arg);
-                                if !self.eat_symbol(",") {
-                                    break;
-                                }
-                            }
-                            order_by = self.parse_in_function_order_by()?;
-                            self.expect_symbol(")")?;
-                        }
-                        self.skip_window_clause()?;
-                        return Ok(Expr::At(
-                            Box::new(Expr::Func {
-                                name: parts[0].clone(),
-                                args,
-                                star,
-                                order_by,
-                            }),
-                            arg_pos,
-                        ));
-                    }
-                    let column = if parts.len() >= 2 {
-                        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
-                    } else {
-                        format!("{lower}.{}", parts[0])
-                    };
-                    return Ok(Expr::Column(column));
-                }
-                if self.eat_symbol("(") {
-                    let name = lower;
-                    let arg_pos = pos;
-                    if name == "array" && self.tokens[self.pos].is_word("select") {
-                        let query = self.parse_query()?;
-                        self.expect_symbol(")")?;
-                        return Ok(Expr::Subquery(Box::new(query)));
-                    }
-                    let mut args = Vec::new();
-                    let mut star = false;
-                    let mut order_by = Vec::new();
-                    if self.eat_symbol("*") {
-                        star = true;
-                        self.expect_symbol(")")?;
-                    } else if self.eat_symbol(")") {
-                        // 无参数函数
-                    } else {
-                        loop {
-                            let arg = if self.eat_word("variadic") {
-                                Expr::Variadic(Box::new(self.parse_expr()?))
-                            } else {
-                                self.parse_expr()?
-                            };
-                            args.push(arg);
-                            if !self.eat_symbol(",") {
-                                break;
-                            }
-                        }
-                        order_by = self.parse_in_function_order_by()?;
-                        self.expect_symbol(")")?;
-                    }
-                    self.skip_window_clause()?;
-                    return Ok(Expr::At(
-                        Box::new(Expr::Func {
-                            name,
-                            args,
-                            star,
-                            order_by,
-                        }),
-                        arg_pos,
-                    ));
-                }
-                const RESERVED: &[&str] = &[
-                    "from",
-                    "where",
-                    "group",
-                    "order",
-                    "having",
-                    "limit",
-                    "offset",
-                    "join",
-                    "on",
-                    "union",
-                    "intersect",
-                    "except",
-                    "values",
-                    "set",
-                    "into",
-                    "as",
-                    "then",
-                    "else",
-                    "end",
-                    "when",
-                    "collate",
-                ];
-                if RESERVED.iter().any(|kw| lower == *kw) {
-                    return Err(Error::at(
-                        "42601",
-                        format!("expected an expression, found `{word}`"),
-                        pos,
-                    ));
-                }
-                if lower == "select" {
-                    return Err(Error::at("0A000", "subqueries are not supported here", pos));
-                }
-                if lower == "null" {
-                    Ok(Expr::Literal(Value::Null))
-                } else if lower == "true" {
-                    Ok(Expr::Literal(Value::Boolean(true)))
-                } else if lower == "false" {
-                    Ok(Expr::Literal(Value::Boolean(false)))
-                } else {
-                    Ok(Expr::Column(lower))
-                }
-            }
+            TokenKind::Word(word) => self.parse_word_primary(word, pos),
             TokenKind::Symbol("(") => {
                 if self.tokens[self.pos].is_word("select") {
                     let query = self.parse_query()?;

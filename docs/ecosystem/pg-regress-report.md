@@ -369,3 +369,14 @@ scripts/pg-report test_setup boolean # 子集
 - `CHECK`/`FOREIGN KEY ... NOT VALID`：跳过已有行校验，新写入仍检查；
   `VALIDATE CONSTRAINT` 校验已有行并更新 `pg_constraint.convalidated`。
 - 表元数据 v11：追加未校验约束名列表，v10 向后解码为全部已校验。
+
+## 批 36：A2 收尾
+
+- `LIKE INCLUDING ALL`：DEFAULTS/CONSTRAINTS/INDEXES/IDENTITY/GENERATED/COMMENTS；
+  STATISTICS/STORAGE 无可复制内容；未知选项 `0A000`。
+- `DEFERRABLE`/`INITIALLY DEFERRED` 明确 `0A000`；`NOT DEFERRABLE INITIALLY IMMEDIATE` 接受。
+- `ATTACH PARTITION` 校验列定义/边界并拒绝越界已有行；`DETACH PARTITION` 保留子表数据。
+- tests：`schema_ddl`/`constraint_validity`。
+
+> 深度上限后续按实际栈帧收紧为：查询/函数 16、表达式 32、JSON 512；
+> 这是防止 2 MB 线程栈溢出的安全阈值，超限仍返回 `54001`。

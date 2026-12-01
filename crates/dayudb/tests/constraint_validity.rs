@@ -104,3 +104,24 @@ fn foreign_key_not_valid_and_validate() {
         "t"
     );
 }
+
+#[test]
+fn deferrable_constraints_are_explicitly_rejected() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY)", &[])
+        .unwrap();
+    session
+        .execute(
+            "ALTER TABLE t ADD CONSTRAINT positive CHECK (id > 0) NOT DEFERRABLE INITIALLY IMMEDIATE",
+            &[],
+        )
+        .unwrap();
+    let error = session
+        .execute(
+            "ALTER TABLE t ADD CONSTRAINT deferred CHECK (id > 0) DEFERRABLE",
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "0A000");
+}

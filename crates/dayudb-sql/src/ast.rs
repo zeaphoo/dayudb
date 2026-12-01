@@ -8,7 +8,11 @@ use crate::Value;
 pub struct LikeClause {
     pub source: String,
     pub include_defaults: bool,
+    pub include_constraints: bool,
     pub include_indexes: bool,
+    pub include_identity: bool,
+    pub include_generated: bool,
+    pub include_comments: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -576,6 +580,13 @@ pub enum AlterTableAction {
         columns: Vec<String>,
     },
     SetSchema(String),
+    AttachPartition {
+        child: String,
+        bounds: PartitionBounds,
+    },
+    DetachPartition {
+        child: String,
+    },
     DropConstraint {
         name: String,
         if_exists: bool,

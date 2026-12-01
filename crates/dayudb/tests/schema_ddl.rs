@@ -381,10 +381,7 @@ fn create_table_like_options_are_explicit() {
     );
 
     let error = session
-        .execute(
-            "CREATE TABLE copy3 (LIKE source INCLUDING CONSTRAINTS)",
-            &[],
-        )
+        .execute("CREATE TABLE copy3 (LIKE source INCLUDING NONSENSE)", &[])
         .unwrap_err();
     assert_eq!(error.sqlstate(), "0A000");
 }
@@ -430,4 +427,89 @@ fn add_column_with_primary_key_or_unique() {
         )
         .unwrap_err();
     assert_eq!(error.sqlstate(), "23502");
+}
+
+#[test]
+fn create_table_like_including_all() {
+    let mut session = session();
+    session
+        .execute(
+            "CREATE TABLE source (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n BIGINT, g BIGINT GENERATED ALWAYS AS (n + 1) STORED, CHECK (n > 0))",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("CREATE INDEX source_n ON source (n)", &[])
+        .unwrap();
+    session
+        .execute("COMMENT ON TABLE source IS 'source comment'", &[])
+        .unwrap();
+    session
+        .execute("COMMENT ON COLUMN source.n IS 'n comment'", &[])
+        .unwrap();
+
+    session
+        .execute("CREATE TABLE copy (LIKE source INCLUDING ALL)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO copy (n) VALUES (5)", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT id FROM copy"), "1");
+    assert_eq!(text(&mut session, "SELECT g FROM copy"), "6");
+    let error = session
+        .execute("INSERT INTO copy (n) VALUES (-1)", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23514");
+    assert_eq!(
+        text(&mut session, "SELECT obj_description('copy')"),
+        "source comment"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT col_description('copy.n')"),
+        "n comment"
+    );
+    let error = session
+        .execute("INSERT INTO copy (id, n) VALUES (1, 2)", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "428C9");
+}
+
+#[test]
+fn attach_and_detach_partition() {
+    let mut session = session();
+    session
+        .execute(
+            "CREATE TABLE p (id BIGINT NOT NULL) PARTITION BY RANGE (id)",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("CREATE TABLE c (id BIGINT NOT NULL)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO c VALUES (5), (15)", &[])
+        .unwrap();
+    let error = session
+        .execute(
+            "ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10)",
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23514");
+    session.execute("DELETE FROM c WHERE id = 15", &[]).unwrap();
+    session
+        .execute(
+            "ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10)",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT count(*) FROM p"), "1");
+    session.execute("INSERT INTO p VALUES (7)", &[]).unwrap();
+    assert_eq!(text(&mut session, "SELECT count(*) FROM p"), "2");
+
+    session
+        .execute("ALTER TABLE p DETACH PARTITION c", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT count(*) FROM p"), "0");
+    assert_eq!(text(&mut session, "SELECT count(*) FROM c"), "2");
 }

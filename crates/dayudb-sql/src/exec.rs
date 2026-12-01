@@ -503,6 +503,7 @@ pub(crate) fn execute_query(
     execute_query_inner(rt, ctx, query, params, None)
 }
 
+#[inline(never)]
 fn execute_query_inner(
     rt: &dyn ReadTransaction,
     ctx: &mut ExecContext,
@@ -510,7 +511,7 @@ fn execute_query_inner(
     params: &[Value],
     outer: Option<&Env<'_>>,
 ) -> Result<Relation> {
-    if ctx.query_depth >= 64 {
+    if ctx.query_depth >= 16 {
         return Err(Error::sql("54001", "stack depth limit exceeded"));
     }
     ctx.query_depth += 1;
@@ -2468,6 +2469,7 @@ fn input_cast_type(name: &str) -> Option<(ColumnType, &'static str)> {
     })
 }
 
+#[inline(never)]
 fn eval_scalar_function(
     name: &str,
     args: &[Expr],
@@ -6864,6 +6866,34 @@ fn create_table_as(
     Ok(QueryResult::empty())
 }
 
+fn copy_relation_comments(
+    tx: &mut dyn WriteTransaction,
+    sources: &[String],
+    target: &str,
+) -> Result<()> {
+    if sources.is_empty() {
+        return Ok(());
+    }
+    for (object, text) in catalog::list_comments(tx.as_read())? {
+        let Some((kind, rest)) = object.split_once(':') else {
+            continue;
+        };
+        for source in sources {
+            let updated = if rest == source {
+                Some(format!("{kind}:{target}"))
+            } else {
+                rest.strip_prefix(&format!("{source}."))
+                    .map(|suffix| format!("{kind}:{target}.{suffix}"))
+            };
+            if let Some(updated) = updated {
+                catalog::put_comment(tx, &updated, &text)?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_table(
     tx: &mut dyn WriteTransaction,
@@ -7026,6 +7056,8 @@ fn create_table(
     };
     let mut inherited = Vec::new();
     let mut like_indexes = Vec::new();
+    let mut like_identities = Vec::new();
+    let mut like_comments = Vec::new();
     for clause in &like {
         let source = load_table(tx.as_read(), &clause.source)?;
         if clause.include_indexes {
@@ -7043,7 +7075,32 @@ fn create_table(
             }
             like_indexes.extend(catalog::list_indexes(tx.as_read(), Some(&source.name))?);
         }
+        if clause.include_constraints {
+            for check in &source.checks {
+                let mut name = check.name.clone();
+                let mut suffix = 1;
+                while table.checks.iter().any(|item| item.name == name) {
+                    name = format!("{}_{}_{suffix}", table.name, check.name);
+                    suffix += 1;
+                }
+                table.checks.push(CheckConstraint {
+                    name,
+                    expression: check.expression.clone(),
+                    validated: check.validated,
+                });
+            }
+        }
+        if clause.include_comments {
+            like_comments.push(source.name.clone());
+        }
         for column in source.columns {
+            if clause.include_identity {
+                if let Some(sequence) = &column.sequence {
+                    if sequence.identity {
+                        like_identities.push((column.name.clone(), sequence.clone()));
+                    }
+                }
+            }
             inherited.push(catalog::Column {
                 name: column.name,
                 ty: column.ty,
@@ -7053,7 +7110,11 @@ fn create_table(
                 } else {
                     None
                 },
-                generated: None,
+                generated: if clause.include_generated {
+                    column.generated
+                } else {
+                    None
+                },
                 type_ref: column.type_ref,
                 declared_type: column.declared_type,
                 type_modifier: column.type_modifier,
@@ -7062,6 +7123,32 @@ fn create_table(
         }
     }
     table.columns.splice(0..0, inherited);
+    for (column_name, owned) in like_identities {
+        let Some(sequence) = catalog::get_sequence(tx.as_read(), &owned.name)? else {
+            continue;
+        };
+        let mut candidate = format!("{}_{}_seq", table.name, column_name);
+        let mut suffix = 1;
+        while catalog::get_sequence(tx.as_read(), &candidate)?.is_some() {
+            candidate = format!("{}_{}_seq_{suffix}", table.name, column_name);
+            suffix += 1;
+        }
+        let start = sequence.start;
+        let mut sequence = sequence;
+        sequence.name = candidate.clone();
+        sequence.current = start;
+        sequence.called = false;
+        catalog::create_sequence(tx, &sequence)?;
+        if let Some((index, _)) = table.column(&column_name) {
+            table.columns[index].default = Some(format!("nextval('{candidate}')"));
+            table.columns[index].not_null = true;
+            table.columns[index].sequence = Some(catalog::OwnedSequence {
+                name: candidate,
+                identity: true,
+                always: owned.always,
+            });
+        }
+    }
     table.foreign_keys = build_foreign_keys(tx.as_read(), ctx, &table, foreign_defs)?;
 
     // SERIAL / GENERATED ... AS IDENTITY：创建自有序列，并把默认值设为 nextval。
@@ -7126,6 +7213,7 @@ fn create_table(
             ));
         }
         catalog::create_table(tx, &table)?;
+        copy_relation_comments(tx, &like_comments, &table.name)?;
         catalog::put_partition_key(
             tx,
             &catalog::PartitionKey {
@@ -7137,6 +7225,7 @@ fn create_table(
         return Ok(QueryResult::empty());
     }
     catalog::create_table(tx, &table)?;
+    copy_relation_comments(tx, &like_comments, &table.name)?;
     for mut index in like_indexes {
         let base = index.name.rsplit('.').next().unwrap_or(&index.name);
         let mut candidate = format!("{}_{}", table.name, base);
@@ -11042,6 +11131,158 @@ fn partition_bound_value(ctx: &mut ExecContext, text: &str, params: &[Value]) ->
     eval(&expression, &env, ctx, params)
 }
 
+fn attach_partition(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    parent: Table,
+    child_name: String,
+    bounds: PartitionBounds,
+) -> Result<QueryResult> {
+    let child = load_table(tx.as_read(), &child_name)?;
+    if child.name == parent.name {
+        return Err(Error::sql(
+            "42P16",
+            "cannot attach a table to itself as a partition",
+        ));
+    }
+    if catalog::get_partition_child(tx.as_read(), &child.name)?.is_some() {
+        return Err(Error::sql(
+            "42P17",
+            format!("\"{}\" is already a partition", child.name),
+        ));
+    }
+    let key = catalog::get_partition_key(tx.as_read(), &parent.name)?.ok_or_else(|| {
+        Error::sql(
+            "42809",
+            format!("\"{}\" is not a partitioned table", parent.name),
+        )
+    })?;
+    if key.kind != bounds.kind {
+        return Err(Error::sql(
+            "42601",
+            format!(
+                "partition bound type {} does not match parent type {}",
+                bounds.kind.name(),
+                key.kind.name()
+            ),
+        ));
+    }
+    if parent.columns.len() != child.columns.len() {
+        return Err(Error::sql(
+            "42804",
+            "table has a different number of columns than the partitioned table",
+        ));
+    }
+    for (parent_column, child_column) in parent.columns.iter().zip(&child.columns) {
+        if parent_column.name != child_column.name || parent_column.ty != child_column.ty {
+            return Err(Error::sql(
+                "42804",
+                format!(
+                    "column \"{}\" of the partition does not match the parent column",
+                    child_column.name
+                ),
+            ));
+        }
+    }
+
+    let bound_check = match bounds.kind {
+        PartitionKind::Range => {
+            let from = bounds
+                .from
+                .as_deref()
+                .ok_or_else(|| Error::sql("42601", "RANGE partition needs FROM"))?;
+            let to = bounds
+                .to
+                .as_deref()
+                .ok_or_else(|| Error::sql("42601", "RANGE partition needs TO"))?;
+            format!(
+                "{} >= ({from}) AND {} < ({to})",
+                quote_ident_text(&key.column),
+                quote_ident_text(&key.column)
+            )
+        }
+        PartitionKind::List => {
+            if bounds.values.is_empty() {
+                return Err(Error::sql(
+                    "42601",
+                    "LIST partition needs at least one value",
+                ));
+            }
+            format!(
+                "{} IN ({})",
+                quote_ident_text(&key.column),
+                bounds.values.join(", ")
+            )
+        }
+    };
+    let mut attached = child;
+    let check = CheckConstraint {
+        name: format!("{}_partition_bound", attached.name),
+        expression: bound_check,
+        validated: true,
+    };
+    let parsed = crate::parser::parse_expression(&check.expression)?;
+    let columns = table_column_meta(&attached, None);
+    for (_, row) in scan_rows(tx.as_read(), &attached)? {
+        let env = Env {
+            columns: &columns,
+            row: &row,
+            outer: None,
+        };
+        if eval(&parsed, &env, ctx, &[])?.truth() == Some(false) {
+            return Err(Error::sql(
+                "23514",
+                format!(
+                    "partition \"{}\" contains a row that violates the partition bound",
+                    attached.name
+                ),
+            ));
+        }
+    }
+    attached.checks.push(check);
+    catalog::put_table(tx, &attached)?;
+    catalog::put_partition_child(
+        tx,
+        &catalog::PartitionChild {
+            child: attached.name,
+            parent: parent.name,
+            kind: bounds.kind,
+            from: bounds.from,
+            to: bounds.to,
+            values: bounds.values,
+        },
+    )?;
+    Ok(QueryResult::empty())
+}
+
+fn detach_partition(
+    tx: &mut dyn WriteTransaction,
+    parent: Table,
+    child_name: &str,
+) -> Result<QueryResult> {
+    let mut child = load_table(tx.as_read(), child_name)?;
+    let Some(record) = catalog::get_partition_child(tx.as_read(), &child.name)? else {
+        return Err(Error::sql(
+            "42809",
+            format!("\"{}\" is not a partition", child.name),
+        ));
+    };
+    if record.parent != parent.name {
+        return Err(Error::sql(
+            "42809",
+            format!(
+                "\"{}\" is not a partition of \"{}\"",
+                child.name, parent.name
+            ),
+        ));
+    }
+    let check_name = format!("{}_partition_bound", child.name);
+    child.checks.retain(|check| check.name != check_name);
+    catalog::put_table(tx, &child)?;
+    catalog::drop_partition_child(tx, &child.name)?;
+    Ok(QueryResult::empty())
+}
+
 fn create_partition(
     tx: &mut dyn WriteTransaction,
     ctx: &mut ExecContext,
@@ -12018,6 +12259,10 @@ fn alter_table_action(
             add_primary_key(tx, ctx, table, name, columns)
         }
         AlterTableAction::SetSchema(schema) => set_table_schema(tx, table, schema),
+        AlterTableAction::AttachPartition { child, bounds } => {
+            attach_partition(tx, ctx, table, child, bounds)
+        }
+        AlterTableAction::DetachPartition { child } => detach_partition(tx, table, &child),
         AlterTableAction::DropConstraint {
             name,
             if_exists,
