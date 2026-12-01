@@ -48,6 +48,18 @@ pub enum Statement {
         name: String,
         superuser: bool,
         login: bool,
+        createrole: bool,
+        createdb: bool,
+    },
+    AlterRole {
+        name: String,
+        superuser: Option<bool>,
+        login: Option<bool>,
+        createrole: Option<bool>,
+        createdb: Option<bool>,
+    },
+    SetSessionAuthorization {
+        role: Option<String>,
     },
     DropRole {
         name: String,

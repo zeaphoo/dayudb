@@ -483,6 +483,8 @@ pub struct Role {
     pub name: String,
     pub superuser: bool,
     pub login: bool,
+    pub createrole: bool,
+    pub createdb: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2269,6 +2271,11 @@ pub fn create_role(tx: &mut dyn WriteTransaction, role: &Role) -> Result<()> {
     Ok(())
 }
 
+pub fn put_role(tx: &mut dyn WriteTransaction, role: &Role) -> Result<()> {
+    tx.set(&role_key(&role.name), &encode_role(role))?;
+    Ok(())
+}
+
 pub fn drop_role(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
     if name == BOOTSTRAP_USER {
         return Err(Error::RoleNotFound(name.to_string()));
@@ -2286,6 +2293,8 @@ pub fn get_role(tx: &dyn ReadTransaction, name: &str) -> Result<Option<Role>> {
             name: BOOTSTRAP_USER.to_string(),
             superuser: true,
             login: true,
+            createrole: true,
+            createdb: true,
         }));
     }
     let Some(bytes) = tx.get(&role_key(name))? else {
@@ -2299,6 +2308,8 @@ pub fn list_roles(tx: &dyn ReadTransaction) -> Result<Vec<Role>> {
         name: BOOTSTRAP_USER.to_string(),
         superuser: true,
         login: true,
+        createrole: true,
+        createdb: true,
     }];
     for pair in tx.scan_prefix(&meta_prefix("rl"))? {
         let (_, value) = pair?;
@@ -2360,21 +2371,29 @@ fn encode_role(role: &Role) -> Vec<u8> {
     push_str(&mut payload, &role.name);
     payload.push(u8::from(role.superuser));
     payload.push(u8::from(role.login));
-    encode_revisioned(ROLE_TYPE, 1, &payload)
+    payload.push(u8::from(role.createrole));
+    payload.push(u8::from(role.createdb));
+    encode_revisioned(ROLE_TYPE, 2, &payload)
 }
 
 fn decode_role(bytes: &[u8]) -> Result<Role> {
-    let payload = decode_revisioned_version(bytes, ROLE_TYPE, 1)
-        .map_err(|error| Error::Corrupted(error.to_string()))?
-        .1;
+    let (version, payload) = decode_revisioned_version(bytes, ROLE_TYPE, 2)
+        .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let name = cursor.string()?;
     let superuser = cursor.u8()? != 0;
     let login = cursor.u8()? != 0;
+    let (createrole, createdb) = if version >= 2 {
+        (cursor.u8()? != 0, cursor.u8()? != 0)
+    } else {
+        (false, false)
+    };
     Ok(Role {
         name,
         superuser,
         login,
+        createrole,
+        createdb,
     })
 }
 

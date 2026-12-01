@@ -888,6 +888,20 @@ impl Session {
                 }
                 Ok(QueryResult::empty())
             }
+            ast::Statement::SetSessionAuthorization { role } => {
+                let target = role.unwrap_or_else(|| dayudb_catalog::BOOTSTRAP_USER.to_string());
+                if target != dayudb_catalog::BOOTSTRAP_USER {
+                    let read = self.engine.begin_read()?;
+                    if dayudb_catalog::get_role(&*read, &target)?.is_none() {
+                        return Err(Error::sql(
+                            "42704",
+                            format!("role \"{target}\" does not exist"),
+                        ));
+                    }
+                }
+                self.set_user(target);
+                Ok(QueryResult::empty())
+            }
             ast::Statement::SetVariable { name, value, local } => {
                 if value.trim().eq_ignore_ascii_case("default") {
                     self.reset_setting(&name)?;

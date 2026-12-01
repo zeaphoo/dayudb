@@ -266,7 +266,9 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 ### 8.1 认证
 
 - 只有单用户模式：`--user` / `--password`。`CREATE ROLE` 创建的角色**不能用于登录**，
-  只用于权限与 RLS 判定。
+  只用于权限、`SET SESSION AUTHORIZATION` 与 RLS 判定。
+- `CREATE/ALTER ROLE` 持久化 `SUPERUSER`、`LOGIN`、`CREATEROLE`、`CREATEDB`；
+  `SET SESSION AUTHORIZATION role|DEFAULT` 切换当前会话用户，未知角色返回 `42704`。
 - SCRAM 的凭据来自命令行，不落盘。
 
 ### 8.2 单数据库

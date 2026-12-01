@@ -129,6 +129,13 @@ impl ExecContext {
         Ok(catalog::get_role(tx, &self.user)?.is_some_and(|role| role.superuser))
     }
 
+    pub(crate) fn can_create_role(&self, tx: &dyn ReadTransaction) -> Result<bool> {
+        if self.is_superuser(tx)? {
+            return Ok(true);
+        }
+        Ok(catalog::get_role(tx, &self.user)?.is_some_and(|role| role.createrole))
+    }
+
     fn nextval(&mut self, name: &str) -> Result<i64> {
         let _guard = SEQUENCE_LOCK.lock().expect("sequence lock poisoned");
         let mut tx = self.engine.begin_write()?;
@@ -5630,7 +5637,16 @@ pub(crate) fn execute_mutation(
             name,
             superuser,
             login,
-        } => create_role(tx, ctx, name, superuser, login),
+            createrole,
+            createdb,
+        } => create_role(tx, ctx, name, superuser, login, createrole, createdb),
+        Statement::AlterRole {
+            name,
+            superuser,
+            login,
+            createrole,
+            createdb,
+        } => alter_role(tx, ctx, &name, superuser, login, createrole, createdb),
         Statement::DropRole { name, if_exists } => drop_role(tx, ctx, &name, if_exists),
         Statement::Grant {
             privileges,
@@ -8020,8 +8036,10 @@ fn create_role(
     name: String,
     superuser: bool,
     login: bool,
+    createrole: bool,
+    createdb: bool,
 ) -> Result<QueryResult> {
-    if !ctx.is_superuser(tx.as_read())? {
+    if !ctx.can_create_role(tx.as_read())? {
         return Err(Error::sql("42501", "permission denied to create role"));
     }
     catalog::create_role(
@@ -8030,8 +8048,44 @@ fn create_role(
             name,
             superuser,
             login,
+            createrole,
+            createdb,
         },
     )?;
+    Ok(QueryResult::empty())
+}
+
+fn alter_role(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    superuser: Option<bool>,
+    login: Option<bool>,
+    createrole: Option<bool>,
+    createdb: Option<bool>,
+) -> Result<QueryResult> {
+    if !ctx.can_create_role(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to alter role"));
+    }
+    let Some(mut role) = catalog::get_role(tx.as_read(), name)? else {
+        return Err(Error::sql(
+            "42704",
+            format!("role \"{name}\" does not exist"),
+        ));
+    };
+    if let Some(superuser) = superuser {
+        role.superuser = superuser;
+    }
+    if let Some(login) = login {
+        role.login = login;
+    }
+    if let Some(createrole) = createrole {
+        role.createrole = createrole;
+    }
+    if let Some(createdb) = createdb {
+        role.createdb = createdb;
+    }
+    catalog::put_role(tx, &role)?;
     Ok(QueryResult::empty())
 }
 
@@ -8041,7 +8095,7 @@ fn drop_role(
     name: &str,
     if_exists: bool,
 ) -> Result<QueryResult> {
-    if !ctx.is_superuser(tx.as_read())? {
+    if !ctx.can_create_role(tx.as_read())? {
         return Err(Error::sql("42501", "permission denied to drop role"));
     }
     if name == catalog::BOOTSTRAP_USER {

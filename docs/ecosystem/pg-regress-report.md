@@ -235,3 +235,12 @@ scripts/pg-report test_setup boolean # 子集
 
 - `CREATE TABLE ctv_data (v, h, c, i, d) AS VALUES ...` 已支持。
 - `psql_crosstab` 从“建表语法失败”推进到 `to_char`/窗口函数缺失；窗口函数仍是冻结项。
+
+## 批 16：角色选项与 SESSION AUTHORIZATION
+
+- 角色元数据 v2 持久化 `CREATEROLE`/`CREATEDB`，v1 向后解码。
+- `CREATE/ALTER ROLE` 接受 REPLICATION/BYPASSRLS/CONNECTION LIMIT/VALID UNTIL/IN ROLE 等；
+  CREATEROLE 角色可执行角色 DDL。
+- `SET SESSION AUTHORIZATION role|DEFAULT` 可切换会话用户。
+- `create_role` 的权限级联错误消失，剩余 `CREATE SCHEMA`、`GRANT ... ON DATABASE`、
+  `shobj_description` 等明确缺口。

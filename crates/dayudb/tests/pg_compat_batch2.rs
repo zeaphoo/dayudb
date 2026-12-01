@@ -532,3 +532,29 @@ fn create_table_as_with_column_names() {
         .unwrap_err();
     assert_eq!(error.sqlstate(), "42601");
 }
+
+#[test]
+fn role_options_and_session_authorization() {
+    let mut session = session();
+    session
+        .execute(
+            "CREATE ROLE regress_role REPLICATION BYPASSRLS CREATEDB LOGIN",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("ALTER ROLE regress_role SUPERUSER", &[])
+        .unwrap();
+    session
+        .execute("SET SESSION AUTHORIZATION regress_role", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT current_user()"), "regress_role");
+    session
+        .execute("SET SESSION AUTHORIZATION DEFAULT", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT current_user()"), "dayudb");
+    let error = session
+        .execute("SET SESSION AUTHORIZATION missing_role", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42704");
+}

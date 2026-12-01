@@ -375,6 +375,22 @@ impl Parser<'_> {
             return Ok(Statement::Begin { isolation });
         }
         if self.eat_word("set") {
+            if self.eat_word("session") {
+                if self.eat_word("authorization") {
+                    let role = if self.eat_word("default") {
+                        None
+                    } else if matches!(self.peek(), TokenKind::String(_)) {
+                        match self.next() {
+                            TokenKind::String(value) => Some(value),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        Some(self.ident()?)
+                    };
+                    return Ok(Statement::SetSessionAuthorization { role });
+                }
+                self.pos -= 1;
+            }
             if self.eat_word("transaction") {
                 self.expect_word("isolation")?;
                 self.expect_word("level")?;
@@ -1480,6 +1496,8 @@ impl Parser<'_> {
         let name = self.ident()?;
         let mut superuser = false;
         let mut login = user_alias;
+        let mut createrole = false;
+        let mut createdb = false;
         loop {
             if self.eat_word("superuser") {
                 superuser = true;
@@ -1497,14 +1515,47 @@ impl Parser<'_> {
                         return Err(Error::at("42601", "expected a password", self.pos()));
                     }
                 }
-            } else if self.eat_word("createdb")
-                || self.eat_word("nocreatedb")
-                || self.eat_word("createrole")
-                || self.eat_word("nocreaterole")
-                || self.eat_word("inherit")
+            } else if self.eat_word("createdb") {
+                createdb = true;
+            } else if self.eat_word("nocreatedb") {
+                createdb = false;
+            } else if self.eat_word("createrole") {
+                createrole = true;
+            } else if self.eat_word("nocreaterole") {
+                createrole = false;
+            } else if self.eat_word("inherit")
                 || self.eat_word("noinherit")
+                || self.eat_word("replication")
+                || self.eat_word("noreplication")
+                || self.eat_word("bypassrls")
+                || self.eat_word("nobypassrls")
             {
                 // 暂不支持的属性：接受并忽略，避免迁移脚本直接失败。
+            } else if self.eat_word("connection") {
+                self.expect_word("limit")?;
+                let _ = self.next();
+            } else if self.eat_word("valid") {
+                self.expect_word("until")?;
+                let _ = self.next();
+            } else if self.eat_word("in") {
+                self.expect_word("role")?;
+                loop {
+                    let _ = self.ident()?;
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+            } else if self.eat_word("role") || self.eat_word("admin") {
+                loop {
+                    let _ = self.ident()?;
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+            } else if self.eat_word("sysid") {
+                let _ = self.next();
+            } else if self.eat_word("encrypted") || self.eat_word("unencrypted") {
+                // 后跟 PASSWORD
             } else {
                 break;
             }
@@ -1513,6 +1564,8 @@ impl Parser<'_> {
             name,
             superuser,
             login,
+            createrole,
+            createdb,
         })
     }
 
@@ -1831,6 +1884,58 @@ impl Parser<'_> {
     }
 
     fn parse_alter(&mut self) -> Result<Statement> {
+        if self.eat_word("role") {
+            self.eat_word("user");
+            let name = self.object_name()?;
+            self.eat_word("with");
+            let mut superuser = None;
+            let mut login = None;
+            let mut createrole = None;
+            let mut createdb = None;
+            loop {
+                if self.eat_word("superuser") {
+                    superuser = Some(true);
+                } else if self.eat_word("nosuperuser") {
+                    superuser = Some(false);
+                } else if self.eat_word("login") {
+                    login = Some(true);
+                } else if self.eat_word("nologin") {
+                    login = Some(false);
+                } else if self.eat_word("createdb") {
+                    createdb = Some(true);
+                } else if self.eat_word("nocreatedb") {
+                    createdb = Some(false);
+                } else if self.eat_word("createrole") {
+                    createrole = Some(true);
+                } else if self.eat_word("nocreaterole") {
+                    createrole = Some(false);
+                } else if self.eat_word("inherit")
+                    || self.eat_word("noinherit")
+                    || self.eat_word("replication")
+                    || self.eat_word("noreplication")
+                    || self.eat_word("bypassrls")
+                    || self.eat_word("nobypassrls")
+                {
+                    // 只持久化 superuser/login；其余属性接受并忽略。
+                } else if self.eat_word("password") {
+                    match self.next() {
+                        TokenKind::String(_) | TokenKind::Word(_) | TokenKind::Eof => {}
+                        _ => {
+                            return Err(Error::at("42601", "expected a password", self.pos()));
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::AlterRole {
+                name,
+                superuser,
+                login,
+                createrole,
+                createdb,
+            });
+        }
         if self.eat_word("table") {
             self.eat_word("only");
             let table = self.object_name()?;
