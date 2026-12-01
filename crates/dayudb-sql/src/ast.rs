@@ -51,6 +51,10 @@ pub enum Statement {
         createrole: bool,
         createdb: bool,
     },
+    RenameRole {
+        name: String,
+        new_name: String,
+    },
     AlterRole {
         name: String,
         superuser: Option<bool>,
@@ -60,6 +64,17 @@ pub enum Statement {
     },
     SetSessionAuthorization {
         role: Option<String>,
+    },
+    Comment {
+        object: String,
+        comment: Option<String>,
+    },
+    CreateDatabase {
+        name: String,
+    },
+    DropDatabase {
+        name: String,
+        if_exists: bool,
     },
     DropRole {
         name: String,
@@ -71,6 +86,7 @@ pub enum Statement {
         grantees: Vec<String>,
         /// `ON SCHEMA` / `ON ALL TABLES IN SCHEMA`：单 schema 下按空操作处理。
         schema: bool,
+        grant_option: bool,
     },
     Revoke {
         privileges: Vec<String>,

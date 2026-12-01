@@ -256,3 +256,11 @@ scripts/pg-report test_setup boolean # 子集
 - `CREATE/DROP GROUP` 映射为无 LOGIN 的 ROLE；`GRANT/REVOKE ... GROUP` 可用。
 - 含 `test_setup` 的批量复测：`select_views` 仍卡在视图依赖/几何类型；
   `guc` 卡在 GUC 白名单；`dependency` 仍缺 `DROP OWNED`/`REASSIGN OWNED`/`MAINTAIN`。
+
+## 批 19：注释、数据库权限与角色重命名
+
+- `COMMENT ON` 持久化到 `!cat/cmt/`；`shobj_description`/`obj_description` 可读取。
+- `GRANT ... ON DATABASE/SCHEMA` 接受；表级 `WITH GRANT OPTION` 仍明确拒绝。
+- `CREATE/DROP DATABASE` 单库权限检查后空操作；`ALTER ROLE ... RENAME` 迁移角色。
+- `create_role` 的注释/数据库/重命名错误消失，剩余 `CREATE SCHEMA`/`ALTER SCHEMA`/
+  `REASSIGN OWNED`/`createrole_self_grant` 等。

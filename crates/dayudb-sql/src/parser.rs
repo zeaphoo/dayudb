@@ -208,6 +208,31 @@ impl Parser<'_> {
             };
             return Ok(Statement::BackupSnapshot { path });
         }
+        if self.eat_word("comment") {
+            self.expect_word("on")?;
+            let kind = self.ident()?.to_ascii_lowercase();
+            let name = self.object_name()?;
+            self.expect_word("is")?;
+            let comment = if self.eat_word("null") {
+                None
+            } else {
+                match self.next() {
+                    TokenKind::String(value) if value.is_empty() => None,
+                    TokenKind::String(value) => Some(value),
+                    _ => {
+                        return Err(Error::at(
+                            "42601",
+                            "expected a comment string or NULL",
+                            self.pos(),
+                        ))
+                    }
+                }
+            };
+            return Ok(Statement::Comment {
+                object: format!("{kind}:{name}"),
+                comment,
+            });
+        }
         if self.eat_word("create") {
             return self.parse_create();
         }
@@ -424,6 +449,10 @@ impl Parser<'_> {
         if self.eat_word("reset") {
             if self.eat_word("all") {
                 return Ok(Statement::ResetVariable { name: None });
+            }
+            if self.eat_word("session") {
+                self.expect_word("authorization")?;
+                return Ok(Statement::SetSessionAuthorization { role: None });
             }
             return Ok(Statement::ResetVariable {
                 name: Some(self.ident()?),
@@ -769,6 +798,13 @@ impl Parser<'_> {
     }
 
     fn parse_create(&mut self) -> Result<Statement> {
+        if self.eat_word("database") {
+            let name = self.object_name()?;
+            while !matches!(self.peek(), TokenKind::Eof | TokenKind::Symbol(";")) {
+                self.next();
+            }
+            return Ok(Statement::CreateDatabase { name });
+        }
         if self.eat_word("role") {
             return self.parse_create_role(false);
         }
@@ -1577,6 +1613,16 @@ impl Parser<'_> {
         if !self.eat_word("on") {
             return Err(Error::at("42601", "expected ON", self.pos()));
         }
+        if self.eat_word("database") {
+            let mut names = Vec::new();
+            loop {
+                names.push(self.object_name()?);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            return Ok((true, names));
+        }
         if self.eat_word("schema") {
             let mut names = Vec::new();
             loop {
@@ -1617,7 +1663,20 @@ impl Parser<'_> {
                 privileges.push("ALL".to_string());
             } else if matches!(
                 name.as_str(),
-                "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "REFERENCES" | "TRIGGER"
+                "SELECT"
+                    | "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "TRUNCATE"
+                    | "REFERENCES"
+                    | "TRIGGER"
+                    | "MAINTAIN"
+                    | "CREATE"
+                    | "CONNECT"
+                    | "TEMPORARY"
+                    | "TEMP"
+                    | "USAGE"
+                    | "EXECUTE"
             ) {
                 if matches!(self.peek(), TokenKind::Symbol("(")) {
                     return Err(Error::at(
@@ -1657,20 +1716,19 @@ impl Parser<'_> {
                 break;
             }
         }
-        if self.eat_word("with") {
+        let grant_option = if self.eat_word("with") {
             self.expect_word("grant")?;
             self.expect_word("option")?;
-            return Err(Error::at(
-                "0A000",
-                "WITH GRANT OPTION is not supported",
-                self.pos(),
-            ));
-        }
+            true
+        } else {
+            false
+        };
         Ok(Statement::Grant {
             privileges,
             tables,
             grantees,
             schema,
+            grant_option,
         })
     }
 
@@ -1892,6 +1950,13 @@ impl Parser<'_> {
         if self.eat_word("role") {
             self.eat_word("user");
             let name = self.object_name()?;
+            if self.eat_word("rename") {
+                self.expect_word("to")?;
+                return Ok(Statement::RenameRole {
+                    name,
+                    new_name: self.object_name()?,
+                });
+            }
             self.eat_word("with");
             let mut superuser = None;
             let mut login = None;
@@ -1927,6 +1992,27 @@ impl Parser<'_> {
                         TokenKind::String(_) | TokenKind::Word(_) | TokenKind::Eof => {}
                         _ => {
                             return Err(Error::at("42601", "expected a password", self.pos()));
+                        }
+                    }
+                } else if self.eat_word("connection") {
+                    self.expect_word("limit")?;
+                    let _ = self.next();
+                } else if self.eat_word("valid") {
+                    self.expect_word("until")?;
+                    let _ = self.next();
+                } else if self.eat_word("in") {
+                    self.expect_word("role")?;
+                    loop {
+                        let _ = self.ident()?;
+                        if !self.eat_symbol(",") {
+                            break;
+                        }
+                    }
+                } else if self.eat_word("role") || self.eat_word("admin") {
+                    loop {
+                        let _ = self.ident()?;
+                        if !self.eat_symbol(",") {
+                            break;
                         }
                     }
                 } else {
@@ -2687,6 +2773,13 @@ impl Parser<'_> {
             return Ok(Statement::DropPolicy {
                 name,
                 table: self.object_name()?,
+                if_exists,
+            });
+        }
+        if self.eat_word("database") {
+            let if_exists = self.parse_if_exists()?;
+            return Ok(Statement::DropDatabase {
+                name: self.object_name()?,
                 if_exists,
             });
         }

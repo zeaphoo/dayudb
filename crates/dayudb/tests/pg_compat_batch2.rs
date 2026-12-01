@@ -552,6 +552,16 @@ fn role_options_and_session_authorization() {
     session
         .execute("SET SESSION AUTHORIZATION DEFAULT", &[])
         .unwrap();
+    session
+        .execute("ALTER ROLE regress_role RENAME TO regress_role2", &[])
+        .unwrap();
+    session
+        .execute("SET SESSION AUTHORIZATION regress_role2", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT current_user()"), "regress_role2");
+    session
+        .execute("SET SESSION AUTHORIZATION DEFAULT", &[])
+        .unwrap();
     assert_eq!(text(&mut session, "SELECT current_user()"), "dayudb");
     let error = session
         .execute("SET SESSION AUTHORIZATION missing_role", &[])
@@ -595,4 +605,60 @@ fn create_group_aliases_role() {
         .execute("REVOKE SELECT ON group_t FROM GROUP regress_group", &[])
         .unwrap();
     session.execute("DROP GROUP regress_group", &[]).unwrap();
+}
+
+#[test]
+fn comments_and_database_privileges() {
+    let mut session = session();
+    session.execute("CREATE ROLE cmt_role", &[]).unwrap();
+    session
+        .execute("COMMENT ON ROLE cmt_role IS 'hello'", &[])
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT shobj_description('cmt_role'::regrole, 'pg_authid')"
+        ),
+        "hello"
+    );
+    session
+        .execute("COMMENT ON ROLE cmt_role IS NULL", &[])
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT shobj_description('cmt_role'::regrole, 'pg_authid') IS NULL"
+        ),
+        "t"
+    );
+
+    session
+        .execute("CREATE TABLE cmt_table (id BIGINT)", &[])
+        .unwrap();
+    session
+        .execute("COMMENT ON TABLE cmt_table IS 'tbl'", &[])
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut session,
+            "SELECT obj_description('cmt_table'::regclass, 'pg_class')"
+        ),
+        "tbl"
+    );
+
+    session
+        .execute(
+            "GRANT CREATE ON DATABASE regression TO cmt_role WITH GRANT OPTION",
+            &[],
+        )
+        .unwrap();
+    session.execute("CREATE DATABASE cmt_db", &[]).unwrap();
+    session.execute("CREATE ROLE cmt_nodb", &[]).unwrap();
+    session
+        .execute("SET SESSION AUTHORIZATION cmt_nodb", &[])
+        .unwrap();
+    let error = session
+        .execute("CREATE DATABASE forbidden_db", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42501");
 }

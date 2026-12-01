@@ -271,6 +271,10 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
   可省略括号；`shobj_description`/`obj_description`/`col_description` 返回 NULL（无注释存储）。
 - `CREATE/DROP GROUP` 等价于 `CREATE ROLE`（无 LOGIN）；`GRANT ... TO GROUP`/`REVOKE ... FROM GROUP`
   按角色处理。
+- `COMMENT ON ROLE/TABLE/COLUMN/...` 会持久化注释，`shobj_description`/`obj_description`/
+  `col_description` 可读取；空串等同删除。
+- `CREATE/DROP DATABASE` 在单库模式下只做权限检查后空操作；`GRANT ... ON DATABASE/SCHEMA`
+  接受但不持久化。
 - `CREATE/ALTER ROLE` 持久化 `SUPERUSER`、`LOGIN`、`CREATEROLE`、`CREATEDB`；
   `SET SESSION AUTHORIZATION role|DEFAULT` 切换当前会话用户，未知角色返回 `42704`。
 - SCRAM 的凭据来自命令行，不落盘。

@@ -776,6 +776,32 @@ pub fn view_key(name: &str) -> Vec<u8> {
 
 /// 无主键表的 rowid 计数器：`!cat/rid/<table>` → 已分配的最大 rowid（i64 大端）。
 #[must_use]
+pub fn comment_key(object: &str) -> Vec<u8> {
+    let mut key = meta_prefix("cmt");
+    key.extend_from_slice(object.as_bytes());
+    key
+}
+
+pub fn put_comment(tx: &mut dyn WriteTransaction, object: &str, comment: &str) -> Result<()> {
+    tx.set(&comment_key(object), comment.as_bytes())?;
+    Ok(())
+}
+
+pub fn delete_comment(tx: &mut dyn WriteTransaction, object: &str) -> Result<()> {
+    tx.delete(&comment_key(object))?;
+    Ok(())
+}
+
+pub fn get_comment(tx: &dyn ReadTransaction, object: &str) -> Result<Option<String>> {
+    let Some(bytes) = tx.get(&comment_key(object))? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| Error::Corrupted("comment is not UTF-8".into()))
+}
+
+#[must_use]
 pub fn rowid_key(table: &str) -> Vec<u8> {
     let mut key = meta_prefix("rid");
     key.extend_from_slice(table.as_bytes());
@@ -2273,6 +2299,19 @@ pub fn create_role(tx: &mut dyn WriteTransaction, role: &Role) -> Result<()> {
 
 pub fn put_role(tx: &mut dyn WriteTransaction, role: &Role) -> Result<()> {
     tx.set(&role_key(&role.name), &encode_role(role))?;
+    Ok(())
+}
+
+pub fn rename_role(tx: &mut dyn WriteTransaction, old: &str, new: &str) -> Result<()> {
+    let Some(mut role) = get_role(tx, old)? else {
+        return Err(Error::RoleNotFound(old.to_string()));
+    };
+    if old == BOOTSTRAP_USER {
+        return Err(Error::RoleNotFound(old.to_string()));
+    }
+    tx.delete(&role_key(old))?;
+    role.name = new.to_string();
+    tx.set(&role_key(new), &encode_role(&role))?;
     Ok(())
 }
 

@@ -213,6 +213,11 @@ magic "DYCHG001"(8) | version u16 | since_csn u64 | to_csn u64
 - 快照是**读快照上的完整 KV 集合**，包含 Catalog、行、索引、序列、变更日志与 CSN 水位。
 - 重放变更时会补齐 `!chg/` 条目并推进 `!cat/meta/csn`，避免恢复后 CSN 回退。
 
+## 注释
+
+对象注释存放在 `!cat/cmt/<kind>:<name>`（UTF-8 文本），`kind` 为 `role`/`table`/`column` 等；
+空串或 `NULL` 删除键。注释不参与 CSN 之外的额外版本管理。
+
 ## 无主键表的行键
 
 - 有主键：`row_prefix(table) + encode_key(主键列...)`

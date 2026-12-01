@@ -136,6 +136,13 @@ impl ExecContext {
         Ok(catalog::get_role(tx, &self.user)?.is_some_and(|role| role.createrole))
     }
 
+    pub(crate) fn can_create_db(&self, tx: &dyn ReadTransaction) -> Result<bool> {
+        if self.is_superuser(tx)? {
+            return Ok(true);
+        }
+        Ok(catalog::get_role(tx, &self.user)?.is_some_and(|role| role.createdb))
+    }
+
     fn nextval(&mut self, name: &str) -> Result<i64> {
         let _guard = SEQUENCE_LOCK.lock().expect("sequence lock poisoned");
         let mut tx = self.engine.begin_write()?;
@@ -2822,7 +2829,32 @@ fn eval_function(
         "current_user" | "session_user" | "user" | "current_role" => {
             Ok(Value::Text(ctx.user().to_string()))
         }
-        "shobj_description" | "obj_description" | "col_description" => Ok(Value::Null),
+        "shobj_description" | "obj_description" | "col_description" => {
+            let Some(first) = args.first() else {
+                return Ok(Value::Null);
+            };
+            let value = eval(first, env, ctx, params)?;
+            let Value::Text(object_name) = value else {
+                return Ok(Value::Null);
+            };
+            let catalog_name = match args.get(1) {
+                Some(expr) => match eval(expr, env, ctx, params)? {
+                    Value::Text(value) => Some(value),
+                    _ => None,
+                },
+                None => None,
+            };
+            let prefix = match name {
+                "col_description" => "column",
+                _ if catalog_name.as_deref() == Some("pg_authid") => "role",
+                _ => "table",
+            };
+            let read = ctx.engine.begin_read()?;
+            Ok(
+                catalog::get_comment(&*read, &format!("{prefix}:{object_name}"))?
+                    .map_or(Value::Null, Value::Text),
+            )
+        }
         "pg_get_userbyid" => match args.first() {
             Some(expr) => match eval(expr, env, ctx, params)? {
                 Value::BigInt(oid) => {
@@ -5644,6 +5676,13 @@ pub(crate) fn execute_mutation(
             createrole,
             createdb,
         } => create_role(tx, ctx, name, superuser, login, createrole, createdb),
+        Statement::RenameRole { name, new_name } => {
+            if !ctx.can_create_role(tx.as_read())? {
+                return Err(Error::sql("42501", "permission denied to rename role"));
+            }
+            catalog::rename_role(tx, &name, &new_name)?;
+            Ok(QueryResult::empty())
+        }
         Statement::AlterRole {
             name,
             superuser,
@@ -5652,15 +5691,40 @@ pub(crate) fn execute_mutation(
             createdb,
         } => alter_role(tx, ctx, &name, superuser, login, createrole, createdb),
         Statement::DropRole { name, if_exists } => drop_role(tx, ctx, &name, if_exists),
+        Statement::Comment { object, comment } => {
+            if comment.as_deref().is_some_and(|text| !text.is_empty()) {
+                catalog::put_comment(tx, &object, comment.as_deref().unwrap_or_default())?;
+            } else {
+                catalog::delete_comment(tx, &object)?;
+            }
+            Ok(QueryResult::empty())
+        }
+        Statement::CreateDatabase { name } => {
+            if !ctx.can_create_db(tx.as_read())? {
+                return Err(Error::sql("42501", "permission denied to create database"));
+            }
+            let _ = name;
+            Ok(QueryResult::empty())
+        }
+        Statement::DropDatabase { name, .. } => {
+            if !ctx.can_create_db(tx.as_read())? {
+                return Err(Error::sql("42501", "permission denied to drop database"));
+            }
+            let _ = name;
+            Ok(QueryResult::empty())
+        }
         Statement::Grant {
             privileges,
             tables,
             grantees,
             schema,
+            grant_option,
         } => {
             if schema {
                 // 单 schema：schema 级授权视为空操作。
                 Ok(QueryResult::empty())
+            } else if grant_option {
+                Err(Error::sql("0A000", "WITH GRANT OPTION is not supported"))
             } else {
                 grant(tx, ctx, &privileges, &tables, &grantees)
             }
