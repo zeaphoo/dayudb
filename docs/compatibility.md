@@ -208,8 +208,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 已支持；表锁的 8 种模式简化为共享/排他两类兼容矩阵，`NOWAIT` 冲突返回 `55P03`。
 `ORDER BY` 后的 `SKIP LOCKED` 会先取全量、跳过已锁行、再截断到 `LIMIT`。
 
-`CREATE TABLE ... AS SELECT`、文本字面量到数值列的隐式转换、`VARCHAR(n)` 尾随空格截断、
-一元 `+` 已支持。
+`CREATE TABLE ... AS SELECT`（含 `(col1, col2, ...)` 列名列表）、文本字面量到数值列的隐式转换、
+`VARCHAR(n)` 尾随空格截断、一元 `+` 已支持。
 
 无主键表已支持：使用隐藏、表内单调的 rowid 作为行键，`SELECT *`/`t.*`/`RETURNING *`
 不暴露；物理快照与 CDC 重放保留计数器，逻辑 dump/restore 重新分配且不覆盖已恢复行；

@@ -230,3 +230,8 @@ scripts/pg-report test_setup boolean # 子集
 - `pg_size_bytes` 非法单位带 DETAIL/HINT，溢出/无限指数分别返回 `22003`。
 - `numeric` CAST 保留自然 scale，`VALUES (10::numeric)` 显示 `10` 而不是 `10.000000000`。
 - `dbsize` 成为第三个整文件通过的上游测试（前两个：`comments`、`infinite_recurse`）。
+
+## 批 15：CTAS 列名列表
+
+- `CREATE TABLE ctv_data (v, h, c, i, d) AS VALUES ...` 已支持。
+- `psql_crosstab` 从“建表语法失败”推进到 `to_char`/窗口函数缺失；窗口函数仍是冻结项。

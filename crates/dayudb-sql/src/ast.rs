@@ -12,6 +12,7 @@ pub enum Statement {
     },
     CreateTableAs {
         name: String,
+        columns: Option<Vec<String>>,
         query: Box<Query>,
         if_not_exists: bool,
     },

@@ -507,3 +507,28 @@ fn size_helpers_match_pg_boundaries() {
     assert!(error.detail().unwrap_or_default().contains("AB"));
     assert!(error.hint().unwrap_or_default().contains("Valid units"));
 }
+
+#[test]
+fn create_table_as_with_column_names() {
+    let mut session = session();
+    session
+        .execute(
+            "CREATE TABLE ctv (v, h, i) AS VALUES ('a', 'x', 1), ('b', 'y', 2)",
+            &[],
+        )
+        .unwrap();
+    let result = session.query("SELECT * FROM ctv ORDER BY v", &[]).unwrap();
+    assert_eq!(
+        result
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["v", "h", "i"]
+    );
+    assert_eq!(result.rows.len(), 2);
+    let error = session
+        .query("CREATE TABLE bad (a, b) AS SELECT 1", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42601");
+}

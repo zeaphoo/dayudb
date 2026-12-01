@@ -5580,9 +5580,18 @@ pub(crate) fn execute_mutation(
     match statement {
         Statement::CreateTableAs {
             name,
+            columns,
             query,
             if_not_exists,
-        } => create_table_as(tx, ctx, name, &query, if_not_exists, params),
+        } => create_table_as(
+            tx,
+            ctx,
+            name,
+            columns.as_deref(),
+            &query,
+            if_not_exists,
+            params,
+        ),
         Statement::CreateTable {
             name,
             columns,
@@ -5892,6 +5901,7 @@ fn create_table_as(
     tx: &mut dyn WriteTransaction,
     ctx: &mut ExecContext,
     name: String,
+    column_names: Option<&[String]>,
     query: &Query,
     if_not_exists: bool,
     params: &[Value],
@@ -5908,9 +5918,22 @@ fn create_table_as(
         ));
     }
     let relation = execute_query(tx.as_read(), ctx, query, params)?;
+    if let Some(names) = column_names {
+        if names.len() != relation.columns.len() {
+            return Err(Error::sql(
+                "42601",
+                format!(
+                    "CREATE TABLE AS specifies {} column names but query has {} columns",
+                    names.len(),
+                    relation.columns.len()
+                ),
+            ));
+        }
+    }
     let mut columns = Vec::with_capacity(relation.columns.len());
-    for column in &relation.columns {
-        let mut definition = catalog::Column::plain(&column.name, column.ty, false, None);
+    for (index, column) in relation.columns.iter().enumerate() {
+        let column_name = column_names.map_or(column.name.as_str(), |names| names[index].as_str());
+        let mut definition = catalog::Column::plain(column_name, column.ty, false, None);
         if let Some(declared) = &column.declared.name {
             definition.declared_type = declared.clone();
             definition.type_modifier = column.declared.modifier;

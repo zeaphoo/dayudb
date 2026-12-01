@@ -881,10 +881,53 @@ impl Parser<'_> {
     fn parse_create_table(&mut self) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.object_name()?;
+        let mut columns = None;
+        if self.eat_symbol("(") {
+            let saved = self.pos;
+            let mut names = Vec::new();
+            let mut ok = true;
+            loop {
+                match self.peek() {
+                    TokenKind::Word(_) | TokenKind::QuotedIdent(_) => match self.ident() {
+                        Ok(name) => names.push(name),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+                if self.eat_symbol(",") {
+                    continue;
+                }
+                if self.eat_symbol(")") && self.eat_word("as") {
+                    columns = Some(names);
+                } else {
+                    ok = false;
+                }
+                break;
+            }
+            if columns.is_some() {
+                let query = self.parse_query()?;
+                return Ok(Statement::CreateTableAs {
+                    name,
+                    columns,
+                    query: Box::new(query),
+                    if_not_exists,
+                });
+            }
+            // 回退到 `(` 之前，让普通列定义路径继续。
+            self.pos = saved - 1;
+            let _ = ok;
+        }
         if self.eat_word("as") {
             let query = self.parse_query()?;
             return Ok(Statement::CreateTableAs {
                 name,
+                columns,
                 query: Box::new(query),
                 if_not_exists,
             });
