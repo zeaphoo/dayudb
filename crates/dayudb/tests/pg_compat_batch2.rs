@@ -573,7 +573,7 @@ fn role_options_and_session_authorization() {
 fn keyword_functions_and_description_helpers() {
     let mut session = session();
     assert_eq!(text(&mut session, "SELECT current_user"), "dayudb");
-    assert_eq!(text(&mut session, "SELECT current_schema"), "main");
+    assert_eq!(text(&mut session, "SELECT current_schema"), "public");
     assert_eq!(text(&mut session, "SELECT current_database"), "main");
     assert_eq!(
         text(

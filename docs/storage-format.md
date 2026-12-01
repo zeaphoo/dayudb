@@ -216,7 +216,29 @@ magic "DYCHG001"(8) | version u16 | since_csn u64 | to_csn u64
 ## Schema
 
 Schema 元数据存放在 `!cat/sc/<name>`（name、owner）；`public`/`main` 为内建 schema。
-带 schema 的对象名以 `schema.table` 形式进入 catalog/行前缀。
+带 schema 的对象名以 `schema.table` 形式进入 catalog/行前缀；`public`/`main` 规范化为
+裸名，`main` 仅作读兼容别名。
+
+### Schema rename 的键迁移
+
+`ALTER SCHEMA ... RENAME` 在单个写事务内按前缀搬移：
+
+| 数据 | 键 |
+| --- | --- |
+| 表元数据 | `!cat/tb/<schema.table>` |
+| 行 | `!tb/<schema.table>/id/...` |
+| 索引元数据/数据 | `!cat/ix/<schema.index>`、`!ix/<schema.index>/v/...` |
+| 无主键计数器 | `!cat/rid/<schema.table>` |
+| 分区键/子表 | `!cat/pk/<table>`、`!cat/pt/<child>`（child/parent 同步改名） |
+| 统计 | `!cat/st/<table>`（值不内嵌表名） |
+| 注释 | `!cat/cmt/<kind>:<name>`（`table:`/`column:` 等前缀） |
+| 授权/触发器 | `!cat/gr/...`、`!cat/tg/...` |
+| 序列 | `!seq/<schema.seq>` |
+| 视图/物化视图 | `!cat/vw/...`、`!cat/mv/...`、`mv/<name>/r/...` |
+| 类型/域/函数 | `!cat/en/...`、`!cat/dm/...`、`!cat/fn/...` |
+
+搬移是 O(rows)；失败时事务回滚。视图 SQL、列默认值、CHECK 表达式中的 schema
+限定名用 token 级重写，避免误改字符串/注释。
 
 ## 注释
 

@@ -71,7 +71,7 @@
 | `CREATE/DROP TABLESPACE`、`TABLESPACE` 子句 | ◐ | 接受为空操作 |
 | `ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON` | ◐ | 接受为空操作 |
 | `CREATE TEMP TABLE` | ◐ | 按普通表处理（无会话隔离） |
-| Schema | `CREATE/ALTER/DROP SCHEMA`、`schema.table` 限定对象、`search_path` | ◐ | 未限定名按 `search_path` 解析；schema rename 仍 `0A000` |
+| Schema | `CREATE/ALTER/DROP SCHEMA`、`schema.table`、`search_path`、`ALTER SCHEMA RENAME` | ✅ | 规范名 `public`/`main`；未限定名按路径解析；rename 迁移数据与依赖对象 |
 | 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES` | ◐ | 父表 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 覆盖子表；无裁剪、无 `ATTACH/DETACH`、无 `DEFAULT`/`HASH` 分区；父表 `CREATE INDEX`/`MERGE`/`ON CONFLICT` 报 `0A000`（在子表上操作） |
 | 优化 | `ANALYZE`、`EXPLAIN`、`EXPLAIN ANALYZE` | ✅ | 无 `EXPLAIN (BUFFERS)` |
 | 会话 | `SET`/`SHOW`/`RESET` | ✅ | 白名单与语义见 `compatibility.md` 8.6；`DateStyle` 支持 ISO/Postgres/SQL/German；`SET LOCAL` 事务内有效 |

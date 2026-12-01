@@ -672,6 +672,7 @@ impl Session {
                 .map(|item| item.trim().to_string())
                 .filter(|item| !item.is_empty())
                 .collect(),
+            self.ctx.user(),
         );
         crate::value::set_date_style(settings.get("datestyle").map_or("ISO, MDY", String::as_str));
         self.ctx.set_settings(settings);
@@ -949,28 +950,6 @@ impl Session {
                     return Ok(QueryResult::empty());
                 }
                 let (name, value) = settings::set(&name, &value)?;
-                if name == "search_path" {
-                    let validate = |read: &dyn dayudb_storage::ReadTransaction| {
-                        for schema in value.split(',') {
-                            let schema = schema.trim();
-                            if !matches!(schema, "main" | "public")
-                                && dayudb_catalog::get_schema(read, schema)?.is_none()
-                            {
-                                return Err(Error::sql(
-                                    "3F000",
-                                    format!("schema \"{schema}\" does not exist"),
-                                ));
-                            }
-                        }
-                        Ok(())
-                    };
-                    if let Some(tx) = self.tx.as_ref() {
-                        validate(tx.as_read())?;
-                    } else {
-                        let read = self.engine.begin_read()?;
-                        validate(&*read)?;
-                    }
-                }
                 if local {
                     if self.tx.is_none() {
                         return Err(Error::sql(

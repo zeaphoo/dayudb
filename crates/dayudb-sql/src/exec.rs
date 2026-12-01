@@ -10,53 +10,184 @@ static SEQUENCE_LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static SEARCH_PATH: std::cell::RefCell<Vec<String>> =
-        std::cell::RefCell::new(vec!["main".to_string()]);
+        std::cell::RefCell::new(vec!["public".to_string()]);
 }
 
-pub(crate) fn set_search_path(path: Vec<String>) {
-    SEARCH_PATH.with(|current| *current.borrow_mut() = path);
+/// 把设置里的原始 `search_path` 展开成实际路径：`$user` 替换为当前用户。
+pub(crate) fn set_search_path(path: Vec<String>, user: &str) {
+    let expanded = path
+        .into_iter()
+        .map(|element| {
+            if element.eq_ignore_ascii_case("$user") {
+                user.to_string()
+            } else {
+                element
+            }
+        })
+        .collect();
+    SEARCH_PATH.with(|current| *current.borrow_mut() = expanded);
 }
 
 fn search_path() -> Vec<String> {
     SEARCH_PATH.with(|current| current.borrow().clone())
 }
 
-fn resolve_relation_read(tx: &dyn ReadTransaction, name: &str) -> Result<String> {
-    if name.contains('.') {
-        return Ok(name.to_string());
+/// 规范名：`public`/`main` 与裸名共用存储键，其他 schema 保留 `schema.name`。
+pub(crate) fn canonical_relation_name(name: &str) -> String {
+    match name.split_once('.') {
+        Some(("public" | "main", base)) => base.to_string(),
+        _ => name.to_string(),
     }
-    if catalog::get_table(tx, name)?.is_some()
+}
+
+fn relation_exists(tx: &dyn ReadTransaction, name: &str) -> Result<bool> {
+    Ok(catalog::get_table(tx, name)?.is_some()
         || catalog::get_view(tx, name)?.is_some()
-        || catalog::get_materialized_view(tx, name)?.is_some()
-    {
-        return Ok(name.to_string());
+        || catalog::get_materialized_view(tx, name)?.is_some())
+}
+
+fn resolve_sequence_read(tx: &dyn ReadTransaction, name: &str) -> Result<String> {
+    if name.contains('.') {
+        let canonical = canonical_relation_name(name);
+        if catalog::get_sequence(tx, &canonical)?.is_some() {
+            return Ok(canonical);
+        }
+        if catalog::get_sequence(tx, name)?.is_some() {
+            return Ok(name.to_string());
+        }
+        return Ok(canonical);
     }
     for schema in search_path() {
-        if matches!(schema.as_str(), "main" | "public") {
-            continue;
-        }
-        let candidate = format!("{schema}.{name}");
-        if ensure_schema(tx, &candidate).is_ok()
-            && (catalog::get_table(tx, &candidate)?.is_some()
-                || catalog::get_view(tx, &candidate)?.is_some()
-                || catalog::get_materialized_view(tx, &candidate)?.is_some())
-        {
+        let candidate = canonical_relation_name(&format!("{schema}.{name}"));
+        if catalog::get_sequence(tx, &candidate)?.is_some() {
             return Ok(candidate);
+        }
+        if matches!(schema.as_str(), "public" | "main") {
+            let legacy = format!("{schema}.{name}");
+            if catalog::get_sequence(tx, &legacy)?.is_some() {
+                return Ok(legacy);
+            }
         }
     }
     Ok(name.to_string())
 }
 
-fn resolve_relation_write(name: &str) -> String {
+fn resolve_type_read(tx: &dyn ReadTransaction, name: &str) -> Result<String> {
     if name.contains('.') {
-        return name.to_string();
-    }
-    match search_path().into_iter().next() {
-        Some(schema) if !matches!(schema.as_str(), "main" | "public") => {
-            format!("{schema}.{name}")
+        ensure_schema(tx, name)?;
+        let canonical = canonical_relation_name(name);
+        if catalog::get_enum(tx, &canonical)?.is_some()
+            || catalog::get_domain(tx, &canonical)?.is_some()
+        {
+            return Ok(canonical);
         }
+        if catalog::get_enum(tx, name)?.is_some() || catalog::get_domain(tx, name)?.is_some() {
+            return Ok(name.to_string());
+        }
+        return Ok(canonical);
+    }
+    for schema in search_path() {
+        let candidate = canonical_relation_name(&format!("{schema}.{name}"));
+        if catalog::get_enum(tx, &candidate)?.is_some()
+            || catalog::get_domain(tx, &candidate)?.is_some()
+        {
+            return Ok(candidate);
+        }
+        if matches!(schema.as_str(), "public" | "main") {
+            let legacy = format!("{schema}.{name}");
+            if catalog::get_enum(tx, &legacy)?.is_some()
+                || catalog::get_domain(tx, &legacy)?.is_some()
+            {
+                return Ok(legacy);
+            }
+        }
+    }
+    Ok(name.to_string())
+}
+
+fn resolve_index_read(tx: &dyn ReadTransaction, name: &str) -> Result<String> {
+    if name.contains('.') {
+        let canonical = canonical_relation_name(name);
+        if catalog::get_index(tx, &canonical)?.is_some() {
+            return Ok(canonical);
+        }
+        if catalog::get_index(tx, name)?.is_some() {
+            return Ok(name.to_string());
+        }
+        return Ok(canonical);
+    }
+    for schema in search_path() {
+        let candidate = canonical_relation_name(&format!("{schema}.{name}"));
+        if catalog::get_index(tx, &candidate)?.is_some() {
+            return Ok(candidate);
+        }
+        if matches!(schema.as_str(), "public" | "main") {
+            let legacy = format!("{schema}.{name}");
+            if catalog::get_index(tx, &legacy)?.is_some() {
+                return Ok(legacy);
+            }
+        }
+    }
+    Ok(name.to_string())
+}
+
+fn relation_name_in_schema(table: &str, name: &str) -> String {
+    if name.contains('.') {
+        return canonical_relation_name(name);
+    }
+    match table.rsplit_once('.') {
+        Some((schema, _)) if !matches!(schema, "public" | "main") => format!("{schema}.{name}"),
         _ => name.to_string(),
     }
+}
+
+fn resolve_relation_read(tx: &dyn ReadTransaction, name: &str) -> Result<Option<String>> {
+    if name.contains('.') {
+        ensure_schema(tx, name)?;
+        let canonical = canonical_relation_name(name);
+        if relation_exists(tx, &canonical)? {
+            return Ok(Some(canonical));
+        }
+        // 兼容旧版本已经写入的 `public.x` / `main.x` 元数据。
+        if relation_exists(tx, name)? {
+            return Ok(Some(name.to_string()));
+        }
+        return Ok(None);
+    }
+    for schema in search_path() {
+        let candidate = canonical_relation_name(&format!("{schema}.{name}"));
+        if relation_exists(tx, &candidate)? {
+            return Ok(Some(candidate));
+        }
+        // 旧数据里 `public.x`/`main.x` 可能与裸名并存；只在对应 schema 位于路径中时回退。
+        if matches!(schema.as_str(), "public" | "main") {
+            let legacy = format!("{schema}.{name}");
+            if relation_exists(tx, &legacy)? {
+                return Ok(Some(legacy));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_relation_write(tx: &dyn ReadTransaction, name: &str) -> Result<String> {
+    if name.contains('.') {
+        let canonical = canonical_relation_name(name);
+        ensure_schema(tx, &canonical)?;
+        return Ok(canonical);
+    }
+    for schema in search_path() {
+        if matches!(schema.as_str(), "public" | "main") {
+            return Ok(name.to_string());
+        }
+        if catalog::get_schema(tx, &schema)?.is_some() {
+            return Ok(format!("{schema}.{name}"));
+        }
+    }
+    Err(Error::sql(
+        "3F000",
+        "no schema has been selected to create in",
+    ))
 }
 use std::time::Instant;
 
@@ -204,6 +335,8 @@ impl ExecContext {
     fn nextval(&mut self, name: &str) -> Result<i64> {
         let _guard = SEQUENCE_LOCK.lock().expect("sequence lock poisoned");
         let mut tx = self.engine.begin_write()?;
+        let name = resolve_sequence_read(&*tx, name)?;
+        let name = name.as_str();
         let mut sequence = catalog::get_sequence(&*tx, name)?
             .ok_or_else(|| Error::sql("42P01", format!("sequence \"{name}\" does not exist")))?;
         let next = if !sequence.called {
@@ -241,6 +374,8 @@ impl ExecContext {
     fn setval(&mut self, name: &str, value: i64) -> Result<i64> {
         let _guard = SEQUENCE_LOCK.lock().expect("sequence lock poisoned");
         let mut tx = self.engine.begin_write()?;
+        let name = resolve_sequence_read(&*tx, name)?;
+        let name = name.as_str();
         let mut sequence = catalog::get_sequence(&*tx, name)?
             .ok_or_else(|| Error::sql("42P01", format!("sequence \"{name}\" does not exist")))?;
         sequence.current = value;
@@ -543,7 +678,10 @@ fn execute_select(
 
     let from = match &select.from {
         Some(FromItem::Table { name, alias, .. }) if select.filter.is_some() => {
-            if let Some(table) = catalog::get_table(rt, name)? {
+            let table = resolve_relation_read(rt, name)?
+                .and_then(|name| catalog::get_table(rt, &name).transpose())
+                .transpose()?;
+            if let Some(table) = table {
                 let plan = estimate_access(rt, &table, select.filter.as_ref(), params)?;
                 if let AccessPath::Index(index) = plan.path {
                     scan_table_index(
@@ -551,7 +689,7 @@ fn execute_select(
                         ctx,
                         &table,
                         &index,
-                        alias.as_deref().unwrap_or(name),
+                        alias.as_deref().unwrap_or(&table.name),
                         select.filter.as_ref(),
                         params,
                     )?
@@ -929,20 +1067,29 @@ fn scan_table_rows(
     else {
         return Ok(None);
     };
-    let Some(table) = catalog::get_table(rt, name)? else {
+    let Some(resolved) = resolve_relation_read(rt, name)? else {
         return Ok(None);
     };
-    if catalog::get_partition_key(rt, name)?.is_some() {
+    let Some(table) = catalog::get_table(rt, &resolved)? else {
+        return Ok(None);
+    };
+    if catalog::get_partition_key(rt, &resolved)?.is_some() {
         return Ok(None);
     }
     require_privilege(rt, ctx, &table, Privilege::Select)?;
-    let qualifier = alias.clone().unwrap_or_else(|| name.clone());
+    let qualifier = alias.clone().unwrap_or_else(|| {
+        resolved
+            .rsplit('.')
+            .next()
+            .unwrap_or(resolved.as_str())
+            .to_string()
+    });
     let mut columns = table_column_meta(&table, Some(qualifier));
     apply_column_aliases(&mut columns, alias_columns.as_deref())?;
     let output_columns = select_output_columns(select, &columns, params, Some(rt))?;
     let policy = row_policy(rt, ctx, &table, PolicyCommand::Select, false)?;
 
-    let prefix = catalog::row_prefix(name);
+    let prefix = catalog::row_prefix(&resolved);
     let start = after.map_or(Bound::Included(prefix.clone()), |key| {
         Bound::Excluded(key.to_vec())
     });
@@ -3596,12 +3743,48 @@ fn eval_function(
 
         "current_database" | "current_catalog" => Ok(Value::Text("main".into())),
         "getdatabaseencoding" => Ok(Value::Text("UTF8".into())),
-        "current_schema" => Ok(Value::Text(
-            search_path()
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| "main".to_string()),
-        )),
+        "current_schemas" => {
+            let include_implicit = match args.first() {
+                Some(arg) => eval(arg, env, ctx, params)?.truth() == Some(true),
+                None => false,
+            };
+            let read = ctx.engine.begin_read()?;
+            let mut names = Vec::new();
+            if include_implicit {
+                names.push("pg_catalog".to_string());
+            }
+            for schema in search_path() {
+                if matches!(schema.as_str(), "public" | "main") {
+                    if !names.iter().any(|name| name == "public") {
+                        names.push("public".to_string());
+                    }
+                } else if catalog::get_schema(&*read, &schema)?.is_some()
+                    && !names.iter().any(|name| name == &schema)
+                {
+                    names.push(schema);
+                }
+            }
+            Ok(Value::Text(format!("{{{}}}", names.join(","))))
+        }
+        "current_schema" => {
+            let read = ctx.engine.begin_read()?;
+            let mut first = None;
+            for schema in search_path() {
+                if matches!(schema.as_str(), "public" | "main")
+                    || catalog::get_schema(&*read, &schema)?.is_some()
+                {
+                    first = Some(schema);
+                    break;
+                }
+            }
+            Ok(match first {
+                Some(schema) if matches!(schema.as_str(), "public" | "main") => {
+                    Value::Text("public".into())
+                }
+                Some(schema) => Value::Text(schema),
+                None => Value::Null,
+            })
+        }
         "pg_backend_pid" => Ok(Value::BigInt(std::process::id() as i64)),
         "count" | "sum" | "avg" | "min" | "max" => Err(Error::sql(
             "42803",
@@ -4885,9 +5068,8 @@ fn static_type(
             }),
             "nextval" | "currval" | "setval" | "pg_backend_pid" | "row_number" | "rank"
             | "dense_rank" | "_pg_expandarray" => Ok(ColumnType::BigInt),
-            "version" | "current_database" | "current_catalog" | "current_schema" => {
-                Ok(ColumnType::Text)
-            }
+            "version" | "current_database" | "current_catalog" | "current_schema"
+            | "current_schemas" => Ok(ColumnType::Text),
             "current_user"
             | "session_user"
             | "user"
@@ -5290,7 +5472,12 @@ fn load_relation(
             keys,
         });
     }
-    let resolved_name = resolve_relation_read(rt, name)?;
+    let Some(resolved_name) = resolve_relation_read(rt, name)? else {
+        return Err(Error::sql(
+            "42P01",
+            format!("relation \"{name}\" does not exist"),
+        ));
+    };
     let name = resolved_name.as_str();
     if let Some(table) = catalog::get_table(rt, name)? {
         require_privilege(rt, ctx, &table, Privilege::Select)?;
@@ -5564,6 +5751,8 @@ fn relation_columns(
     ) {
         return Ok(pg_tables_columns(alias.unwrap_or(name)));
     }
+    let resolved = resolve_relation_read(rt, name)?;
+    let name = resolved.as_deref().unwrap_or(name);
     if let Some(materialized) = catalog::get_materialized_view(rt, name)? {
         let qualifier = Some(alias.unwrap_or(name).to_string());
         return Ok(materialized
@@ -6273,6 +6462,7 @@ pub(crate) fn execute_mutation(
         } => alter_role(tx, ctx, &name, superuser, login, createrole, createdb),
         Statement::DropRole { name, if_exists } => drop_role(tx, ctx, &name, if_exists),
         Statement::Comment { object, comment } => {
+            let object = normalize_comment_object(&object);
             if comment.as_deref().is_some_and(|text| !text.is_empty()) {
                 catalog::put_comment(tx, &object, comment.as_deref().unwrap_or_default())?;
             } else {
@@ -6290,7 +6480,11 @@ pub(crate) fn execute_mutation(
             if_exists,
             cascade,
         } => drop_schema(tx, ctx, &name, if_exists, cascade),
-        Statement::AlterSchema { name, owner } => alter_schema(tx, ctx, &name, owner),
+        Statement::AlterSchema {
+            name,
+            owner,
+            rename,
+        } => alter_schema(tx, ctx, &name, owner, rename),
         Statement::CreateDatabase { name } => {
             if !ctx.can_create_db(tx.as_read())? {
                 return Err(Error::sql("42501", "permission denied to create database"));
@@ -6541,6 +6735,7 @@ fn resolve_column_type(tx: &dyn ReadTransaction, column: &ColumnDef) -> Result<R
             checks: Vec::new(),
         });
     };
+    let type_name = &canonical_relation_name(type_name);
     if let Some(value) = catalog::get_enum(tx, type_name)? {
         let _ = value;
         return Ok(ResolvedColumn {
@@ -6582,8 +6777,7 @@ fn create_table_as(
     if_not_exists: bool,
     params: &[Value],
 ) -> Result<QueryResult> {
-    let name = resolve_relation_write(&name);
-    ensure_schema(tx.as_read(), &name)?;
+    let name = resolve_relation_write(tx.as_read(), &name)?;
     ensure_schema(tx.as_read(), &name)?;
     if catalog::get_table(tx.as_read(), &name)?.is_some()
         || catalog::get_view(tx.as_read(), &name)?.is_some()
@@ -6656,8 +6850,7 @@ fn create_table(
     partition_by: Option<(String, PartitionKind)>,
     if_not_exists: bool,
 ) -> Result<QueryResult> {
-    let name = resolve_relation_write(&name);
-    ensure_schema(tx.as_read(), &name)?;
+    let name = resolve_relation_write(tx.as_read(), &name)?;
     if catalog::get_table(tx.as_read(), &name)?.is_some()
         || catalog::get_view(tx.as_read(), &name)?.is_some()
     {
@@ -6907,8 +7100,7 @@ fn create_view(
     sql: String,
     or_replace: bool,
 ) -> Result<QueryResult> {
-    let name = resolve_relation_write(&name);
-    ensure_schema(tx.as_read(), &name)?;
+    let name = resolve_relation_write(tx.as_read(), &name)?;
     if catalog::get_table(tx.as_read(), &name)?.is_some() {
         return Err(Error::sql(
             "42P07",
@@ -6934,7 +7126,16 @@ fn create_view(
 }
 
 fn drop_view(tx: &mut dyn WriteTransaction, name: &str, if_exists: bool) -> Result<QueryResult> {
-    if !catalog::drop_view(tx, name)? {
+    let Some(name) = resolve_relation_read(tx.as_read(), name)? else {
+        if if_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P01",
+            format!("view \"{name}\" does not exist"),
+        ));
+    };
+    if !catalog::drop_view(tx, &name)? {
         if if_exists {
             return Ok(QueryResult::empty());
         }
@@ -6957,6 +7158,7 @@ fn create_sequence(
     max: Option<i64>,
     cycle: bool,
 ) -> Result<QueryResult> {
+    let name = resolve_relation_write(tx.as_read(), &name)?;
     if catalog::get_sequence(tx.as_read(), &name)?.is_some() {
         if if_not_exists {
             return Ok(QueryResult::empty());
@@ -6999,6 +7201,8 @@ fn drop_sequence(
     name: &str,
     if_exists: bool,
 ) -> Result<QueryResult> {
+    let name = resolve_sequence_read(tx.as_read(), name)?;
+    let name = name.as_str();
     if !catalog::drop_sequence(tx, name)? {
         if if_exists {
             return Ok(QueryResult::empty());
@@ -7028,7 +7232,12 @@ fn ensure_schema(tx: &dyn ReadTransaction, name: &str) -> Result<()> {
 }
 
 fn load_table(tx: &dyn ReadTransaction, name: &str) -> Result<Table> {
-    let name = resolve_relation_read(tx, name)?;
+    let Some(name) = resolve_relation_read(tx, name)? else {
+        return Err(Error::sql(
+            "42P01",
+            format!("relation \"{name}\" does not exist"),
+        ));
+    };
     ensure_schema(tx, &name)?;
     catalog::get_table(tx, &name)?
         .ok_or_else(|| Error::sql("42P01", format!("relation \"{name}\" does not exist")))
@@ -8576,6 +8785,8 @@ fn create_index(
     if_not_exists: bool,
     predicate: Option<String>,
 ) -> Result<QueryResult> {
+    let table = load_table(tx.as_read(), table_name)?;
+    let name = relation_name_in_schema(&table.name, &name);
     if catalog::get_index(tx.as_read(), &name)?.is_some() {
         if if_not_exists {
             return Ok(QueryResult::empty());
@@ -8585,9 +8796,8 @@ fn create_index(
             format!("index \"{name}\" already exists"),
         ));
     }
-    let table = load_table(tx.as_read(), table_name)?;
     require_owner(tx.as_read(), ctx, &table)?;
-    if catalog::get_partition_key(tx.as_read(), table_name)?.is_some() {
+    if catalog::get_partition_key(tx.as_read(), &table.name)?.is_some() {
         return Err(Error::sql(
             "0A000",
             "CREATE INDEX on partitioned tables is not supported; create the index on each partition",
@@ -8611,7 +8821,7 @@ fn create_index(
     }
     let index = Index {
         name: name.clone(),
-        table: table_name.to_string(),
+        table: table.name.clone(),
         columns: index_columns,
         unique,
         predicate: predicate.clone(),
@@ -8619,7 +8829,7 @@ fn create_index(
     if let Some(text) = &predicate {
         crate::parser::parse_expression(text)?;
     }
-    tx.lock(&table_lock_key(table_name), true)?;
+    tx.lock(&table_lock_key(&table.name), true)?;
     for (key, row) in scan_rows(tx.as_read(), &table)? {
         if !index_predicate_allows(&index, &table, &row, ctx)? {
             continue;
@@ -8648,6 +8858,8 @@ fn drop_index(
     name: &str,
     if_exists: bool,
 ) -> Result<QueryResult> {
+    let name = resolve_index_read(tx.as_read(), name)?;
+    let name = name.as_str();
     if let Some(index) = catalog::get_index(tx.as_read(), name)? {
         let table = load_table(tx.as_read(), &index.table)?;
         require_owner(tx.as_read(), ctx, &table)?;
@@ -8734,6 +8946,26 @@ fn expand_privileges(names: &[String]) -> Result<Vec<Privilege>> {
     Ok(privileges)
 }
 
+fn normalize_comment_object(object: &str) -> String {
+    let Some((kind, name)) = object.split_once(':') else {
+        return object.to_string();
+    };
+    match kind {
+        "table" | "view" | "materialized view" | "index" | "sequence" | "type" | "domain" => {
+            format!("{kind}:{}", canonical_relation_name(name))
+        }
+        "column" => {
+            // `column:t.c`：只规范化两段中的表名；三段名不在当前 parser 范围。
+            if let Some((table, column)) = name.rsplit_once('.') {
+                format!("column:{}.{column}", canonical_relation_name(table))
+            } else {
+                object.to_string()
+            }
+        }
+        _ => object.to_string(),
+    }
+}
+
 fn create_schema(
     tx: &mut dyn WriteTransaction,
     ctx: &ExecContext,
@@ -8741,9 +8973,6 @@ fn create_schema(
     owner: Option<String>,
     if_not_exists: bool,
 ) -> Result<QueryResult> {
-    if !ctx.can_create_db(tx.as_read())? {
-        return Err(Error::sql("42501", "permission denied to create schema"));
-    }
     if catalog::get_schema(tx.as_read(), &name)?.is_some() {
         if if_not_exists {
             return Ok(QueryResult::empty());
@@ -8754,6 +8983,12 @@ fn create_schema(
         ));
     }
     let owner = owner.unwrap_or_else(|| ctx.user().to_string());
+    if owner != ctx.user() && !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql(
+            "42501",
+            "must be superuser to create a schema for another role",
+        ));
+    }
     if catalog::get_role(tx.as_read(), &owner)?.is_none() {
         return Err(Error::sql(
             "42704",
@@ -8769,6 +9004,7 @@ fn alter_schema(
     ctx: &ExecContext,
     name: &str,
     owner: Option<String>,
+    rename: Option<String>,
 ) -> Result<QueryResult> {
     let Some(mut schema) = catalog::get_schema(tx.as_read(), name)? else {
         return Err(Error::sql(
@@ -8778,6 +9014,9 @@ fn alter_schema(
     };
     if !ctx.is_superuser(tx.as_read())? && schema.owner != ctx.user() {
         return Err(Error::sql("42501", "must be owner of schema"));
+    }
+    if let Some(rename) = rename {
+        return rename_schema(tx, ctx, &schema, &rename);
     }
     if let Some(owner) = owner {
         if catalog::get_role(tx.as_read(), &owner)?.is_none() {
@@ -8789,6 +9028,296 @@ fn alter_schema(
         schema.owner = owner;
         catalog::put_schema(tx, &schema)?;
     }
+    Ok(QueryResult::empty())
+}
+
+fn rename_prefixed(name: &str, old: &str, new: &str) -> Option<String> {
+    let prefix = format!("{old}.");
+    name.strip_prefix(&prefix)
+        .map(|suffix| format!("{new}.{suffix}"))
+}
+
+fn rewrite_schema_qualifiers(sql: &str, old: &str, new: &str) -> Result<String> {
+    let tokens = crate::lexer::lex(sql)?;
+    let quoted = format!("\"{}\"", new.replace('"', "\"\""));
+    let replacement = if needs_quoting(new) {
+        quoted.as_str()
+    } else {
+        new
+    };
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        match &token.kind {
+            crate::lexer::TokenKind::Word(word) if word.eq_ignore_ascii_case(old) => {}
+            crate::lexer::TokenKind::QuotedIdent(word) if word == old => {}
+            _ => continue,
+        }
+        let Some(next) = tokens.get(index + 1) else {
+            continue;
+        };
+        if !next.is_symbol(".") || token.pos < last || next.pos + 1 > sql.len() {
+            continue;
+        }
+        out.push_str(&sql[last..token.pos]);
+        out.push_str(replacement);
+        out.push('.');
+        last = next.pos + 1;
+    }
+    out.push_str(&sql[last..]);
+    Ok(out)
+}
+
+fn rename_schema(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    schema: &catalog::Schema,
+    new_name: &str,
+) -> Result<QueryResult> {
+    if matches!(schema.name.as_str(), "main" | "public") {
+        return Err(Error::sql("2BP01", "cannot rename a system schema"));
+    }
+    if new_name == schema.name {
+        return Ok(QueryResult::empty());
+    }
+    if matches!(new_name, "pg_catalog" | "information_schema") {
+        return Err(Error::sql(
+            "42939",
+            format!("unacceptable schema name \"{new_name}\""),
+        ));
+    }
+    if catalog::get_schema(tx.as_read(), new_name)?.is_some() {
+        return Err(Error::sql(
+            "42P07",
+            format!("schema \"{new_name}\" already exists"),
+        ));
+    }
+    if !ctx.is_superuser(tx.as_read())? && schema.owner != ctx.user() {
+        return Err(Error::sql("42501", "must be owner of schema"));
+    }
+    let old = schema.name.clone();
+    let prefix = format!("{old}.");
+    catalog::put_schema(
+        tx,
+        &catalog::Schema {
+            name: new_name.to_string(),
+            owner: schema.owner.clone(),
+        },
+    )?;
+
+    let tables: Vec<String> = catalog::list_tables(tx.as_read())?
+        .into_iter()
+        .map(|table| table.name)
+        .filter(|name| name.starts_with(&prefix))
+        .collect();
+    for old_table in tables {
+        let Some(new_table) = rename_prefixed(&old_table, &old, new_name) else {
+            continue;
+        };
+        let table = load_table(tx.as_read(), &old_table)?;
+        move_relation(tx, table, new_table)?;
+    }
+
+    // 分区父子记录在表搬移后统一修正，避免移动顺序影响父名。
+    for mut child in catalog::list_all_partition_children(tx.as_read())? {
+        let old_key = child.child.clone();
+        if let Some(name) = rename_prefixed(&child.child, &old, new_name) {
+            child.child = name;
+        }
+        if let Some(name) = rename_prefixed(&child.parent, &old, new_name) {
+            child.parent = name;
+        }
+        if child.child != old_key {
+            catalog::drop_partition_child(tx, &old_key)?;
+        }
+        catalog::put_partition_child(tx, &child)?;
+    }
+
+    let views: Vec<catalog::View> = catalog::list_views(tx.as_read())?
+        .into_iter()
+        .filter(|view| view.name.starts_with(&prefix))
+        .collect();
+    for view in views {
+        let Some(new_view) = rename_prefixed(&view.name, &old, new_name) else {
+            continue;
+        };
+        let sql = rewrite_schema_qualifiers(&view.sql, &old, new_name)?;
+        catalog::drop_view(tx, &view.name)?;
+        catalog::replace_view(
+            tx,
+            &catalog::View {
+                name: new_view,
+                sql,
+                columns: view.columns,
+            },
+        )?;
+    }
+
+    let materialized: Vec<catalog::MaterializedView> =
+        catalog::list_materialized_views(tx.as_read())?
+            .into_iter()
+            .filter(|view| view.name.starts_with(&prefix))
+            .collect();
+    for view in materialized {
+        let Some(new_view) = rename_prefixed(&view.name, &old, new_name) else {
+            continue;
+        };
+        let sql = rewrite_schema_qualifiers(&view.sql, &old, new_name)?;
+        move_key_prefix(
+            tx,
+            &catalog::materialized_row_prefix(&view.name),
+            &catalog::materialized_row_prefix(&new_view),
+        )?;
+        catalog::drop_materialized_view(tx, &view.name)?;
+        catalog::put_materialized_view(
+            tx,
+            &catalog::MaterializedView {
+                name: new_view,
+                sql,
+                columns: view.columns,
+            },
+        )?;
+    }
+
+    let sequences: Vec<catalog::Sequence> = catalog::list_sequences(tx.as_read())?
+        .into_iter()
+        .filter(|sequence| sequence.name.starts_with(&prefix))
+        .collect();
+    for mut sequence in sequences {
+        let Some(new_sequence) = rename_prefixed(&sequence.name, &old, new_name) else {
+            continue;
+        };
+        catalog::drop_sequence(tx, &sequence.name)?;
+        sequence.name = new_sequence;
+        catalog::put_sequence(tx, &sequence)?;
+    }
+
+    for mut value in catalog::list_enums(tx.as_read())?
+        .into_iter()
+        .filter(|value| value.name.starts_with(&prefix))
+        .collect::<Vec<_>>()
+    {
+        let Some(new_value) = rename_prefixed(&value.name, &old, new_name) else {
+            continue;
+        };
+        catalog::drop_enum(tx, &value.name)?;
+        value.name = new_value;
+        catalog::put_enum(tx, &value)?;
+    }
+    for mut value in catalog::list_domains(tx.as_read())?
+        .into_iter()
+        .filter(|value| value.name.starts_with(&prefix))
+        .collect::<Vec<_>>()
+    {
+        let Some(new_value) = rename_prefixed(&value.name, &old, new_name) else {
+            continue;
+        };
+        catalog::drop_domain(tx, &value.name)?;
+        value.name = new_value;
+        catalog::put_domain(tx, &value)?;
+    }
+    for mut function in catalog::list_functions(tx.as_read())?
+        .into_iter()
+        .filter(|function| function.name.starts_with(&prefix))
+        .collect::<Vec<_>>()
+    {
+        let Some(new_function) = rename_prefixed(&function.name, &old, new_name) else {
+            continue;
+        };
+        catalog::drop_function(tx, &function.name)?;
+        function.name = new_function;
+        function.body = rewrite_schema_qualifiers(&function.body, &old, new_name)?;
+        catalog::put_function(tx, &function)?;
+    }
+    // 其他 schema 里的函数体也可能引用旧 schema。
+    for mut function in catalog::list_functions(tx.as_read())? {
+        let rewritten = rewrite_schema_qualifiers(&function.body, &old, new_name)?;
+        if rewritten != function.body {
+            function.body = rewritten;
+            catalog::put_function(tx, &function)?;
+        }
+    }
+
+    // 所有视图（包括其他 schema 中的）都可能引用旧 schema。
+    let all_views = catalog::list_views(tx.as_read())?;
+    for view in all_views {
+        let rewritten = rewrite_schema_qualifiers(&view.sql, &old, new_name)?;
+        if rewritten != view.sql {
+            catalog::replace_view(
+                tx,
+                &catalog::View {
+                    name: view.name,
+                    sql: rewritten,
+                    columns: view.columns,
+                },
+            )?;
+        }
+    }
+
+    // 所有表的默认值、CHECK、序列引用、命名类型引用都可能跨 schema 引用旧名。
+    let all_tables: Vec<String> = catalog::list_tables(tx.as_read())?
+        .into_iter()
+        .map(|table| table.name)
+        .collect();
+    for table_name in all_tables {
+        let mut table = load_table(tx.as_read(), &table_name)?;
+        let mut changed = false;
+        for column in &mut table.columns {
+            if let Some(sequence) = &mut column.sequence {
+                if let Some(name) = rename_prefixed(&sequence.name, &old, new_name) {
+                    sequence.name = name;
+                    changed = true;
+                }
+            }
+            if let Some(type_ref) = &mut column.type_ref {
+                let (kind, name) = type_ref.split_at(2.min(type_ref.len()));
+                if let Some(name) = rename_prefixed(name, &old, new_name) {
+                    *type_ref = format!("{kind}{name}");
+                    changed = true;
+                }
+            }
+            if let Some(default) = &mut column.default {
+                let mut rewritten = rewrite_schema_qualifiers(default, &old, new_name)?;
+                rewritten = rewritten.replace(&format!("{old}."), &format!("{new_name}."));
+                if rewritten != *default {
+                    *default = rewritten;
+                    changed = true;
+                }
+            }
+            if let Some(generated) = &mut column.generated {
+                let rewritten = rewrite_schema_qualifiers(generated, &old, new_name)?;
+                if rewritten != *generated {
+                    *generated = rewritten;
+                    changed = true;
+                }
+            }
+        }
+        for check in &mut table.checks {
+            let rewritten = rewrite_schema_qualifiers(&check.expression, &old, new_name)?;
+            if rewritten != check.expression {
+                check.expression = rewritten;
+                changed = true;
+            }
+        }
+        if changed {
+            catalog::put_table(tx, &table)?;
+        }
+    }
+
+    // 注释键：table:old.t、column:old.t.c 等。
+    for (object, text) in catalog::list_comments(tx.as_read())? {
+        let Some((kind, rest)) = object.split_once(':') else {
+            continue;
+        };
+        let Some(rest) = rename_prefixed(rest, &old, new_name) else {
+            continue;
+        };
+        let updated = format!("{kind}:{rest}");
+        catalog::delete_comment(tx, &object)?;
+        catalog::put_comment(tx, &updated, &text)?;
+    }
+
+    catalog::drop_schema(tx, &old)?;
     Ok(QueryResult::empty())
 }
 
@@ -8830,7 +9359,34 @@ fn drop_schema(
         .map(|sequence| sequence.name)
         .filter(|sequence| sequence.starts_with(&prefix))
         .collect();
-    if !cascade && !(tables.is_empty() && views.is_empty() && sequences.is_empty()) {
+    let materialized: Vec<String> = catalog::list_materialized_views(tx.as_read())?
+        .into_iter()
+        .map(|view| view.name)
+        .filter(|view| view.starts_with(&prefix))
+        .collect();
+    let enums: Vec<String> = catalog::list_enums(tx.as_read())?
+        .into_iter()
+        .map(|value| value.name)
+        .filter(|value| value.starts_with(&prefix))
+        .collect();
+    let domains: Vec<String> = catalog::list_domains(tx.as_read())?
+        .into_iter()
+        .map(|value| value.name)
+        .filter(|value| value.starts_with(&prefix))
+        .collect();
+    let functions: Vec<String> = catalog::list_functions(tx.as_read())?
+        .into_iter()
+        .map(|function| function.name)
+        .filter(|function| function.starts_with(&prefix))
+        .collect();
+    let has_dependents = !(tables.is_empty()
+        && views.is_empty()
+        && sequences.is_empty()
+        && materialized.is_empty()
+        && enums.is_empty()
+        && domains.is_empty()
+        && functions.is_empty());
+    if !cascade && has_dependents {
         return Err(Error::sql(
             "2BP01",
             format!("cannot drop schema \"{name}\" because other objects depend on it"),
@@ -8843,8 +9399,20 @@ fn drop_schema(
     for view in views {
         drop_view(tx, &view, true)?;
     }
+    for view in materialized {
+        drop_materialized_view(tx, ctx, &view, true)?;
+    }
     for sequence in sequences {
         drop_sequence(tx, &sequence, true)?;
+    }
+    for value in enums {
+        drop_named_type(tx, ctx, &value, true)?;
+    }
+    for value in domains {
+        drop_domain_type(tx, ctx, &value, true)?;
+    }
+    for function in functions {
+        drop_function(tx, &function, true)?;
     }
     catalog::drop_schema(tx, name)?;
     Ok(QueryResult::empty())
@@ -9240,6 +9808,7 @@ fn create_enum_type(
     name: String,
     labels: Vec<String>,
 ) -> Result<QueryResult> {
+    let name = resolve_relation_write(tx.as_read(), &name)?;
     if !ctx.is_superuser(tx.as_read())? {
         return Err(Error::sql("42501", "permission denied to create type"));
     }
@@ -9279,6 +9848,7 @@ fn create_domain_type(
     default: Option<String>,
     checks: Vec<String>,
 ) -> Result<QueryResult> {
+    let name = resolve_relation_write(tx.as_read(), &name)?;
     if !ctx.is_superuser(tx.as_read())? {
         return Err(Error::sql("42501", "permission denied to create domain"));
     }
@@ -9327,6 +9897,8 @@ fn drop_named_type(
     name: &str,
     if_exists: bool,
 ) -> Result<QueryResult> {
+    let name = resolve_type_read(tx.as_read(), name)?;
+    let name = name.as_str();
     if !ctx.is_superuser(tx.as_read())? {
         return Err(Error::sql("42501", "permission denied to drop type"));
     }
@@ -9352,6 +9924,8 @@ fn drop_domain_type(
     name: &str,
     if_exists: bool,
 ) -> Result<QueryResult> {
+    let name = resolve_type_read(tx.as_read(), name)?;
+    let name = name.as_str();
     if !ctx.is_superuser(tx.as_read())? {
         return Err(Error::sql("42501", "permission denied to drop domain"));
     }
@@ -9436,6 +10010,7 @@ fn create_materialized_view(
     sql: String,
     if_not_exists: bool,
 ) -> Result<QueryResult> {
+    let name = resolve_relation_write(tx.as_read(), &name)?;
     if catalog::get_table(tx.as_read(), &name)?.is_some()
         || catalog::get_view(tx.as_read(), &name)?.is_some()
         || catalog::get_materialized_view(tx.as_read(), &name)?.is_some()
@@ -9491,7 +10066,13 @@ fn refresh_materialized_view(
     ctx: &mut ExecContext,
     name: &str,
 ) -> Result<QueryResult> {
-    let view = catalog::get_materialized_view(tx.as_read(), name)?.ok_or_else(|| {
+    let Some(name) = resolve_relation_read(tx.as_read(), name)? else {
+        return Err(Error::sql(
+            "42P01",
+            format!("materialized view \"{name}\" does not exist"),
+        ));
+    };
+    let view = catalog::get_materialized_view(tx.as_read(), &name)?.ok_or_else(|| {
         Error::sql(
             "42P01",
             format!("materialized view \"{name}\" does not exist"),
@@ -9499,13 +10080,13 @@ fn refresh_materialized_view(
     })?;
     let (columns, rows) = materialized_rows(ctx, &view.sql, &[])?;
     let keys: Vec<Vec<u8>> = tx
-        .scan_prefix(&catalog::materialized_row_prefix(name))?
+        .scan_prefix(&catalog::materialized_row_prefix(&name))?
         .map(|item| item.map(|(key, _)| key))
         .collect::<std::result::Result<_, _>>()?;
     for key in keys {
         tx.delete(&key)?;
     }
-    write_materialized_rows(tx, name, &rows)?;
+    write_materialized_rows(tx, &name, &rows)?;
     let updated = catalog::MaterializedView {
         name: view.name,
         sql: view.sql,
@@ -9524,7 +10105,16 @@ fn drop_materialized_view(
     name: &str,
     if_exists: bool,
 ) -> Result<QueryResult> {
-    let Some(view) = catalog::get_materialized_view(tx.as_read(), name)? else {
+    let Some(name) = resolve_relation_read(tx.as_read(), name)? else {
+        if if_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P01",
+            format!("materialized view \"{name}\" does not exist"),
+        ));
+    };
+    let Some(view) = catalog::get_materialized_view(tx.as_read(), &name)? else {
         if if_exists {
             return Ok(QueryResult::empty());
         }
@@ -9540,7 +10130,7 @@ fn drop_materialized_view(
             "permission denied to drop materialized view",
         ));
     }
-    catalog::drop_materialized_view(tx, name)?;
+    catalog::drop_materialized_view(tx, &name)?;
     Ok(QueryResult::empty())
 }
 
@@ -9560,6 +10150,7 @@ fn create_function(
     body: String,
     or_replace: bool,
 ) -> Result<QueryResult> {
+    let name = resolve_relation_write(tx.as_read(), &name)?;
     if !ctx.is_superuser(tx.as_read())? {
         return Err(Error::sql("42501", "permission denied to create function"));
     }
@@ -9606,6 +10197,8 @@ fn drop_function(
     name: &str,
     if_exists: bool,
 ) -> Result<QueryResult> {
+    let name = canonical_relation_name(name);
+    let name = name.as_str();
     if !catalog::drop_function(tx, name)? && !if_exists {
         return Err(Error::sql(
             "42883",
@@ -10226,7 +10819,7 @@ fn create_trigger(
         tx,
         &catalog::Trigger {
             name,
-            table: table_name.to_string(),
+            table: table.name.clone(),
             timing,
             events,
             when,
@@ -10395,6 +10988,7 @@ fn create_partition(
     if_not_exists: bool,
 ) -> Result<QueryResult> {
     let parent = load_table(tx.as_read(), parent_name)?;
+    let name = relation_name_in_schema(&parent.name, &name);
     require_owner(tx.as_read(), ctx, &parent)?;
     if catalog::get_table(tx.as_read(), &name)?.is_some() {
         if if_not_exists {
@@ -10405,10 +10999,10 @@ fn create_partition(
             format!("relation \"{name}\" already exists"),
         ));
     }
-    let key = catalog::get_partition_key(tx.as_read(), parent_name)?.ok_or_else(|| {
+    let key = catalog::get_partition_key(tx.as_read(), &parent.name)?.ok_or_else(|| {
         Error::sql(
             "42809",
-            format!("\"{parent_name}\" is not a partitioned table"),
+            format!("\"{}\" is not a partitioned table", parent.name),
         )
     })?;
     if key.kind != bounds.kind {
@@ -10477,7 +11071,7 @@ fn create_partition(
         tx,
         &catalog::PartitionChild {
             child: name,
-            parent: parent_name.to_string(),
+            parent: parent.name.clone(),
             kind: bounds.kind,
             from: bounds.from,
             to: bounds.to,
@@ -10753,13 +11347,14 @@ fn build_foreign_keys(
             }
         }
 
-        let parent = if reference.table == table.name {
+        let parent_name = canonical_relation_name(&reference.table);
+        let parent = if parent_name == table.name {
             table.clone()
         } else {
-            catalog::get_table(tx, &reference.table)?.ok_or_else(|| {
+            catalog::get_table(tx, &parent_name)?.ok_or_else(|| {
                 Error::sql(
                     "42P01",
-                    format!("relation \"{}\" does not exist", reference.table),
+                    format!("relation \"{parent_name}\" does not exist"),
                 )
             })?
         };
@@ -11255,6 +11850,7 @@ fn truncate(
     }
     for name in &expanded {
         let table = load_table(tx.as_read(), name)?;
+        let name = &table.name;
         require_privilege(tx.as_read(), ctx, &table, Privilege::Truncate)?;
         tx.lock(&table_lock_key(name), true)?;
         let referenced = inbound_foreign_keys(tx.as_read(), name)?
@@ -11301,7 +11897,7 @@ fn alter_table(
     params: &[Value],
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), name)?;
-    tx.lock(&table_lock_key(name), true)?;
+    tx.lock(&table_lock_key(&table.name), true)?;
     match action {
         AlterTableAction::OwnerTo(role) => set_owner(tx, ctx, table, role),
         _ => {
@@ -11407,37 +12003,18 @@ fn add_primary_key(
 
 fn set_table_schema(
     tx: &mut dyn WriteTransaction,
-    mut table: Table,
+    table: Table,
     schema: String,
 ) -> Result<QueryResult> {
     ensure_schema(tx.as_read(), &format!("{schema}.x"))?;
-    if !scan_rows(tx.as_read(), &table)?.is_empty() {
-        return Err(Error::sql(
-            "0A000",
-            "ALTER TABLE ... SET SCHEMA on a non-empty table is not supported yet",
-        ));
-    }
     let base = table
         .name
         .rsplit('.')
         .next()
         .unwrap_or(&table.name)
         .to_string();
-    let new_name = format!("{schema}.{base}");
-    if catalog::get_table(tx.as_read(), &new_name)?.is_some() {
-        return Err(Error::sql(
-            "42P07",
-            format!("relation \"{new_name}\" already exists"),
-        ));
-    }
-    let old_name = table.name.clone();
-    table.name = new_name.clone();
-    catalog::drop_table(tx, &old_name)?;
-    catalog::put_table(tx, &table)?;
-    for mut index in catalog::list_indexes(tx.as_read(), Some(&old_name))? {
-        index.table = new_name.clone();
-        catalog::put_index(tx, &index)?;
-    }
+    let new_name = canonical_relation_name(&format!("{schema}.{base}"));
+    move_relation(tx, table, new_name)?;
     Ok(QueryResult::empty())
 }
 
@@ -11673,17 +12250,57 @@ fn copy_unescape(field: &str) -> String {
     out
 }
 
-fn rename_table(
+fn move_key_prefix(
     tx: &mut dyn WriteTransaction,
-    table: Table,
-    new_name: String,
-) -> Result<QueryResult> {
+    old_prefix: &[u8],
+    new_prefix: &[u8],
+) -> Result<()> {
+    if old_prefix == new_prefix {
+        return Ok(());
+    }
+    let entries: Vec<(Vec<u8>, Vec<u8>)> = tx
+        .scan_prefix(old_prefix)?
+        .collect::<std::result::Result<_, _>>()?;
+    for (key, value) in entries {
+        let suffix = key
+            .strip_prefix(old_prefix)
+            .ok_or_else(|| Error::internal("key does not match prefix"))?;
+        let mut new_key = new_prefix.to_vec();
+        new_key.extend_from_slice(suffix);
+        tx.set(&new_key, &value)?;
+        tx.delete(&key)?;
+    }
+    Ok(())
+}
+
+fn move_relation_comments(tx: &mut dyn WriteTransaction, old: &str, new: &str) -> Result<()> {
+    let old_dot = format!("{old}.");
+    for (object, text) in catalog::list_comments(tx.as_read())? {
+        let Some((kind, rest)) = object.split_once(':') else {
+            continue;
+        };
+        let updated = if rest == old {
+            format!("{kind}:{new}")
+        } else if let Some(suffix) = rest.strip_prefix(&old_dot) {
+            format!("{kind}:{new}.{suffix}")
+        } else {
+            continue;
+        };
+        catalog::delete_comment(tx, &object)?;
+        catalog::put_comment(tx, &updated, &text)?;
+    }
+    Ok(())
+}
+
+/// 把一个表/索引/序列附属对象整体搬到新名字；调用者负责校验目标名。
+fn move_relation(tx: &mut dyn WriteTransaction, mut table: Table, new_name: String) -> Result<()> {
     let old_name = table.name.clone();
     if new_name == old_name {
-        return Ok(QueryResult::empty());
+        return Ok(());
     }
     if catalog::get_table(tx.as_read(), &new_name)?.is_some()
         || catalog::get_view(tx.as_read(), &new_name)?.is_some()
+        || catalog::get_materialized_view(tx.as_read(), &new_name)?.is_some()
     {
         return Err(Error::sql(
             "42P07",
@@ -11691,25 +12308,63 @@ fn rename_table(
         ));
     }
 
-    let old_prefix = catalog::row_prefix(&old_name);
-    let new_prefix = catalog::row_prefix(&new_name);
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = tx
-        .scan_prefix(&old_prefix)?
-        .collect::<std::result::Result<_, _>>()?;
-    for (key, value) in rows {
-        let suffix = key
-            .strip_prefix(old_prefix.as_slice())
-            .ok_or_else(|| Error::internal("row key does not match table prefix"))?;
-        let mut new_key = new_prefix.clone();
-        new_key.extend_from_slice(suffix);
-        tx.set(&new_key, &value)?;
-        tx.delete(&key)?;
+    move_key_prefix(
+        tx,
+        &catalog::row_prefix(&old_name),
+        &catalog::row_prefix(&new_name),
+    )?;
+
+    if let Some(counter) = catalog::get_rowid_counter(tx.as_read(), &old_name)? {
+        catalog::put_rowid_counter(tx, &new_name, counter)?;
+        catalog::delete_rowid_counter(tx, &old_name)?;
+    }
+    if let Some(stats) = catalog::get_stats(tx.as_read(), &old_name)? {
+        catalog::put_stats(tx, &new_name, &stats)?;
+        catalog::delete_stats(tx, &old_name)?;
     }
 
     for mut index in catalog::list_indexes(tx.as_read(), Some(&old_name))? {
+        let base = index.name.rsplit('.').next().unwrap_or(&index.name);
+        let new_index = relation_name_in_schema(&new_name, base);
+        if new_index != index.name {
+            move_key_prefix(
+                tx,
+                &catalog::index_data_prefix(&index.name),
+                &catalog::index_data_prefix(&new_index),
+            )?;
+            catalog::drop_index(tx, &index.name)?;
+        }
+        index.name = new_index;
         index.table = new_name.clone();
         catalog::put_index(tx, &index)?;
     }
+
+    for mut grant in catalog::list_grants(tx.as_read(), Some(&old_name))? {
+        catalog::delete_grant(tx, &old_name, &grant.grantee)?;
+        grant.table = new_name.clone();
+        catalog::put_grant(tx, &grant)?;
+    }
+    for mut trigger in catalog::list_triggers(tx.as_read(), Some(&old_name))? {
+        catalog::drop_trigger(tx, &old_name, &trigger.name)?;
+        trigger.table = new_name.clone();
+        catalog::create_trigger(tx, &trigger)?;
+    }
+
+    if let Some(mut key) = catalog::get_partition_key(tx.as_read(), &old_name)? {
+        catalog::drop_partition_key(tx, &old_name)?;
+        key.table = new_name.clone();
+        catalog::put_partition_key(tx, &key)?;
+    }
+    if let Some(mut child) = catalog::get_partition_child(tx.as_read(), &old_name)? {
+        catalog::drop_partition_child(tx, &old_name)?;
+        child.child = new_name.clone();
+        if child.parent == old_name {
+            child.parent = new_name.clone();
+        }
+        catalog::put_partition_child(tx, &child)?;
+    }
+
+    move_relation_comments(tx, &old_name, &new_name)?;
 
     for (child, fk) in inbound_foreign_keys(tx.as_read(), &old_name)? {
         if child.name == old_name {
@@ -11724,17 +12379,23 @@ fn rename_table(
         catalog::put_table(tx, &updated)?;
     }
 
-    let mut renamed = table;
-    renamed.name = new_name.clone();
-    for fk in &mut renamed.foreign_keys {
+    table.name = new_name.clone();
+    for fk in &mut table.foreign_keys {
         if fk.referenced_table == old_name {
             fk.referenced_table = new_name.clone();
         }
     }
-    catalog::put_table(tx, &renamed)?;
+    catalog::put_table(tx, &table)?;
     catalog::drop_table(tx, &old_name)?;
-    catalog::delete_stats(tx, &old_name)?;
-    catalog::delete_stats(tx, &new_name)?;
+    Ok(())
+}
+
+fn rename_table(
+    tx: &mut dyn WriteTransaction,
+    table: Table,
+    new_name: String,
+) -> Result<QueryResult> {
+    move_relation(tx, table, new_name)?;
     Ok(QueryResult::empty())
 }
 
@@ -12425,10 +13086,19 @@ fn drop_table(
     if_exists: bool,
     cascade: bool,
 ) -> Result<QueryResult> {
-    if let Some(table) = catalog::get_table(tx.as_read(), name)? {
+    let Some(name) = resolve_relation_read(tx.as_read(), name)? else {
+        if if_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P01",
+            format!("relation \"{name}\" does not exist"),
+        ));
+    };
+    if let Some(table) = catalog::get_table(tx.as_read(), &name)? {
         require_owner(tx.as_read(), ctx, &table)?;
     }
-    if catalog::get_table(tx.as_read(), name)?.is_none() {
+    if catalog::get_table(tx.as_read(), &name)?.is_none() {
         if if_exists {
             return Ok(QueryResult::empty());
         }
@@ -12437,7 +13107,7 @@ fn drop_table(
             format!("relation \"{name}\" does not exist"),
         ));
     }
-    let partitions = catalog::list_partition_children(tx.as_read(), name)?;
+    let partitions = catalog::list_partition_children(tx.as_read(), &name)?;
     if !partitions.is_empty() {
         if !cascade {
             return Err(Error::sql(
@@ -12452,7 +13122,7 @@ fn drop_table(
             drop_table(tx, ctx, &partition.child, true, true)?;
         }
     }
-    let inbound = inbound_foreign_keys(tx.as_read(), name)?
+    let inbound = inbound_foreign_keys(tx.as_read(), &name)?
         .into_iter()
         .filter(|(child, _)| child.name != name)
         .collect::<Vec<_>>();
@@ -12475,34 +13145,34 @@ fn drop_table(
             catalog::put_table(tx, &child)?;
         }
     }
-    for index in catalog::list_indexes(tx.as_read(), Some(name))? {
+    for index in catalog::list_indexes(tx.as_read(), Some(&name))? {
         delete_all_index_entries(tx, &index.name)?;
         catalog::drop_index(tx, &index.name)?;
     }
     let keys: Vec<Vec<u8>> = tx
-        .scan_prefix(&catalog::row_prefix(name))?
+        .scan_prefix(&catalog::row_prefix(&name))?
         .map(|item| item.map(|(key, _)| key))
         .collect::<std::result::Result<_, _>>()?;
     for key in keys {
         tx.delete(&key)?;
     }
-    if let Some(table) = catalog::get_table(tx.as_read(), name)? {
+    if let Some(table) = catalog::get_table(tx.as_read(), &name)? {
         for column in &table.columns {
             if let Some(sequence) = &column.sequence {
                 catalog::drop_sequence(tx, &sequence.name)?;
             }
         }
     }
-    if let Some(table) = catalog::get_table(tx.as_read(), name)? {
+    if let Some(table) = catalog::get_table(tx.as_read(), &name)? {
         if table.primary_key.is_empty() {
-            catalog::delete_rowid_counter(tx, name)?;
+            catalog::delete_rowid_counter(tx, &name)?;
         }
     }
-    catalog::drop_table_triggers(tx, name)?;
-    catalog::drop_table(tx, name)?;
-    catalog::delete_table_grants(tx, name)?;
-    catalog::drop_partition_child(tx, name)?;
-    catalog::drop_partition_key(tx, name)?;
+    catalog::drop_table_triggers(tx, &name)?;
+    catalog::drop_table(tx, &name)?;
+    catalog::delete_table_grants(tx, &name)?;
+    catalog::drop_partition_child(tx, &name)?;
+    catalog::drop_partition_key(tx, &name)?;
     Ok(QueryResult::empty())
 }
 

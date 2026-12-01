@@ -788,6 +788,28 @@ pub fn comment_key(object: &str) -> Vec<u8> {
     key
 }
 
+pub fn comment_prefix() -> Vec<u8> {
+    meta_prefix("cmt")
+}
+
+/// 所有注释：对象键（`table:name`/`column:table.column`）与文本。
+pub fn list_comments(tx: &dyn ReadTransaction) -> Result<Vec<(String, String)>> {
+    let prefix = comment_prefix();
+    let mut comments = Vec::new();
+    for pair in tx.scan_prefix(&prefix)? {
+        let (key, value) = pair?;
+        let Some(object) = key.strip_prefix(prefix.as_slice()) else {
+            continue;
+        };
+        let object = String::from_utf8(object.to_vec())
+            .map_err(|_| Error::Corrupted("comment key is not UTF-8".into()))?;
+        let text = String::from_utf8(value)
+            .map_err(|_| Error::Corrupted("comment is not UTF-8".into()))?;
+        comments.push((object, text));
+    }
+    Ok(comments)
+}
+
 pub fn put_comment(tx: &mut dyn WriteTransaction, object: &str, comment: &str) -> Result<()> {
     tx.set(&comment_key(object), comment.as_bytes())?;
     Ok(())
@@ -1913,6 +1935,11 @@ pub fn create_enum(tx: &mut dyn WriteTransaction, value: &EnumType) -> Result<()
     Ok(())
 }
 
+pub fn put_enum(tx: &mut dyn WriteTransaction, value: &EnumType) -> Result<()> {
+    tx.set(&enum_key(&value.name), &encode_enum(value))?;
+    Ok(())
+}
+
 pub fn get_enum(tx: &dyn ReadTransaction, name: &str) -> Result<Option<EnumType>> {
     let Some(bytes) = tx.get(&enum_key(name))? else {
         return Ok(None);
@@ -1941,6 +1968,11 @@ pub fn create_domain(tx: &mut dyn WriteTransaction, value: &DomainType) -> Resul
     if get_domain(tx, &value.name)?.is_some() {
         return Err(Error::TypeExists(value.name.clone()));
     }
+    tx.set(&domain_key(&value.name), &encode_domain(value))?;
+    Ok(())
+}
+
+pub fn put_domain(tx: &mut dyn WriteTransaction, value: &DomainType) -> Result<()> {
     tx.set(&domain_key(&value.name), &encode_domain(value))?;
     Ok(())
 }

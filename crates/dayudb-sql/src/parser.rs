@@ -156,7 +156,8 @@ impl Parser<'_> {
             ));
         }
         match first.as_str() {
-            "main" | "public" => Ok(second),
+            // 保留限定符，由执行层规范化为裸名；否则 `public.t` 会错误地走 search_path。
+            "main" | "public" => Ok(format!("{first}.{second}")),
             "pg_catalog" | "information_schema" => {
                 if allow_catalog {
                     Ok(format!("{first}.{second}"))
@@ -261,7 +262,7 @@ impl Parser<'_> {
                 ));
             }
             return Ok(Statement::RefreshMaterializedView {
-                name: self.ident()?,
+                name: self.object_name()?,
             });
         }
         if self.eat_word("merge") {
@@ -791,11 +792,17 @@ impl Parser<'_> {
     fn parse_create(&mut self) -> Result<Statement> {
         if self.eat_word("schema") {
             let if_not_exists = self.parse_if_not_exists()?;
-            let name = self.object_name()?;
-            let owner = if self.eat_word("authorization") {
-                Some(self.ident()?)
+            let (name, owner) = if self.eat_word("authorization") {
+                let role = self.ident()?;
+                (role.clone(), Some(role))
             } else {
-                None
+                let name = self.object_name()?;
+                let owner = if self.eat_word("authorization") {
+                    Some(self.ident()?)
+                } else {
+                    None
+                };
+                (name, owner)
             };
             return Ok(Statement::CreateSchema {
                 name,
@@ -1339,7 +1346,7 @@ impl Parser<'_> {
     }
 
     fn parse_create_function(&mut self, or_replace: bool) -> Result<Statement> {
-        let name = self.ident()?;
+        let name = self.object_name()?;
         self.expect_symbol("(")?;
         let mut args = Vec::new();
         if !self.eat_symbol(")") {
@@ -1971,15 +1978,16 @@ impl Parser<'_> {
                 return Ok(Statement::AlterSchema {
                     name,
                     owner: Some(self.ident()?),
+                    rename: None,
                 });
             }
             if self.eat_word("rename") {
                 self.expect_word("to")?;
-                return Err(Error::at(
-                    "0A000",
-                    "ALTER SCHEMA ... RENAME is not supported",
-                    self.pos(),
-                ));
+                return Ok(Statement::AlterSchema {
+                    name,
+                    owner: None,
+                    rename: Some(self.ident()?),
+                });
             }
             return Err(Error::at(
                 "42601",

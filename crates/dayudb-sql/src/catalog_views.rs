@@ -23,6 +23,28 @@ pub(crate) fn role_oid(name: &str) -> i64 {
     }
 }
 
+/// 规范名拆分：`public`/`main` 视作 `public`，裸名也属于 `public`。
+pub(crate) fn split_relation_name(name: &str) -> (&str, &str) {
+    if let Some((schema, base)) = name.split_once('.') {
+        if matches!(schema, "public" | "main") {
+            ("public", base)
+        } else {
+            (schema, base)
+        }
+    } else {
+        ("public", name)
+    }
+}
+
+pub(crate) fn schema_oid(name: &str) -> i64 {
+    match name {
+        "public" | "main" => MAIN_NAMESPACE,
+        "pg_catalog" => PG_CATALOG_NAMESPACE,
+        "information_schema" => INFORMATION_SCHEMA_NAMESPACE,
+        other => object_oid("schema", other),
+    }
+}
+
 /// 反查角色名，用于 `pg_get_userbyid`。
 pub(crate) fn user_name_by_oid(rt: &dyn ReadTransaction, oid: i64) -> Result<String> {
     for role in catalog::list_roles(rt)? {
@@ -88,7 +110,7 @@ pub(crate) fn relation(
     }
     let relation = match name {
         "pg_class" => Some(pg_class(rt, alias)?),
-        "pg_namespace" => Some(pg_namespace(alias)),
+        "pg_namespace" => Some(pg_namespace(rt, alias)?),
         "pg_am" => Some(pg_am(alias)),
         "pg_opclass" => Some(pg_opclass(alias)),
         "pg_attribute" => Some(pg_attribute(rt, alias)?),
@@ -119,7 +141,7 @@ pub(crate) fn relation(
         "pg_tables" => Some(pg_tables(rt, alias, name)?),
         "information_schema.tables" | "tables" => Some(information_schema_tables(rt, alias)?),
         "information_schema.columns" | "columns" => Some(information_schema_columns(rt, alias)?),
-        "information_schema.schemata" | "schemata" => Some(information_schema_schemata(alias)),
+        "information_schema.schemata" | "schemata" => Some(information_schema_schemata(rt, alias)?),
         "information_schema.views" | "views" => Some(information_schema_views(rt, alias)?),
         "information_schema.sequences" | "sequences" => {
             Some(information_schema_sequences(rt, alias)?)
@@ -469,10 +491,11 @@ fn class_row(
     row_security: bool,
     force_row_security: bool,
 ) -> Vec<Value> {
+    let (schema, relname) = split_relation_name(&name);
     vec![
         integer(oid),
-        text(name),
-        integer(MAIN_NAMESPACE),
+        text(relname),
+        integer(schema_oid(schema)),
         integer(0),
         integer(0),
         integer(owner),
@@ -506,17 +529,17 @@ fn class_row(
     ]
 }
 
-fn pg_namespace(alias: Option<&str>) -> Relation {
+fn pg_namespace(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
     let columns = &[
         ("oid", ColumnType::BigInt),
         ("nspname", ColumnType::Text),
         ("nspowner", ColumnType::BigInt),
         ("nspacl", ColumnType::Text),
     ];
-    let rows = vec![
+    let mut rows = vec![
         vec![
             integer(MAIN_NAMESPACE),
-            text("main"),
+            text("public"),
             integer(OWNER_OID),
             Value::Null,
         ],
@@ -533,7 +556,18 @@ fn pg_namespace(alias: Option<&str>) -> Relation {
             Value::Null,
         ],
     ];
-    relation_with(alias, "pg_namespace", columns, rows)
+    for schema in catalog::list_schemas(rt)? {
+        if matches!(schema.name.as_str(), "main" | "public") {
+            continue;
+        }
+        rows.push(vec![
+            integer(schema_oid(&schema.name)),
+            text(schema.name),
+            integer(role_oid(&schema.owner)),
+            Value::Null,
+        ]);
+    }
+    Ok(relation_with(alias, "pg_namespace", columns, rows))
 }
 
 fn pg_am(alias: Option<&str>) -> Relation {
@@ -1141,9 +1175,10 @@ fn pg_matviews(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation
     let rows = catalog::list_materialized_views(rt)?
         .into_iter()
         .map(|view| {
+            let (schema, relname) = split_relation_name(&view.name);
             vec![
-                text("main"),
-                text(view.name),
+                text(schema),
+                text(relname),
                 text(catalog::BOOTSTRAP_USER),
                 boolean(true),
                 text(view.sql),
@@ -1199,10 +1234,11 @@ fn pg_stat_user_tables(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<
     let mut rows = Vec::new();
     for table in catalog::list_tables(rt)? {
         let live = rt.scan_prefix(&catalog::row_prefix(&table.name))?.count() as i64;
+        let (schema, relname) = split_relation_name(&table.name);
         rows.push(vec![
             integer(table_oid(&table.name)),
-            text("main"),
-            text(table.name),
+            text(schema),
+            text(relname),
             integer(live),
             integer(0),
             integer(0),
@@ -1276,9 +1312,10 @@ fn pg_policies(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation
     let mut rows = Vec::new();
     for table in catalog::list_tables(rt)? {
         for policy in &table.policies {
+            let (schema, relname) = split_relation_name(&table.name);
             rows.push(vec![
-                text("main"),
-                text(&table.name),
+                text(schema),
+                text(relname),
                 text(&policy.name),
                 text(if policy.permissive {
                     "PERMISSIVE"
@@ -1716,10 +1753,11 @@ fn information_schema_tables(rt: &dyn ReadTransaction, alias: Option<&str>) -> R
     ];
     let mut rows = Vec::new();
     for table in catalog::list_tables(rt)? {
+        let (schema, relname) = split_relation_name(&table.name);
         rows.push(vec![
             text("main"),
-            text("main"),
-            text(table.name),
+            text(schema),
+            text(relname),
             text("BASE TABLE"),
             Value::Null,
             Value::Null,
@@ -1732,10 +1770,11 @@ fn information_schema_tables(rt: &dyn ReadTransaction, alias: Option<&str>) -> R
         ]);
     }
     for view in catalog::list_views(rt)? {
+        let (schema, relname) = split_relation_name(&view.name);
         rows.push(vec![
             text("main"),
-            text("main"),
-            text(view.name),
+            text(schema),
+            text(relname),
             text("VIEW"),
             Value::Null,
             Value::Null,
@@ -1878,10 +1917,11 @@ fn information_schema_column_row(
         }
         _ => (None, None),
     };
+    let (schema, relname) = split_relation_name(table);
     vec![
         text("main"),
-        text("main"),
-        text(table),
+        text(schema),
+        text(relname),
         text(column),
         integer(position as i64),
         default.map_or(Value::Null, text),
@@ -1934,7 +1974,7 @@ fn information_schema_column_row(
     ]
 }
 
-fn information_schema_schemata(alias: Option<&str>) -> Relation {
+fn information_schema_schemata(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
     let columns = &[
         ("catalog_name", ColumnType::Text),
         ("schema_name", ColumnType::Text),
@@ -1944,16 +1984,32 @@ fn information_schema_schemata(alias: Option<&str>) -> Relation {
         ("default_character_set_name", ColumnType::Text),
         ("sql_path", ColumnType::Text),
     ];
-    let rows = vec![vec![
-        text("main"),
-        text("main"),
-        text("dayudb"),
-        Value::Null,
-        Value::Null,
-        text("UTF8"),
-        Value::Null,
-    ]];
-    relation_with(alias, "information_schema.schemata", columns, rows)
+    let mut rows = Vec::new();
+    for schema in catalog::list_schemas(rt)? {
+        if schema.name == "main" {
+            continue;
+        }
+        let name = if schema.name == "public" {
+            "public".to_string()
+        } else {
+            schema.name.clone()
+        };
+        rows.push(vec![
+            text("main"),
+            text(name),
+            text(schema.owner),
+            Value::Null,
+            Value::Null,
+            text("UTF8"),
+            Value::Null,
+        ]);
+    }
+    Ok(relation_with(
+        alias,
+        "information_schema.schemata",
+        columns,
+        rows,
+    ))
 }
 
 fn information_schema_views(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
@@ -2272,9 +2328,10 @@ fn pg_tables(rt: &dyn ReadTransaction, alias: Option<&str>, name: &str) -> Resul
     let mut rows = Vec::new();
     for table in catalog::list_tables(rt)? {
         let has_indexes = !catalog::list_indexes(rt, Some(&table.name))?.is_empty();
+        let (schema, relname) = split_relation_name(&table.name);
         rows.push(vec![
-            text("main"),
-            text(table.name.clone()),
+            text(schema),
+            text(relname),
             text(table.owner),
             boolean(has_indexes),
         ]);

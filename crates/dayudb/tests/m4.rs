@@ -43,7 +43,7 @@ WHERE c.relkind IN ('r','p','')
 ORDER BY 1,2"#,
     );
     assert_eq!(result.rows.len(), 1);
-    assert_eq!(result.rows[0][0].format(), "main");
+    assert_eq!(result.rows[0][0].format(), "public");
     assert_eq!(result.rows[0][1].format(), "t");
     assert_eq!(result.rows[0][2].format(), "table");
     assert_eq!(result.rows[0][3].format(), "dayudb");

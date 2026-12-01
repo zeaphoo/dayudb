@@ -129,15 +129,30 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | `RowDescription` 的 table OID / attnum | 恒为 `0` | 真实 OID 与列号 |
 | 未知类型（`unknown`，OID 705） | 用 `text` 代替 | 独立类型 |
 
-### 4.3 schema 限定符
+### 4.3 schema 限定符与 search_path
 
-- `main` 与 `public` 是同一个 schema：`public.t`、`main.t`、`t` 指向同一对象。
-- 其他前缀（如 `other.t`）一律返回 `3F000`，**不会**回落到 `main` 下的同名对象；
-  读、写、DDL 行为一致。
-- `pg_catalog.*` 与 `information_schema.*` 可用于读目录视图；对它们写入或 DDL 返回 `42501`。
+- 规范名：`public.t`、`main.t`、裸 `t`（`public` 在路径中时）指向同一对象。
+  `public`/`main` 在存储中映射为裸名；其他 schema 使用 `schema.t`。
+- 默认 `search_path` 为 `"$user", public`；`$user` 展开为当前用户，对应 schema
+  不存在时跳过。`main` 仅作为兼容别名，不再作为默认。
+- 未限定读按 `search_path` 顺序查找；路径中不存在的 schema 被忽略。
+  未限定写在第一个存在的 schema 中创建；没有可用 schema 时报
+  `3F000 no schema has been selected to create in`。
+- `SET search_path` 接受不存在的 schema 与空路径；`SET search_path = ''` 后未限定读
+  报 `42P01`，写报 `3F000`。`current_schema()` 返回第一个存在的 schema，没有则 NULL。
+- 显式 `schema.t` 不受 `search_path` 影响；未知 schema 报 `3F000`。
+  `pg_catalog.*`/`information_schema.*` 只读。
 - 三段名（`db.schema.table`）返回 `42601`；单库，没有跨库限定。
-- `SET search_path` 只接受 `main`/`public`（1.1 的白名单），二者等价，因此当前没有
-  schema 优先级差异。
+- `CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role]` 与
+  `CREATE SCHEMA AUTHORIZATION role`（schema 名 = role）均支持；普通角色可创建
+  自己的 schema，为其他角色创建 schema 需要超级用户。
+- `ALTER SCHEMA ... RENAME TO ...` 会迁移表行/索引/rowid 计数器/统计/注释/授权/
+  触发器/外键/分区关系/视图/物化视图/序列/类型/函数，并重写视图 SQL 与默认值中的
+  schema 限定名。大表按行搬移，持有表锁，耗时与行数成正比。
+- `DROP SCHEMA [CASCADE]` 覆盖表、视图、物化视图、序列、类型、域、函数；
+  `RESTRICT` 有依赖时报 `2BP01`。
+- `pg_namespace`、`pg_class.relnamespace`、`pg_tables.schemaname` 等目录视图反映真实
+  schema；`public` 的 OID 固定为 2200。
 
 ### 4.4 错误字段
 
@@ -289,8 +304,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
   可省略括号；`shobj_description`/`obj_description`/`col_description` 返回 NULL（无注释存储）。
 - `CREATE/DROP GROUP` 等价于 `CREATE ROLE`（无 LOGIN）；`GRANT ... TO GROUP`/`REVOKE ... FROM GROUP`
   按角色处理。
-- `CREATE/ALTER/DROP SCHEMA` 与 `schema.table` 限定对象已支持；同名表可存在于不同 schema。
-  未限定名按 `search_path` 解析（写操作落到第一个 schema）；schema rename 仍 `0A000`。
+- `CREATE/ALTER/DROP SCHEMA` 与 `schema.table` 限定对象已支持；未限定名按
+  `search_path` 解析，`ALTER SCHEMA ... RENAME` 会迁移数据与依赖对象。
 - `COMMENT ON ROLE/TABLE/COLUMN/...` 会持久化注释，`shobj_description`/`obj_description`/
   `col_description` 可读取；空串等同删除。
 - `CREATE/DROP DATABASE` 在单库模式下只做权限检查后空操作；`GRANT ... ON DATABASE/SCHEMA`

@@ -45,10 +45,8 @@ fn unknown_unsupported_and_read_only_parameters_error() {
         .execute("SET synchronous_commit = 'maybe'", &[])
         .unwrap_err();
     assert_eq!(error.sqlstate(), "22023");
-    let error = session
-        .execute("SET search_path = 'other'", &[])
-        .unwrap_err();
-    assert_eq!(error.sqlstate(), "3F000");
+    session.execute("SET search_path = 'other'", &[]).unwrap();
+    assert_eq!(show(&mut session, "search_path"), "other");
 }
 
 #[test]

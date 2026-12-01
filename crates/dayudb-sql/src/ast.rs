@@ -84,6 +84,7 @@ pub enum Statement {
     AlterSchema {
         name: String,
         owner: Option<String>,
+        rename: Option<String>,
     },
     CreateDatabase {
         name: String,

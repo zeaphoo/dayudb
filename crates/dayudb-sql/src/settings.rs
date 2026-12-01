@@ -64,7 +64,7 @@ pub fn defaults() -> HashMap<String, String> {
         ("intervalstyle", "postgres"),
         ("is_superuser", "on"),
         ("max_identifier_length", "63"),
-        ("search_path", "main"),
+        ("search_path", "\"$user\", public"),
         ("server_encoding", "UTF8"),
         ("server_version", "16.0"),
         ("server_version_num", "160000"),
@@ -257,10 +257,20 @@ fn normalize_datestyle(value: &str) -> Result<String> {
 }
 
 fn normalize_search_path(value: &str) -> Result<String> {
+    let value = value.trim();
+    // `SET search_path = ''` 是合法的空路径，不能回退到默认值。
+    if value.is_empty() || value == "''" || value == "\"\"" {
+        return Ok(String::new());
+    }
     let mut elements = Vec::new();
     for element in value.split(',') {
-        let element = element.trim().trim_matches('"');
+        let mut element = element.trim().trim_matches('"').trim();
+        element = element.trim_matches('\'');
         if element.is_empty() {
+            continue;
+        }
+        if element.eq_ignore_ascii_case("$user") {
+            elements.push("$user".to_string());
             continue;
         }
         let element = element.to_ascii_lowercase();
@@ -274,9 +284,6 @@ fn normalize_search_path(value: &str) -> Result<String> {
             ));
         }
         elements.push(element);
-    }
-    if elements.is_empty() {
-        elements.push("main".to_string());
     }
     Ok(elements.join(", "))
 }

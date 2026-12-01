@@ -342,3 +342,12 @@ scripts/pg-report test_setup boolean # 子集
 - `SET datestyle` 支持 ISO/Postgres/SQL/German 与 MDY/DMY/YMD，日期输出随会话切换。
 - 默认仍 ISO；时区固定 UTC。
 - `text` 的 `to_date` 差异在 pg-report harness 默认 DateStyle 下仍存在（expected 为 Postgres）。
+
+## 批 33：A1 schema 收敛
+
+- 规范名：`public`/`main` → 裸名；默认 `search_path = "$user", public`；未知 schema 在 SET 时接受、解析时跳过。
+- `ALTER SCHEMA ... RENAME` 迁移行/索引/rowid/注释/授权/触发器/外键/分区/视图/物化视图/序列/类型/函数，并重写 SQL/默认值。
+- 非空 `ALTER TABLE ... SET SCHEMA`；`CREATE SCHEMA AUTHORIZATION`；`DROP SCHEMA` 覆盖物化视图/类型/函数。
+- `pg_namespace`/`pg_class.relnamespace`/`pg_tables.schemaname`/`information_schema` 反映真实 schema。
+- `current_schemas(bool)` 返回 `{...}` 文本表示。
+- 单文件复测：`create_schema` 仍为 `a`（多语句/`\gexec` 等 harness 限制）；`schema` 为 `b`（格式差异）；`dependency` 剩余 `REASSIGN/DROP OWNED` 等角色依赖；`guc` 仅剩 `intervalstyle` 等 GUC 白名单。
