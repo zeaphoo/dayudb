@@ -161,7 +161,7 @@ fn constraint_and_error_codes() {
     let error = session
         .execute("INSERT INTO users (id, name) VALUES ('abc', 'x')", &[])
         .unwrap_err();
-    assert_eq!(error.sqlstate(), "42804");
+    assert_eq!(error.sqlstate(), "22P02");
 
     let error = session.execute("SELECT * FROM missing", &[]).unwrap_err();
     assert_eq!(error.sqlstate(), "42P01");

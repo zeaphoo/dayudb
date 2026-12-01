@@ -35,6 +35,7 @@
 | | `DROP INDEX` | ✅ | |
 | 数据 | `INSERT ... VALUES` | ✅ | |
 | | `INSERT ... SELECT` | ✅ | 源查询先物化；列数不匹配 `42601`；`ON CONFLICT`/`RETURNING` 可用 |
+| | `CREATE TABLE [IF NOT EXISTS] AS SELECT` | ✅ | 结果为无主键表（rowid） |
 | | `INSERT ... RETURNING` | ✅ | |
 | | `INSERT ... ON CONFLICT DO NOTHING/DO UPDATE` | ✅ | 不支持 `ON CONSTRAINT` |
 | | `INSERT ... DEFAULT VALUES` | ❌ | |
@@ -156,7 +157,7 @@
 | 窗口函数 `OVER` | 子句被丢弃，`row_number` 恒为 1 | `0A000` |
 | `GROUP BY <序号>` | 序号当常量，只产出一组 | 按输出列解析 |
 | `ORDER BY <序号>` | 序号 ≥2 时排序被忽略 | 按输出列解析 |
-| 日期/时间/布尔字面量 | `42804` | 按目标类型解析 |
+| 文本→数值/日期/布尔字面量 | `42804` | 按目标类型解析（数值支持进制/空格） |
 | `IN` 列表类型不匹配 | 静默返回空集 | `42804` |
 
 ### 4.2 仍需注意
@@ -169,7 +170,7 @@
 
 | 差异 | 说明 |
 | --- | --- |
-| 表必须有主键 | `CREATE TABLE` 无主键返回 `0A000`；PG 允许无主键表 |
+| 无主键表 | 隐藏 rowid 行标识；`SELECT *` 不暴露；分区表无主键仍 `0A000`；无 `ctid` |
 | 声明类型的语义 | 写入按声明校验：`VARCHAR(n)`/`CHAR(n)` 超长 `22001`、`SMALLINT`/`INTEGER` 越界 `22003`、`REAL` 溢出 `22003`；显式 `CAST` 按 PG 截断 |
 | `CHAR(n)` | 去尾随空格、不补齐、比较按文本语义（偏离；见 `type-mapping.md`） |
 | 单语句 | 嵌入式 API 一次只能一条语句；多语句只在服务端 Simple Query 中拆分 |

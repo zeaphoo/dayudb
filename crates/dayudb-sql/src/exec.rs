@@ -4688,6 +4688,11 @@ pub(crate) fn execute_mutation(
     params: &[Value],
 ) -> Result<QueryResult> {
     match statement {
+        Statement::CreateTableAs {
+            name,
+            query,
+            if_not_exists,
+        } => create_table_as(tx, ctx, name, &query, if_not_exists, params),
         Statement::CreateTable {
             name,
             columns,
@@ -4984,6 +4989,59 @@ fn resolve_column_type(tx: &dyn ReadTransaction, column: &ColumnDef) -> Result<R
 }
 
 #[allow(clippy::too_many_arguments)]
+fn create_table_as(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    name: String,
+    query: &Query,
+    if_not_exists: bool,
+    params: &[Value],
+) -> Result<QueryResult> {
+    if catalog::get_table(tx.as_read(), &name)?.is_some()
+        || catalog::get_view(tx.as_read(), &name)?.is_some()
+    {
+        if if_not_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42P07",
+            format!("relation \"{name}\" already exists"),
+        ));
+    }
+    let relation = execute_query(tx.as_read(), ctx, query, params)?;
+    let mut columns = Vec::with_capacity(relation.columns.len());
+    for column in &relation.columns {
+        let mut definition = catalog::Column::plain(&column.name, column.ty, false, None);
+        if let Some(declared) = &column.declared.name {
+            definition.declared_type = declared.clone();
+            definition.type_modifier = column.declared.modifier;
+        }
+        columns.push(definition);
+    }
+    let table = Table {
+        name: name.clone(),
+        columns,
+        primary_key: Vec::new(),
+        unique_constraints: Vec::new(),
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
+        owner: ctx.user().to_string(),
+        row_security: false,
+        force_row_security: false,
+        policies: Vec::new(),
+    };
+    catalog::create_table(tx, &table)?;
+    catalog::put_rowid_counter(tx, &name, 0)?;
+    let rows = relation
+        .rows
+        .into_iter()
+        .map(|row| row.into_iter().map(Expr::Literal).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    insert(tx, ctx, &name, None, &rows, None, None, &[], None, params)?;
+    Ok(QueryResult::empty())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn create_table(
     tx: &mut dyn WriteTransaction,
     ctx: &ExecContext,
@@ -5010,10 +5068,10 @@ fn create_table(
     if columns.is_empty() {
         return Err(Error::sql("42601", "table must have at least one column"));
     }
-    if primary_key.is_empty() {
+    if primary_key.is_empty() && partition_by.is_some() {
         return Err(Error::sql(
             "0A000",
-            "tables without PRIMARY KEY are not supported",
+            "partitioned tables without PRIMARY KEY are not supported",
         ));
     }
     let mut seen = std::collections::HashSet::new();
@@ -5220,6 +5278,9 @@ fn create_table(
         return Ok(QueryResult::empty());
     }
     catalog::create_table(tx, &table)?;
+    if table.primary_key.is_empty() {
+        catalog::put_rowid_counter(tx, &table.name, 0)?;
+    }
     Ok(QueryResult::empty())
 }
 
@@ -5434,6 +5495,20 @@ fn decode_row_columns(columns: &[catalog::Column], bytes: &[u8]) -> Result<Vec<V
     Ok(values)
 }
 
+/// 无主键表：分配下一个 rowid（调用方需持有表级排他锁）。
+fn allocate_rowid(tx: &mut dyn WriteTransaction, table: &Table) -> Result<i64> {
+    let current = catalog::get_rowid_counter(tx, &table.name)?.unwrap_or(0);
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| Error::sql("22003", "rowid exhausted"))?;
+    catalog::put_rowid_counter(tx, &table.name, next)?;
+    Ok(next)
+}
+
+fn row_key_from_rowid(table: &Table, rowid: i64) -> Vec<u8> {
+    catalog::row_key(&table.name, &encode_key(&[KeyPart::Int(rowid)]))
+}
+
 fn row_key(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
     let mut parts = Vec::with_capacity(table.primary_key.len());
     for index in table.primary_key_indices() {
@@ -5602,7 +5677,9 @@ fn coerce(value: Value, ty: ColumnType, column: &str) -> Result<Value> {
             | ColumnType::Time
             | ColumnType::Timestamp
             | ColumnType::TimestampTz
-            | ColumnType::Boolean),
+            | ColumnType::Boolean
+            | ColumnType::BigInt
+            | ColumnType::Double),
         ) => cast(value, ty)?,
         (value @ Value::Text(_), ColumnType::Uuid) => {
             Value::Uuid(crate::value::parse_uuid(&value.format())?)
@@ -5636,22 +5713,31 @@ fn enforce_declared_write(value: Value, declared: &str, modifier: i32) -> Result
         ("varchar", Value::Text(text)) => {
             if let Some(limit) = declared_limit(modifier) {
                 if text.chars().count() > limit {
-                    return Err(Error::sql(
-                        "22001",
-                        format!("value too long for type character varying({limit})"),
-                    ));
+                    // PG：超出部分全是空格时截断，否则报错。
+                    let trimmed = text.trim_end_matches(' ');
+                    if trimmed.chars().count() > limit {
+                        return Err(Error::sql(
+                            "22001",
+                            format!("value too long for type character varying({limit})"),
+                        ));
+                    }
+                    return Ok(Value::Text(trimmed.to_string()));
                 }
             }
             Ok(value)
         }
         ("bpchar", Value::Text(text)) => {
-            let text = text.trim_end_matches(' ').to_string();
+            let mut text = text.trim_end_matches(' ').to_string();
             if let Some(limit) = declared_limit(modifier) {
                 if text.chars().count() > limit {
-                    return Err(Error::sql(
-                        "22001",
-                        format!("value too long for type character({limit})"),
-                    ));
+                    let trimmed = text.trim_end_matches(' ');
+                    if trimmed.chars().count() > limit {
+                        return Err(Error::sql(
+                            "22001",
+                            format!("value too long for type character({limit})"),
+                        ));
+                    }
+                    text = trimmed.to_string();
                 }
             }
             Ok(Value::Text(text))
@@ -5761,8 +5847,9 @@ fn insert(
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
     let checks = load_checks(&table)?;
     // 有跨行唯一约束时串行化写事务，否则并发插入会同时通过唯一性检查。
-    let needs_serialization =
-        !table.unique_constraints.is_empty() || indexes.iter().any(|index| index.unique);
+    let needs_serialization = table.primary_key.is_empty()
+        || !table.unique_constraints.is_empty()
+        || indexes.iter().any(|index| index.unique);
     tx.lock(&table_lock_key(table_name), needs_serialization)?;
     if needs_serialization {
         tx.refresh_snapshot()?;
@@ -5929,7 +6016,11 @@ fn insert(
         validate_row(&table, &values)?;
         evaluate_checks(&table, &checks, &values, ctx, params)?;
 
-        let key = row_key(&table, &values)?;
+        let key = if table.primary_key.is_empty() {
+            row_key_from_rowid(&table, allocate_rowid(tx, &table)?)
+        } else {
+            row_key(&table, &values)?
+        };
         let conflict = if tx.get(&key)?.is_some() {
             let bytes = tx.get(&key)?.expect("checked above");
             Some((key.clone(), decode_stored_row(&table, &bytes)?))
@@ -6153,8 +6244,9 @@ fn update(
     require_privilege(tx.as_read(), ctx, &table, Privilege::Update)?;
     let indexes = catalog::list_indexes(tx.as_read(), Some(table_name))?;
     let checks = load_checks(&table)?;
-    let needs_serialization =
-        !table.unique_constraints.is_empty() || indexes.iter().any(|index| index.unique);
+    let needs_serialization = table.primary_key.is_empty()
+        || !table.unique_constraints.is_empty()
+        || indexes.iter().any(|index| index.unique);
     tx.lock(&table_lock_key(table_name), needs_serialization)?;
     if needs_serialization {
         tx.refresh_snapshot()?;
@@ -6288,7 +6380,11 @@ fn update(
             }
         }
 
-        let new_key = row_key(&table, &values)?;
+        let new_key = if table.primary_key.is_empty() {
+            key.clone()
+        } else {
+            row_key(&table, &values)?
+        };
         if new_key != key && tx.get(&new_key)?.is_some() {
             return Err(Error::sql(
                 "23505",
@@ -9174,7 +9270,11 @@ fn update_child_row(
     evaluate_checks(table, &checks, &new_row, ctx, params)?;
     check_outgoing_foreign_keys(tx.as_read(), table, &new_row)?;
     let indexes = catalog::list_indexes(tx.as_read(), Some(&table.name))?;
-    let new_key = row_key(table, &new_row)?;
+    let new_key = if table.primary_key.is_empty() {
+        key.to_vec()
+    } else {
+        row_key(table, &new_row)?
+    };
     if new_key != key && tx.get(&new_key)?.is_some() {
         return Err(Error::sql(
             "23505",
@@ -9281,6 +9381,9 @@ fn truncate(
         affected += keys.len() as u64;
         for key in keys {
             tx.delete(&key)?;
+        }
+        if table.primary_key.is_empty() {
+            catalog::put_rowid_counter(tx, name, 0)?;
         }
     }
     Ok(QueryResult {
@@ -10413,6 +10516,11 @@ fn drop_table(
             if let Some(sequence) = &column.sequence {
                 catalog::drop_sequence(tx, &sequence.name)?;
             }
+        }
+    }
+    if let Some(table) = catalog::get_table(tx.as_read(), name)? {
+        if table.primary_key.is_empty() {
+            catalog::delete_rowid_counter(tx, name)?;
         }
     }
     catalog::drop_table_triggers(tx, name)?;

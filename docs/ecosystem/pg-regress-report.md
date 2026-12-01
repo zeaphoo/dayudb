@@ -130,3 +130,14 @@ scripts/pg-report test_setup boolean # 子集
 `test_setup` 的最后一个阻塞点（无主键表）已有设计提案：
 `openspec/changes/2026-12-02-rowid-tables/`（隐藏 rowid、每表计数器、
 行键/索引/CDC/备份影响、测试矩阵与实施顺序）。
+
+## 批 4：无主键表 + CTAS + 字面量转换
+
+`test_setup` 现在只剩**冻结/不支持的特性**：
+
+- `point` / `path` 等几何类型（冻结）
+- `CREATE TABLE ... INHERITS`（表继承，明确 `0A000`）
+
+无主键表、`CREATE TABLE AS SELECT`、文本→数值字面量、`varchar(n)` 尾随空格、
+`COPY` 文件、TABLESPACE/GRANT/TEMP 空操作均已通过；`test_setup` 不再是
+“无主键表”级联失败，而是逐条特性差异。

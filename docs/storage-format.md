@@ -212,3 +212,10 @@ magic "DYCHG001"(8) | version u16 | since_csn u64 | to_csn u64
 - 全部大端；SHA-256 覆盖条目区（不含头/尾），尾部记录条数与校验和。
 - 快照是**读快照上的完整 KV 集合**，包含 Catalog、行、索引、序列、变更日志与 CSN 水位。
 - 重放变更时会补齐 `!chg/` 条目并推进 `!cat/meta/csn`，避免恢复后 CSN 回退。
+
+## 无主键表的行键
+
+- 有主键：`row_prefix(table) + encode_key(主键列...)`
+- 无主键：`row_prefix(table) + encode_key([rowid])`，rowid 为表内单调 `i64`
+- 计数器：`!cat/rid/<table>` → 已分配最大值（i64 大端），与行同事务提交
+- 索引项后缀使用同一种“行键后缀”，不区分主键/rowid

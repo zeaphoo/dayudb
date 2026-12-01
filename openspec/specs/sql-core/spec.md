@@ -1149,3 +1149,76 @@ CTE 每次被引用 MUST 重新执行（与 PostgreSQL 12+ 的内联语义一致
 - **WHEN** 执行 `CREATE TEMP TABLE tt (id BIGINT PRIMARY KEY)` 与
   `GRANT SELECT ON ALL TABLES IN SCHEMA public TO public`
 - **THEN** 语句成功
+
+### Requirement: 无主键表与隐藏 rowid
+
+`CREATE TABLE` MUST 允许省略 `PRIMARY KEY`。无主键表的行 MUST 由隐藏的单调 `rowid`
+标识；`SELECT *`、`t.*`、`RETURNING *` MUST NOT 暴露该 rowid。
+无主键表的 `INSERT` MUST 分配新 rowid；`UPDATE`/`DELETE` MUST 按行键定位且行键不变。
+`CREATE UNIQUE INDEX`、部分索引与 `ON CONFLICT` MUST 正常工作。
+`TRUNCATE` MUST 重置 rowid 计数器；`DROP TABLE` MUST 删除计数器。
+分区表无主键 MUST 返回 `0A000`；`ctid` 查询 MUST 返回明确错误（当前为列不存在）。
+并发插入同一无主键表 MUST 产生唯一 rowid。
+
+#### Scenario: 建表与增删改查
+
+- **WHEN** 执行 `CREATE TABLE logs (at TEXT, msg TEXT)`，插入 3 行，更新 1 行，删除 1 行
+- **THEN** 语句全部成功；`SELECT *` 只返回 `at`/`msg` 两列
+
+#### Scenario: 唯一索引
+
+- **WHEN** 无主键表上创建唯一索引并插入重复值
+- **THEN** 返回 SQLSTATE `23505`
+
+#### Scenario: TRUNCATE 与重建
+
+- **WHEN** `TRUNCATE` 后重新插入，或 `DROP TABLE` 后重建同名表
+- **THEN** 新行正常插入，计数从 0 重新开始
+
+#### Scenario: 分区限制
+
+- **WHEN** 执行 `CREATE TABLE p (id BIGINT) PARTITION BY RANGE (id)`
+- **THEN** 返回 SQLSTATE `0A000`
+
+#### Scenario: 并发
+
+- **WHEN** 4 个连接同时向同一无主键表插入
+- **THEN** 全部成功，行数与插入次数一致，无重复 rowid
+
+### Requirement: CREATE TABLE AS
+
+`CREATE TABLE [IF NOT EXISTS] name AS SELECT ...` MUST 按查询结果列建表，
+并用查询行填充；列类型/声明类型来自查询投影。目标表 MUST 为无主键表（rowid）。
+`IF NOT EXISTS` 且表已存在时 MUST 为空操作。源查询 MUST 受 SELECT 权限/RLS 约束。
+
+#### Scenario: 复制查询结果
+
+- **WHEN** 执行 `CREATE TABLE dst AS SELECT id, name FROM src`
+- **THEN** `dst` 拥有与查询相同的列与行，`SELECT *` 列数为 2
+
+#### Scenario: IF NOT EXISTS
+
+- **WHEN** 目标表已存在并执行 `CREATE TABLE IF NOT EXISTS dst AS SELECT 1`
+- **THEN** 语句成功且已有数据不变
+
+### Requirement: 文本字面量的隐式转换与 varchar 空格
+
+`INSERT`/`UPDATE` 中 `TEXT` 字面量赋给 `BIGINT`/`DOUBLE`/`NUMERIC` 列 MUST 按目标类型解析
+（失败 `22P02`，越界 `22003`）。
+`VARCHAR(n)`/`CHAR(n)` 输入超长但超出部分全为空格时 MUST 截断；否则 MUST 返回 `22001`。
+一元 `+` MUST 被接受。
+
+#### Scenario: 文本转数值
+
+- **WHEN** 执行 `INSERT INTO t (n) VALUES (' 123 ')`（`n BIGINT`）
+- **THEN** 写入 `123`
+
+#### Scenario: varchar 尾随空格
+
+- **WHEN** 向 `VARCHAR(4)` 写入 `'abcd    '`
+- **THEN** 存储值为 `abcd`
+
+#### Scenario: 一元加号
+
+- **WHEN** 执行 `SELECT +1`
+- **THEN** 返回 `1`

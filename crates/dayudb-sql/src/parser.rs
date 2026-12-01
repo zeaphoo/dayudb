@@ -878,6 +878,14 @@ impl Parser<'_> {
     fn parse_create_table(&mut self) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.object_name()?;
+        if self.eat_word("as") {
+            let query = self.parse_query()?;
+            return Ok(Statement::CreateTableAs {
+                name,
+                query: Box::new(query),
+                if_not_exists,
+            });
+        }
         if self.eat_word("partition") {
             self.expect_word("of")?;
             let parent = self.object_name()?;
@@ -3707,6 +3715,9 @@ impl Parser<'_> {
     fn parse_unary(&mut self) -> Result<Expr> {
         if self.eat_symbol("-") {
             return Ok(Expr::Unary(UnOp::Neg, Box::new(self.parse_unary()?)));
+        }
+        if self.eat_symbol("+") {
+            return self.parse_unary();
         }
         let mut expr = self.parse_primary()?;
         while self.eat_symbol("::") {

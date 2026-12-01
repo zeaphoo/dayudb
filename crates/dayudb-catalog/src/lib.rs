@@ -772,7 +772,34 @@ pub fn view_key(name: &str) -> Vec<u8> {
     key
 }
 
+/// 无主键表的 rowid 计数器：`!cat/rid/<table>` → 已分配的最大 rowid（i64 大端）。
 #[must_use]
+pub fn rowid_key(table: &str) -> Vec<u8> {
+    let mut key = meta_prefix("rid");
+    key.extend_from_slice(table.as_bytes());
+    key
+}
+
+pub fn get_rowid_counter(tx: &dyn ReadTransaction, table: &str) -> Result<Option<i64>> {
+    let Some(bytes) = tx.get(&rowid_key(table))? else {
+        return Ok(None);
+    };
+    let bytes: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| Error::Corrupted(format!("rowid counter for {table} is malformed")))?;
+    Ok(Some(i64::from_be_bytes(bytes)))
+}
+
+pub fn put_rowid_counter(tx: &mut dyn WriteTransaction, table: &str, value: i64) -> Result<()> {
+    tx.set(&rowid_key(table), &value.to_be_bytes())?;
+    Ok(())
+}
+
+pub fn delete_rowid_counter(tx: &mut dyn WriteTransaction, table: &str) -> Result<()> {
+    tx.delete(&rowid_key(table))?;
+    Ok(())
+}
+
 pub fn sequence_key(name: &str) -> Vec<u8> {
     format!("/ns/{NAMESPACE}/db/{DATABASE}/!seq/{name}").into_bytes()
 }

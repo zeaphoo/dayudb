@@ -1142,7 +1142,8 @@ impl Session {
 fn is_schema_statement(statement: &ast::Statement) -> bool {
     matches!(
         statement,
-        ast::Statement::CreateTable { .. }
+        ast::Statement::CreateTableAs { .. }
+            | ast::Statement::CreateTable { .. }
             | ast::Statement::DropTable { .. }
             | ast::Statement::Truncate { .. }
             | ast::Statement::AlterTable { .. }

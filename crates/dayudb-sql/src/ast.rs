@@ -10,6 +10,11 @@ pub enum Statement {
     BackupSnapshot {
         path: String,
     },
+    CreateTableAs {
+        name: String,
+        query: Box<Query>,
+        if_not_exists: bool,
+    },
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
