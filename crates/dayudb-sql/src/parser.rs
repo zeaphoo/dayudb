@@ -14,6 +14,7 @@ pub fn parse(sql: &str) -> Result<Statement> {
         tokens,
         pos: 0,
         depth: 0,
+        last_type_array: false,
     };
     let statement = parser.parse_statement()?;
     parser.eat_symbol(";");
@@ -35,6 +36,7 @@ pub fn parse_expression(sql: &str) -> Result<Expr> {
         tokens,
         pos: 0,
         depth: 0,
+        last_type_array: false,
     };
     let expr = parser.parse_expr()?;
     if !matches!(parser.peek(), TokenKind::Eof) {
@@ -52,6 +54,7 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    last_type_array: bool,
 }
 
 impl Parser<'_> {
@@ -1346,6 +1349,7 @@ impl Parser<'_> {
             tokens,
             pos: 0,
             depth: 0,
+            last_type_array: false,
         };
         parser.parse_type()
     }
@@ -2217,6 +2221,7 @@ impl Parser<'_> {
             ty: spec.ty,
             declared: spec.declared.to_string(),
             modifier: spec.modifier,
+            array: self.last_type_array,
         })
     }
 
@@ -2226,6 +2231,7 @@ impl Parser<'_> {
     }
 
     fn parse_type_spec_impl(&mut self, allow_array_suffix: bool) -> Result<TypeSpec> {
+        self.last_type_array = false;
         let pos = self.pos();
         let mut word = match self.next() {
             TokenKind::Word(word) => word.to_ascii_lowercase(),
@@ -2377,6 +2383,7 @@ impl Parser<'_> {
                     pos,
                 ));
             }
+            self.last_type_array = true;
             while self.eat_symbol("[") {
                 self.expect_symbol("]")?;
             }
@@ -4157,6 +4164,7 @@ impl Parser<'_> {
                 ty,
                 declared: declared.to_string(),
                 modifier,
+                array: false,
             },
         )))
     }

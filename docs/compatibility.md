@@ -113,6 +113,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 - `Describe` 的语义分析不完整：结果列的列引用会被校验，但 `WHERE`/`GROUP BY`/`HAVING`
   里的错误列只在 `Execute` 时报错（PG 在 Parse 阶段报）。
+- `::int[]`/`::text[]` 等数组 CAST 现在保留数组文本表示（`'{}'::int[]` → `{}`），
+  可用于 `VARIADIC` 与 `unnest`，但数组仍不能作为列类型存储。
 - 参数类型推断只覆盖比较、赋值、`CAST`、`IN` 列表；推断不出的参数（例如仅出现在函数参数里）
   回落为 `text`，此时 `Bind` 仍走文本启发式。
 - `RowDescription` 按声明类型上报 OID/typlen/typmod（`int4`→23、`VARCHAR(n)`→1043+n+4、

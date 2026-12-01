@@ -610,6 +610,8 @@ pub struct CastType {
     pub ty: ColumnType,
     pub declared: String,
     pub modifier: i32,
+    /// 是否带 `[]` 数组后缀；数组值在运行期以文本数组表示。
+    pub array: bool,
 }
 
 #[derive(Debug, Clone)]

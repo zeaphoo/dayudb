@@ -209,3 +209,10 @@ scripts/pg-report test_setup boolean # 子集
   `format(string_agg('%s', ','), VARIADIC array_agg(v))` 已可用。
 - `text` 现在只剩 3 类错误：`length(42)` 的报错文案、`3 || 4.0` 的类型名/提示、
   `'{}'::int[]` 数组 CAST；均为错误文本/数组类型标记问题，不再是函数缺失。
+
+## 批 12：数组 CAST
+
+- `CastType` 记录 `[]` 后缀；`'{}'::int[]`/`'{1,2}'::int[]` 保留文本数组表示。
+- `concat(VARIADIC '{}'::int[])`、`unnest` 可使用数组 CAST。
+- `text` 只剩两条错误文本/位置差异：`length(42)` 的 `function length(integer) does not exist`
+  与 `3 || 4.0` 的 `integer || numeric`（均缺少 LINE/caret 与 HINT）。

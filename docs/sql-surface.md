@@ -145,8 +145,8 @@
 - `length` 按字符计数，`octet_length` 按字节。
 - `extract` 返回 `NUMERIC`，字段名不认识时返回 `22023`。
 - 字符串函数遇到 `NULL` 返回 `NULL`（`concat` 例外，跳过 `NULL`）；非文本参数报 `42804`。
-- 数组只存在于运行期（`array[...]`、`array_agg`），不能作为列类型存储；只支持文本数组格式，
-  数组运算符（`@>`/`&&`/下标）未实现。`generate_series` 支持表达式与 `FROM` 位置
+- 数组只存在于运行期（`array[...]`、`array_agg`、`'{}'::int[]`），不能作为列类型存储；
+  只支持文本数组格式，数组运算符（`@>`/`&&`/下标）未实现。`generate_series` 支持表达式与 `FROM` 位置
   （整数参数、可选步长）；`FROM unnest(array)` 也可用；嵌套 SRF 参数只在投影中展开，
   `FROM` 中嵌套 SRF 返回 `0A000`。
 - `unnest` 可接受 `{a,b}` 或 int2vector 风格 `1 2`；`generate_subscripts` 只支持一维。

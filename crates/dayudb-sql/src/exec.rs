@@ -6576,6 +6576,13 @@ fn enforce_declared_write(value: Value, declared: &str, modifier: i32) -> Result
 
 /// 显式 `CAST`：先规范转换，再按 PG 语义截断/检查范围（不报长度错误）。
 fn cast_typed(value: Value, target: &crate::ast::CastType) -> Result<Value> {
+    if target.array {
+        return Ok(match value {
+            Value::Null => Value::Null,
+            Value::Text(text) => Value::Text(text),
+            other => Value::Text(other.format()),
+        });
+    }
     if target.declared == "numeric" && target.modifier == -1 {
         let natural = match value {
             Value::Numeric(number) => number,

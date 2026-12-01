@@ -436,3 +436,17 @@ fn format_null_width_and_aggregate_arguments() {
         "a,b,c"
     );
 }
+
+#[test]
+fn array_cast_preserves_array_literal() {
+    let mut session = session();
+    assert_eq!(text(&mut session, "SELECT '{}'::int[]"), "{}");
+    assert_eq!(
+        text(&mut session, "SELECT concat(variadic '{}'::int[]) = ''"),
+        "t"
+    );
+    assert_eq!(
+        text(&mut session, "SELECT concat(variadic '{1,2}'::int[])"),
+        "12"
+    );
+}
