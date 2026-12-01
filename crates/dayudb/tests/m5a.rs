@@ -244,7 +244,7 @@ fn add_column_error_paths() {
     );
     assert_eq!(
         state(&db, "ALTER TABLE t ADD COLUMN n BIGINT PRIMARY KEY"),
-        "0A000"
+        "42P16"
     );
     assert_eq!(state(&db, "ALTER TABLE t ADD COLUMN id BIGINT"), "42701");
 

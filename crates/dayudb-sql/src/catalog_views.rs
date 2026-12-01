@@ -83,6 +83,7 @@ pub(crate) struct VirtualConstraint {
     pub referenced_columns: Vec<String>,
     pub on_delete: char,
     pub on_update: char,
+    pub validated: bool,
 }
 
 pub(crate) fn relation(
@@ -667,6 +668,7 @@ pub(crate) fn virtual_constraints(rt: &dyn ReadTransaction) -> Result<Vec<Virtua
                 referenced_columns: Vec::new(),
                 on_delete: 'a',
                 on_update: 'a',
+                validated: true,
             });
         }
         for constraint in &table.unique_constraints {
@@ -687,6 +689,7 @@ pub(crate) fn virtual_constraints(rt: &dyn ReadTransaction) -> Result<Vec<Virtua
                 referenced_columns: Vec::new(),
                 on_delete: 'a',
                 on_update: 'a',
+                validated: true,
             });
         }
         for check in &table.checks {
@@ -704,6 +707,7 @@ pub(crate) fn virtual_constraints(rt: &dyn ReadTransaction) -> Result<Vec<Virtua
                 referenced_columns: Vec::new(),
                 on_delete: 'a',
                 on_update: 'a',
+                validated: check.validated,
             });
         }
         for foreign_key in &table.foreign_keys {
@@ -729,6 +733,7 @@ pub(crate) fn virtual_constraints(rt: &dyn ReadTransaction) -> Result<Vec<Virtua
                 referenced_columns: foreign_key.referenced_columns.clone(),
                 on_delete: foreign_key.on_delete.tag(),
                 on_update: foreign_key.on_update.tag(),
+                validated: foreign_key.validated,
             });
         }
     }
@@ -857,7 +862,7 @@ fn pg_constraint(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relati
                 text(constraint.kind.to_string()),
                 boolean(false),
                 boolean(false),
-                boolean(true),
+                boolean(constraint.validated),
                 integer(constraint.table_oid),
                 integer(0),
                 integer(constraint.index_oid.unwrap_or(0)),

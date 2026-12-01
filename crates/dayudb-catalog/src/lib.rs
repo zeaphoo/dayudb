@@ -277,6 +277,8 @@ pub struct CheckConstraint {
     pub name: String,
     /// CHECK 条件的 SQL 文本，由 SQL 层解析后求值。
     pub expression: String,
+    /// `NOT VALID` 添加时为 false；新写入仍会检查，`VALIDATE CONSTRAINT` 后为 true。
+    pub validated: bool,
 }
 
 /// 外键的引用动作；与 PostgreSQL 的 `confdeltype`/`confupdtype` 单字符标签一致。
@@ -347,6 +349,8 @@ pub struct ForeignKey {
     pub referenced_columns: Vec<String>,
     pub on_delete: ReferentialAction,
     pub on_update: ReferentialAction,
+    /// `NOT VALID` 添加时为 false；新写入仍会检查，`VALIDATE CONSTRAINT` 后为 true。
+    pub validated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1476,11 +1480,31 @@ fn encode_table(table: &Table) -> Vec<u8> {
         payload.push(u8::from(sequence.identity));
         payload.push(u8::from(sequence.always));
     }
-    encode_revisioned(TABLE_TYPE, 10, &payload)
+    let invalid_checks: Vec<&str> = table
+        .checks
+        .iter()
+        .filter(|check| !check.validated)
+        .map(|check| check.name.as_str())
+        .collect();
+    payload.extend_from_slice(&(invalid_checks.len() as u16).to_be_bytes());
+    for name in invalid_checks {
+        push_str(&mut payload, name);
+    }
+    let invalid_fks: Vec<&str> = table
+        .foreign_keys
+        .iter()
+        .filter(|fk| !fk.validated)
+        .map(|fk| fk.name.as_str())
+        .collect();
+    payload.extend_from_slice(&(invalid_fks.len() as u16).to_be_bytes());
+    for name in invalid_fks {
+        push_str(&mut payload, name);
+    }
+    encode_revisioned(TABLE_TYPE, 11, &payload)
 }
 
 fn decode_table(bytes: &[u8]) -> Result<Table> {
-    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 10)
+    let (version, payload) = decode_revisioned_version(bytes, TABLE_TYPE, 11)
         .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let name = cursor.string()?;
@@ -1547,7 +1571,11 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
         for _ in 0..count {
             let name = cursor.string()?;
             let expression = cursor.string()?;
-            checks.push(CheckConstraint { name, expression });
+            checks.push(CheckConstraint {
+                name,
+                expression,
+                validated: true,
+            });
         }
     }
 
@@ -1587,6 +1615,7 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
                 referenced_columns,
                 on_delete,
                 on_update,
+                validated: true,
             });
         }
     }
@@ -1680,6 +1709,29 @@ fn decode_table(bytes: &[u8]) -> Result<Table> {
                     identity,
                     always,
                 });
+            }
+        }
+    }
+
+    if version >= 11 {
+        let count = cursor.u16()? as usize;
+        let mut invalid = Vec::with_capacity(count);
+        for _ in 0..count {
+            invalid.push(cursor.string()?);
+        }
+        for check in &mut checks {
+            if invalid.contains(&check.name) {
+                check.validated = false;
+            }
+        }
+        let count = cursor.u16()? as usize;
+        let mut invalid = Vec::with_capacity(count);
+        for _ in 0..count {
+            invalid.push(cursor.string()?);
+        }
+        for fk in &mut foreign_keys {
+            if invalid.contains(&fk.name) {
+                fk.validated = false;
             }
         }
     }
@@ -2896,6 +2948,7 @@ mod tests {
             checks: vec![CheckConstraint {
                 name: "users_amount_check".into(),
                 expression: "amount >= 0".into(),
+                validated: true,
             }],
             owner: BOOTSTRAP_USER.to_string(),
             row_security: false,
@@ -2908,6 +2961,7 @@ mod tests {
                 referenced_columns: vec!["id".into()],
                 on_delete: ReferentialAction::Cascade,
                 on_update: ReferentialAction::NoAction,
+                validated: true,
             }],
         }
     }

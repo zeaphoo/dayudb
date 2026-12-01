@@ -1059,15 +1059,34 @@ impl Parser<'_> {
 
         loop {
             if self.eat_word("like") {
-                like.push(self.object_name()?);
-                if self.eat_word("including") || self.eat_word("excluding") {
-                    let option = self.ident()?;
-                    return Err(Error::at(
-                        "0A000",
-                        format!("CREATE TABLE ... LIKE {option} is not supported"),
-                        self.pos(),
-                    ));
+                let source = self.object_name()?;
+                let mut clause = crate::ast::LikeClause {
+                    source,
+                    include_defaults: false,
+                    include_indexes: false,
+                };
+                loop {
+                    let including = if self.eat_word("including") {
+                        true
+                    } else if self.eat_word("excluding") {
+                        false
+                    } else {
+                        break;
+                    };
+                    let option = self.ident()?.to_ascii_lowercase();
+                    match option.as_str() {
+                        "defaults" => clause.include_defaults = including,
+                        "indexes" => clause.include_indexes = including,
+                        _ => {
+                            return Err(Error::at(
+                                "0A000",
+                                format!("CREATE TABLE ... LIKE {option} is not supported"),
+                                self.pos(),
+                            ))
+                        }
+                    }
                 }
+                like.push(clause);
                 if !self.eat_symbol(",") {
                     break;
                 }
@@ -2139,17 +2158,32 @@ impl Parser<'_> {
                 }
                 if self.eat_word("check") {
                     let expression = self.parse_parenthesized_expression_text()?;
-                    return Ok(AlterTableAction::AddCheck { name, expression });
+                    let not_valid = self.eat_word("not") && {
+                        self.expect_word("valid")?;
+                        true
+                    };
+                    return Ok(AlterTableAction::AddCheck {
+                        name,
+                        expression,
+                        not_valid,
+                    });
                 }
                 if self.eat_word("foreign") {
                     self.expect_word("key")?;
                     let columns = self.parse_column_list()?;
                     let reference = self.parse_reference_clause()?;
-                    return Ok(AlterTableAction::AddForeignKey(ForeignDef {
-                        name,
-                        columns,
-                        reference,
-                    }));
+                    let not_valid = self.eat_word("not") && {
+                        self.expect_word("valid")?;
+                        true
+                    };
+                    return Ok(AlterTableAction::AddForeignKey {
+                        def: ForeignDef {
+                            name,
+                            columns,
+                            reference,
+                        },
+                        not_valid,
+                    });
                 }
                 if self.eat_word("primary") {
                     self.expect_word("key")?;
@@ -2192,10 +2226,7 @@ impl Parser<'_> {
         }
         if self.eat_word("validate") {
             self.expect_word("constraint")?;
-            let _ = self.ident()?;
-            return Ok(AlterTableAction::Noop(
-                "ALTER TABLE VALIDATE CONSTRAINT".into(),
-            ));
+            return Ok(AlterTableAction::ValidateConstraint(self.ident()?));
         }
         if self.eat_word("enable") {
             self.expect_word("row")?;

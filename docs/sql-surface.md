@@ -21,11 +21,11 @@
 | | `ALTER TABLE ADD/DROP COLUMN [IF NOT EXISTS/IF EXISTS]` | ✅ | |
 | | `ALTER TABLE ALTER COLUMN SET/DROP DEFAULT` | ✅ | |
 | | `ALTER TABLE ALTER COLUMN SET/DROP NOT NULL` | ✅ | |
-| | `ALTER TABLE ADD CONSTRAINT`（`UNIQUE`/`CHECK`/`FOREIGN KEY`/`PRIMARY KEY`） | ✅ | 非空表加 PK 会重写行键并重建索引 |
+| | `ALTER TABLE ADD CONSTRAINT`（`UNIQUE`/`CHECK`/`FOREIGN KEY`/`PRIMARY KEY`） | ✅ | 非空表加 PK 会重写行键并重建索引；CHECK/FK 支持 `NOT VALID` |
 | | `ALTER TABLE DROP CONSTRAINT` | ✅ | 支持 DROP PRIMARY KEY（重分配 rowid）；有外键依赖需 `CASCADE` |
-| | `ALTER TABLE RENAME CONSTRAINT` / `VALIDATE CONSTRAINT` | ✅ | 约束始终已校验，VALIDATE 为无操作 |
+| | `ALTER TABLE RENAME CONSTRAINT` / `VALIDATE CONSTRAINT` | ✅ | `VALIDATE` 校验已有行并把 `convalidated` 置 true；UNIQUE 无需校验 |
 | | `ALTER TABLE OWNER TO` | ✅ | |
-| | `ALTER TABLE ... ALTER COLUMN ... [SET DATA] TYPE [USING expr]` | ✅ | 用旧类型解码行、按表达式转换、重写行 + 重建索引；主键列仍 `0A000` |
+| | `ALTER TABLE ... ALTER COLUMN ... [SET DATA] TYPE [USING expr]` | ✅ | 用旧类型解码行、按表达式转换、重写行 + 重建索引；主键列会重写主键行键 |
 | | 增删主键 | ❌ `0A000` | |
 | | `SMALLSERIAL` / `SERIAL` / `BIGSERIAL` | ✅ | 建表时创建 `<table>_<column>_seq`，`DROP TABLE/COLUMN` 级联删除 |
 | | `GENERATED { ALWAYS \| BY DEFAULT } AS IDENTITY [(START WITH n INCREMENT BY n)]` | ✅ | 其他序列选项 `0A000`；`ALTER COLUMN ... ADD GENERATED` 未实现 |
@@ -37,8 +37,8 @@
 | 数据 | `INSERT ... VALUES` | ✅ | |
 | | `INSERT ... SELECT` | ✅ | 源查询先物化；列数不匹配 `42601`；`ON CONFLICT`/`RETURNING` 可用 |
 | | `CREATE TABLE [IF NOT EXISTS] [ (col...) ] AS SELECT` | ✅ | 结果为无主键表（rowid）；列名数量不匹配 `42601` |
-| | `CREATE TABLE ... (LIKE source, ...)` | ◐ | 复制列定义与 NOT NULL；`INCLUDING/EXCLUDING` 选项明确 `0A000` |
-| | `ALTER TABLE ... ADD PRIMARY KEY`、`SET SCHEMA` | ✅ | 非空表可用；ADD PK 重写行键/索引，SET SCHEMA 迁移数据 |
+| | `CREATE TABLE ... (LIKE source, ...)` | ✅ | 复制列定义与 NOT NULL；支持 `INCLUDING DEFAULTS`、`INCLUDING INDEXES`（含主键/唯一约束）；其他选项 `0A000` |
+| | `ALTER TABLE ... ADD PRIMARY KEY`、`SET SCHEMA` | ✅ | 非空表可用；ADD PK 重写行键/索引，SET SCHEMA 迁移数据；`ADD COLUMN ... PRIMARY KEY/UNIQUE` 也支持 |
 | | `INSERT ... RETURNING` | ✅ | |
 | | `INSERT ... ON CONFLICT DO NOTHING/DO UPDATE` | ✅ | 不支持 `ON CONSTRAINT` |
 | | `INSERT ... DEFAULT VALUES` | ❌ | |

@@ -230,8 +230,8 @@ use regex::Regex;
 
 use crate::ast::{
     AlterTableAction, BinOp, CheckDef, ColumnDef, Expr, ForeignDef, FromItem, IndexColumnDef,
-    JoinKind, MergeWhen, OnConflict, OrderBy, Overriding, PartitionBounds, Query, QueryBody,
-    Select, SelectItem, SetOp, Statement, UnOp, UniqueDef,
+    JoinKind, LikeClause, MergeWhen, OnConflict, OrderBy, Overriding, PartitionBounds, Query,
+    QueryBody, Select, SelectItem, SetOp, Statement, UnOp, UniqueDef,
 };
 use crate::value::{add_interval, coerce_numeric, parse_interval};
 use crate::{ColumnInfo, DeclaredColumn, Error, QueryResult, Result, Value};
@@ -6870,7 +6870,7 @@ fn create_table(
     ctx: &ExecContext,
     name: String,
     columns: Vec<ColumnDef>,
-    like: Vec<String>,
+    like: Vec<LikeClause>,
     primary_key: Vec<String>,
     unique_defs: Vec<UniqueDef>,
     check_defs: Vec<CheckDef>,
@@ -6947,6 +6947,7 @@ fn create_table(
                 .name
                 .unwrap_or_else(|| format!("{name}_check{}", checks.len() + 1)),
             expression,
+            validated: true,
         });
     }
 
@@ -6984,6 +6985,7 @@ fn create_table(
             checks.push(CheckConstraint {
                 name: format!("{}_{}_domain_check{}", name, column.name, index),
                 expression: expression.clone(),
+                validated: true,
             });
         }
         resolved.push((
@@ -7023,14 +7025,34 @@ fn create_table(
         policies: Vec::new(),
     };
     let mut inherited = Vec::new();
-    for source in &like {
-        let source = load_table(tx.as_read(), source)?;
+    let mut like_indexes = Vec::new();
+    for clause in &like {
+        let source = load_table(tx.as_read(), &clause.source)?;
+        if clause.include_indexes {
+            if table.primary_key.is_empty() {
+                table.primary_key = source.primary_key.clone();
+            }
+            for constraint in &source.unique_constraints {
+                if !table
+                    .unique_constraints
+                    .iter()
+                    .any(|item| item.name == constraint.name)
+                {
+                    table.unique_constraints.push(constraint.clone());
+                }
+            }
+            like_indexes.extend(catalog::list_indexes(tx.as_read(), Some(&source.name))?);
+        }
         for column in source.columns {
             inherited.push(catalog::Column {
                 name: column.name,
                 ty: column.ty,
                 not_null: column.not_null,
-                default: None,
+                default: if clause.include_defaults {
+                    column.default
+                } else {
+                    None
+                },
                 generated: None,
                 type_ref: column.type_ref,
                 declared_type: column.declared_type,
@@ -7115,6 +7137,18 @@ fn create_table(
         return Ok(QueryResult::empty());
     }
     catalog::create_table(tx, &table)?;
+    for mut index in like_indexes {
+        let base = index.name.rsplit('.').next().unwrap_or(&index.name);
+        let mut candidate = format!("{}_{}", table.name, base);
+        let mut suffix = 1;
+        while catalog::get_index(tx.as_read(), &candidate)?.is_some() {
+            candidate = format!("{}_{}_{suffix}", table.name, base);
+            suffix += 1;
+        }
+        index.name = candidate;
+        index.table = table.name.clone();
+        catalog::create_index(tx, &index)?;
+    }
     if table.primary_key.is_empty() {
         catalog::put_rowid_counter(tx, &table.name, 0)?;
     }
@@ -11091,6 +11125,7 @@ fn create_partition(
     child.checks.push(catalog::CheckConstraint {
         name: format!("{name}_partition_bound"),
         expression: bound_check,
+        validated: true,
     });
     catalog::create_table(tx, &child)?;
     if child.primary_key.is_empty() {
@@ -11467,6 +11502,7 @@ fn build_foreign_keys(
             referenced_columns: parent_names,
             on_delete: reference.on_delete,
             on_update: reference.on_update,
+            validated: true,
         });
     }
     Ok(foreign_keys)
@@ -11964,16 +12000,20 @@ fn alter_table_action(
         AlterTableAction::AddUnique { name, columns } => {
             add_unique_constraint(tx, table, name, columns)
         }
-        AlterTableAction::AddCheck { name, expression } => {
-            add_check_constraint(tx, ctx, table, name, expression, params)
-        }
+        AlterTableAction::AddCheck {
+            name,
+            expression,
+            not_valid,
+        } => add_check_constraint(tx, ctx, table, name, expression, not_valid, params),
         AlterTableAction::AlterColumnType {
             column,
             target,
             using,
         } => alter_column_type(tx, ctx, table, &column, &target, using.as_deref(), params),
         AlterTableAction::Noop(_) => Ok(QueryResult::empty()),
-        AlterTableAction::AddForeignKey(def) => add_foreign_key(tx, ctx, table, def),
+        AlterTableAction::AddForeignKey { def, not_valid } => {
+            add_foreign_key(tx, ctx, table, def, not_valid)
+        }
         AlterTableAction::AddPrimaryKey { name, columns } => {
             add_primary_key(tx, ctx, table, name, columns)
         }
@@ -11983,6 +12023,7 @@ fn alter_table_action(
             if_exists,
             cascade,
         } => drop_constraint(tx, ctx, table, &name, if_exists, cascade),
+        AlterTableAction::ValidateConstraint(name) => validate_constraint(tx, ctx, table, &name),
         AlterTableAction::OwnerTo(_) => Err(Error::internal(
             "ALTER TABLE ... OWNER TO must be handled before generic actions",
         )),
@@ -12128,15 +12169,26 @@ fn alter_column_type(
     using: Option<&str>,
     params: &[Value],
 ) -> Result<QueryResult> {
-    if table.primary_key.iter().any(|name| name == column) {
-        return Err(Error::sql(
-            "0A000",
-            "changing the type of a primary key column is not supported",
-        ));
-    }
     let (position, _) = table
         .column(column)
         .ok_or_else(|| Error::sql("42703", format!("column \"{column}\" does not exist")))?;
+    let primary_key_change = table.primary_key.iter().any(|name| name == column);
+    if primary_key_change {
+        if catalog::get_partition_key(tx.as_read(), &table.name)?.is_some() {
+            return Err(Error::sql(
+                "0A000",
+                "changing the type of a partitioned key column is not supported",
+            ));
+        }
+        for (child, fk) in inbound_foreign_keys(tx.as_read(), &table.name)? {
+            if child.name != table.name && fk.referenced_columns.iter().any(|name| name == column) {
+                return Err(Error::sql(
+                    "0A000",
+                    "cannot alter type of a primary key column referenced by a foreign key",
+                ));
+            }
+        }
+    }
     let old_table = table.clone();
     let using = using.map(crate::parser::parse_expression).transpose()?;
     let using_columns = table_column_meta(&old_table, None);
@@ -12144,18 +12196,19 @@ fn alter_column_type(
     table.columns[position].ty = target.ty;
     table.columns[position].declared_type = target.declared.clone();
     table.columns[position].type_modifier = target.modifier;
+    let checks = load_checks(&table)?;
 
     let keys: Vec<Vec<u8>> = tx
         .scan_prefix(&catalog::row_prefix(&table.name))?
         .map(|item| item.map(|(key, _)| key))
         .collect::<std::result::Result<_, _>>()?;
-    let checks = load_checks(&table)?;
+    let mut rows = Vec::with_capacity(keys.len());
+    let mut new_keys = std::collections::HashSet::new();
     for key in &keys {
         let Some(bytes) = tx.get(key)? else {
             continue;
         };
         let mut row = decode_stored_row(&old_table, &bytes)?;
-        // ALTER TYPE 不截断：超长要按声明约束报 22001（与 PG 一致）。
         let value = if let Some(expression) = &using {
             let env = Env {
                 columns: &using_columns,
@@ -12170,17 +12223,39 @@ fn alter_column_type(
         row[position] = enforce_declared_write(value, &target.declared, target.modifier)?;
         validate_row(&table, &row)?;
         evaluate_checks(&table, &checks, &row, ctx, params)?;
-        tx.set(key, &encode_stored_row(&row))?;
+        let new_key = if primary_key_change {
+            let new_key = row_key(&table, &row)?;
+            if !new_keys.insert(new_key.clone()) {
+                return Err(Error::sql(
+                    "23505",
+                    format!(
+                        "duplicate key value violates unique constraint \"{}\"",
+                        table.primary_key_constraint_name()
+                    ),
+                ));
+            }
+            new_key
+        } else {
+            key.clone()
+        };
+        rows.push((key.clone(), new_key, row));
+    }
+
+    for (old_key, _, _) in &rows {
+        tx.delete(old_key)?;
+    }
+    for (_, new_key, row) in &rows {
+        tx.set(new_key, &encode_stored_row(row))?;
     }
 
     let indexes = catalog::list_indexes(tx.as_read(), Some(&table.name))?;
     for index in &indexes {
         delete_all_index_entries(tx, &index.name)?;
     }
-    for (key, row) in scan_rows(tx.as_read(), &table)? {
-        let pk = extract_pk(&table, &key)?;
-        check_unique_indexes(tx.as_read(), ctx, &indexes, &table, &row, Some((&key, &pk)))?;
-        write_index_entries(tx, ctx, &indexes, &table, &row, &pk)?;
+    for (_, new_key, row) in &rows {
+        let pk = extract_pk(&table, new_key)?;
+        check_unique_indexes(tx.as_read(), ctx, &indexes, &table, row, None)?;
+        write_index_entries(tx, ctx, &indexes, &table, row, &pk)?;
     }
     catalog::put_table(tx, &table)?;
     Ok(QueryResult::empty())
@@ -12626,11 +12701,15 @@ fn add_column(
             ),
         ));
     }
-    if def.primary || def.unique {
-        return Err(Error::sql(
-            "0A000",
-            "ADD COLUMN with PRIMARY KEY / UNIQUE is not supported; add the constraint after backfilling",
-        ));
+    let column_name = def.name.clone();
+    let primary = def.primary;
+    let unique = def.unique;
+    if primary && !table.primary_key.is_empty() {
+        return Err(Error::sql("42P16", "table already has a primary key"));
+    }
+    let mut def = def;
+    if primary {
+        def.not_null = true;
     }
 
     let resolved = resolve_column_type(tx.as_read(), &def)?;
@@ -12638,6 +12717,7 @@ fn add_column(
         table.checks.push(CheckConstraint {
             name: format!("{}_{}_domain_check{}", table.name, def.name, index),
             expression: expression.clone(),
+            validated: true,
         });
     }
     let def = ColumnDef {
@@ -12697,6 +12777,11 @@ fn add_column(
     });
     catalog::put_table(tx, &table)?;
     catalog::delete_stats(tx, &table.name)?;
+    if primary {
+        add_primary_key(tx, ctx, table, None, vec![column_name])?;
+    } else if unique {
+        add_unique_constraint(tx, table, None, vec![column_name])?;
+    }
     Ok(QueryResult::empty())
 }
 
@@ -12963,6 +13048,7 @@ fn add_check_constraint(
     mut table: Table,
     name: Option<String>,
     expression: String,
+    not_valid: bool,
     params: &[Value],
 ) -> Result<QueryResult> {
     let parsed = crate::parser::parse_expression(&expression)?;
@@ -12991,22 +13077,25 @@ fn add_check_constraint(
             declared: DeclaredColumn::default(),
         })
         .collect();
-    for (_, values) in scan_rows(tx.as_read(), &table)? {
-        let env = Env {
-            columns: &columns,
-            row: &values,
-            outer: None,
-        };
-        if eval(&parsed, &env, ctx, params)?.truth() == Some(false) {
-            return Err(Error::sql(
-                "23514",
-                format!("new row violates check constraint \"{constraint_name}\""),
-            ));
+    if !not_valid {
+        for (_, values) in scan_rows(tx.as_read(), &table)? {
+            let env = Env {
+                columns: &columns,
+                row: &values,
+                outer: None,
+            };
+            if eval(&parsed, &env, ctx, params)?.truth() == Some(false) {
+                return Err(Error::sql(
+                    "23514",
+                    format!("new row violates check constraint \"{constraint_name}\""),
+                ));
+            }
         }
     }
     table.checks.push(CheckConstraint {
         name: constraint_name,
         expression,
+        validated: !not_valid,
     });
     catalog::put_table(tx, &table)?;
     Ok(QueryResult::empty())
@@ -13017,6 +13106,7 @@ fn add_foreign_key(
     ctx: &ExecContext,
     table: Table,
     def: ForeignDef,
+    not_valid: bool,
 ) -> Result<QueryResult> {
     let name = def
         .name
@@ -13037,12 +13127,17 @@ fn add_foreign_key(
     }
     let mut def = def;
     def.name = Some(name);
-    let foreign_keys = build_foreign_keys(tx.as_read(), ctx, &table, vec![def])?;
+    let mut foreign_keys = build_foreign_keys(tx.as_read(), ctx, &table, vec![def])?;
+    for fk in &mut foreign_keys {
+        fk.validated = !not_valid;
+    }
     let mut candidate = table.clone();
     candidate.foreign_keys.extend(foreign_keys);
-    // 已有行必须满足新外键。
-    for (_, values) in scan_rows(tx.as_read(), &table)? {
-        check_outgoing_foreign_keys(tx.as_read(), &candidate, &values)?;
+    if !not_valid {
+        // 已有行必须满足新外键。
+        for (_, values) in scan_rows(tx.as_read(), &table)? {
+            check_outgoing_foreign_keys(tx.as_read(), &candidate, &values)?;
+        }
     }
     catalog::put_table(tx, &candidate)?;
     Ok(QueryResult::empty())
@@ -13174,6 +13269,67 @@ fn rename_constraint(
     }
     catalog::put_table(tx, &table)?;
     Ok(QueryResult::empty())
+}
+
+fn validate_constraint(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    mut table: Table,
+    name: &str,
+) -> Result<QueryResult> {
+    if let Some(position) = table.checks.iter().position(|check| check.name == name) {
+        if table.checks[position].validated {
+            return Ok(QueryResult::empty());
+        }
+        let parsed = crate::parser::parse_expression(&table.checks[position].expression)?;
+        let columns: Vec<ColumnMeta> = table
+            .columns
+            .iter()
+            .map(|column| ColumnMeta {
+                qualifier: None,
+                name: column.name.clone(),
+                ty: column.ty,
+                declared: DeclaredColumn::default(),
+            })
+            .collect();
+        for (_, values) in scan_rows(tx.as_read(), &table)? {
+            let env = Env {
+                columns: &columns,
+                row: &values,
+                outer: None,
+            };
+            if eval(&parsed, &env, ctx, &[])?.truth() == Some(false) {
+                return Err(Error::sql(
+                    "23514",
+                    format!("check constraint \"{name}\" is violated by some row"),
+                ));
+            }
+        }
+        table.checks[position].validated = true;
+        catalog::put_table(tx, &table)?;
+        return Ok(QueryResult::empty());
+    }
+    if let Some(position) = table.foreign_keys.iter().position(|fk| fk.name == name) {
+        if table.foreign_keys[position].validated {
+            return Ok(QueryResult::empty());
+        }
+        let mut probe = table.clone();
+        let fk = table.foreign_keys[position].clone();
+        probe.foreign_keys = vec![fk];
+        for (_, values) in scan_rows(tx.as_read(), &table)? {
+            check_outgoing_foreign_keys(tx.as_read(), &probe, &values)?;
+        }
+        table.foreign_keys[position].validated = true;
+        catalog::put_table(tx, &table)?;
+        return Ok(QueryResult::empty());
+    }
+    Err(Error::sql(
+        "42704",
+        format!(
+            "constraint \"{name}\" of relation \"{}\" does not exist",
+            table.name
+        ),
+    ))
 }
 
 fn drop_constraint(

@@ -239,9 +239,6 @@ fn add_drop_column_if_exists_and_rename_constraint() {
         )
         .unwrap();
     session
-        .execute("ALTER TABLE t VALIDATE CONSTRAINT t_email_unique", &[])
-        .unwrap();
-    let error = session
         .execute(
             "ALTER TABLE t RENAME CONSTRAINT t_email_unique TO t_email_key",
             &[],
@@ -254,7 +251,6 @@ fn add_drop_column_if_exists_and_rename_constraint() {
         ),
         "1"
     );
-    let _ = error;
 }
 
 #[test]
@@ -339,19 +335,99 @@ fn create_table_like_options_are_explicit() {
     let mut session = session();
     session
         .execute(
-            "CREATE TABLE source (id BIGINT NOT NULL, note TEXT DEFAULT 'x')",
+            "CREATE TABLE source (id BIGINT PRIMARY KEY, note TEXT DEFAULT 'x')",
             &[],
         )
+        .unwrap();
+    session
+        .execute("CREATE INDEX source_note ON source (note)", &[])
         .unwrap();
     session
         .execute("CREATE TABLE copy (LIKE source)", &[])
         .unwrap();
     assert_eq!(
-        text(&mut session, "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'copy' AND column_name = 'id'"),
+        text(
+            &mut session,
+            "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'copy' AND column_name = 'id'"
+        ),
         "NO"
     );
+    assert!(session
+        .query(
+            "SELECT column_default FROM information_schema.columns WHERE table_name = 'copy' AND column_name = 'note'",
+            &[]
+        )
+        .unwrap()
+        .rows[0][0]
+        .is_null());
+
+    session
+        .execute(
+            "CREATE TABLE copy2 (LIKE source INCLUDING DEFAULTS INCLUDING INDEXES)",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("INSERT INTO copy2 (id) VALUES (1)", &[])
+        .unwrap();
+    assert_eq!(text(&mut session, "SELECT note FROM copy2"), "x");
     let error = session
-        .execute("CREATE TABLE copy2 (LIKE source INCLUDING DEFAULTS)", &[])
+        .execute("INSERT INTO copy2 (id) VALUES (1)", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23505");
+    assert_eq!(
+        text(&mut session, "SELECT id FROM copy2 WHERE note = 'x'"),
+        "1"
+    );
+
+    let error = session
+        .execute(
+            "CREATE TABLE copy3 (LIKE source INCLUDING CONSTRAINTS)",
+            &[],
+        )
         .unwrap_err();
     assert_eq!(error.sqlstate(), "0A000");
+}
+
+#[test]
+fn add_column_with_primary_key_or_unique() {
+    let mut session = session();
+    session
+        .execute("CREATE TABLE empty (name TEXT)", &[])
+        .unwrap();
+    session
+        .execute("ALTER TABLE empty ADD COLUMN id BIGINT PRIMARY KEY", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO empty VALUES ('a', 1)", &[])
+        .unwrap();
+    let error = session
+        .execute("INSERT INTO empty VALUES ('b', 1)", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23505");
+
+    session
+        .execute("CREATE TABLE existing (id BIGINT)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO existing VALUES (1), (2)", &[])
+        .unwrap();
+    session
+        .execute("ALTER TABLE existing ADD COLUMN code TEXT UNIQUE", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO existing VALUES (3, 'x')", &[])
+        .unwrap();
+    let error = session
+        .execute("INSERT INTO existing VALUES (4, 'x')", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23505");
+
+    let error = session
+        .execute(
+            "ALTER TABLE existing ADD COLUMN id2 BIGINT PRIMARY KEY",
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "23502");
 }

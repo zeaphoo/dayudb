@@ -359,3 +359,13 @@ scripts/pg-report test_setup boolean # 子集
 - `ADD/DROP COLUMN IF [NOT] EXISTS`、`RENAME CONSTRAINT`、`VALIDATE CONSTRAINT`。
 - `ALTER COLUMN TYPE ... USING expr`；旧类型解码后转换。
 - `CREATE TABLE ... LIKE` 的 `INCLUDING/EXCLUDING` 明确 `0A000`，不再静默忽略。
+
+## 批 35：A2 DDL 扩展
+
+- `ADD COLUMN ... PRIMARY KEY/UNIQUE`：回填后加约束；非空表 PK 无默认值报 `23502`。
+- 主键列 `ALTER COLUMN ... TYPE [USING]`：重写主键行键并重建索引。
+- `CREATE TABLE ... LIKE ... INCLUDING DEFAULTS/INDEXES`：复制默认值/索引/主键/唯一约束；
+  其他选项明确 `0A000`。
+- `CHECK`/`FOREIGN KEY ... NOT VALID`：跳过已有行校验，新写入仍检查；
+  `VALIDATE CONSTRAINT` 校验已有行并更新 `pg_constraint.convalidated`。
+- 表元数据 v11：追加未校验约束名列表，v10 向后解码为全部已校验。

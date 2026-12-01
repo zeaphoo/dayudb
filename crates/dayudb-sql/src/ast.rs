@@ -4,6 +4,13 @@ use dayudb_catalog::{
 
 use crate::Value;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LikeClause {
+    pub source: String,
+    pub include_defaults: bool,
+    pub include_indexes: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Statement {
     /// `BACKUP SNAPSHOT TO 'file'`：在线 KV 快照（仅超级用户）。
@@ -20,7 +27,7 @@ pub enum Statement {
         name: String,
         columns: Vec<ColumnDef>,
         /// `CREATE TABLE ... (LIKE source)`：复制源表列定义（不含约束/默认值）。
-        like: Vec<String>,
+        like: Vec<LikeClause>,
         primary_key: Vec<String>,
         unique_constraints: Vec<UniqueDef>,
         checks: Vec<CheckDef>,
@@ -551,6 +558,7 @@ pub enum AlterTableAction {
     AddCheck {
         name: Option<String>,
         expression: String,
+        not_valid: bool,
     },
     AlterColumnType {
         column: String,
@@ -559,7 +567,10 @@ pub enum AlterTableAction {
     },
     /// `ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON`：接受为空操作。
     Noop(String),
-    AddForeignKey(ForeignDef),
+    AddForeignKey {
+        def: ForeignDef,
+        not_valid: bool,
+    },
     AddPrimaryKey {
         name: Option<String>,
         columns: Vec<String>,
@@ -570,6 +581,7 @@ pub enum AlterTableAction {
         if_exists: bool,
         cascade: bool,
     },
+    ValidateConstraint(String),
     OwnerTo(String),
     RowSecurity {
         enable: bool,

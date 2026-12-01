@@ -82,16 +82,15 @@ fn type_change_enforces_new_declaration() {
 }
 
 #[test]
-fn primary_key_rejected_but_using_supported() {
+fn primary_key_type_change_and_using_supported() {
     let (_dir, database) = open();
     let mut session = database.connect();
     session
         .execute("CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)", &[])
         .unwrap();
-    let error = session
+    session
         .execute("ALTER TABLE t ALTER COLUMN id TYPE TEXT", &[])
-        .unwrap_err();
-    assert_eq!(error.sqlstate(), "0A000");
+        .unwrap();
     session
         .execute(
             "ALTER TABLE t ALTER COLUMN v TYPE VARCHAR(10) USING v::VARCHAR(10)",
@@ -106,4 +105,34 @@ fn primary_key_rejected_but_using_supported() {
         ),
         "character varying(10)"
     );
+}
+
+#[test]
+fn primary_key_type_change_rekeys_rows_and_indexes() {
+    let (_dir, database) = open();
+    let mut session = database.connect();
+    session
+        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)", &[])
+        .unwrap();
+    session
+        .execute("CREATE INDEX t_name ON t (name)", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1, 'one'), (2, 'two')", &[])
+        .unwrap();
+    session
+        .execute("ALTER TABLE t ALTER COLUMN id TYPE TEXT", &[])
+        .unwrap();
+    assert_eq!(
+        value(&mut session, "SELECT id FROM t WHERE name = 'two'"),
+        "2"
+    );
+    assert_eq!(
+        value(&mut session, "SELECT count(*) FROM t WHERE id = '1'"),
+        "1"
+    );
+    session
+        .execute("INSERT INTO t VALUES ('3', 'three')", &[])
+        .unwrap();
+    assert_eq!(value(&mut session, "SELECT count(*) FROM t"), "3");
 }
