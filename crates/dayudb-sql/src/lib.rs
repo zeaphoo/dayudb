@@ -1203,7 +1203,7 @@ impl Session {
                     ));
                 };
                 for table in &tables {
-                    exec::lock_table(tx, table, mode.exclusive(), nowait)?;
+                    exec::lock_table(tx, table, mode, nowait)?;
                 }
                 Ok(QueryResult::empty())
             }

@@ -237,7 +237,10 @@ CSV 支持引号内的分隔符/换行、`""` 转义、按需最小加引号；�
 统计信息不自动重建。
 
 `SELECT ... FOR UPDATE [OF t] [NOWAIT|SKIP LOCKED]` 与 `LOCK TABLE ... IN <mode> MODE [NOWAIT]`
-已支持；表锁的 8 种模式简化为共享/排他两类兼容矩阵，`NOWAIT` 冲突返回 `55P03`。
+已支持；表锁的 8 种模式按 PostgreSQL 的冲突矩阵（AccessShare…AccessExclusive），
+`NOWAIT` 冲突返回 `55P03`；行锁仍是共享/排他二值（`Share`/`AccessExclusive`）。
+`TRUNCATE`/`ALTER TABLE` 内部取独占表锁，`INSERT`（有唯一约束时）与 `UPDATE`/`DELETE`
+的串行化锁与 `LOCK TABLE` 走同一套矩阵。
 `ORDER BY` 后的 `SKIP LOCKED` 会先取全量、跳过已锁行、再截断到 `LIMIT`。
 
 `CREATE TABLE ... AS SELECT`（含 `(col1, col2, ...)` 列名列表）、文本字面量到数值列的隐式转换、

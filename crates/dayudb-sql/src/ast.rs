@@ -430,14 +430,6 @@ pub enum TableLockMode {
     AccessExclusive,
 }
 
-impl TableLockMode {
-    /// 简化兼容矩阵：访问共享/行共享视为共享锁，其余为排他锁。
-    #[must_use]
-    pub fn exclusive(self) -> bool {
-        !matches!(self, TableLockMode::AccessShare | TableLockMode::RowShare)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Cte {
     pub name: String,

@@ -16642,22 +16642,38 @@ fn drop_table(
 pub(crate) fn lock_table(
     tx: &mut dyn WriteTransaction,
     name: &str,
-    exclusive: bool,
+    mode: crate::ast::TableLockMode,
     nowait: bool,
 ) -> Result<()> {
     load_table(tx.as_read(), name)?;
     let key = table_lock_key(name);
+    let mode = table_lock_mode(mode);
     if nowait {
-        if !tx.try_lock(&key, exclusive)? {
+        if !tx.try_lock_mode(&key, mode)? {
             return Err(Error::sql(
                 "55P03",
                 format!("could not obtain lock on relation \"{name}\""),
             ));
         }
     } else {
-        tx.lock(&key, exclusive)?;
+        tx.lock_mode(&key, mode)?;
     }
     Ok(())
+}
+
+/// `LOCK TABLE` 的 AST 模式 → 存储层锁模式。
+fn table_lock_mode(mode: crate::ast::TableLockMode) -> dayudb_storage::LockMode {
+    use crate::ast::TableLockMode;
+    match mode {
+        TableLockMode::AccessShare => dayudb_storage::LockMode::AccessShare,
+        TableLockMode::RowShare => dayudb_storage::LockMode::RowShare,
+        TableLockMode::RowExclusive => dayudb_storage::LockMode::RowExclusive,
+        TableLockMode::ShareUpdateExclusive => dayudb_storage::LockMode::ShareUpdateExclusive,
+        TableLockMode::Share => dayudb_storage::LockMode::Share,
+        TableLockMode::ShareRowExclusive => dayudb_storage::LockMode::ShareRowExclusive,
+        TableLockMode::Exclusive => dayudb_storage::LockMode::Exclusive,
+        TableLockMode::AccessExclusive => dayudb_storage::LockMode::AccessExclusive,
+    }
 }
 
 // ---------------------------------------------------------------------------

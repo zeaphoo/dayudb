@@ -109,6 +109,16 @@ pub trait WriteTransaction: ReadTransaction {
         Ok(true)
     }
 
+    /// 按表级锁模式加锁；默认退化为共享/排他二值。
+    fn lock_mode(&mut self, key: &[u8], mode: LockMode) -> Result<()> {
+        self.lock(key, !mode.is_shared())
+    }
+
+    /// 按表级锁模式非阻塞加锁；默认退化为共享/排他二值。
+    fn try_lock_mode(&mut self, key: &[u8], mode: LockMode) -> Result<bool> {
+        self.try_lock(key, !mode.is_shared())
+    }
+
     /// 语句级快照刷新（READ COMMITTED）；默认 no-op。
     fn refresh_snapshot(&mut self) -> Result<()> {
         Ok(())
@@ -133,6 +143,75 @@ pub trait WriteTransaction: ReadTransaction {
 
     fn commit(self: Box<Self>) -> Result<()>;
     fn rollback(self: Box<Self>);
+}
+
+/// 表级锁模式（PostgreSQL 的 8 种）。
+///
+/// 行锁只用 `Share`（共享）与 `AccessExclusive`（排他）；表锁按 PostgreSQL 冲突矩阵。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockMode {
+    AccessShare,
+    RowShare,
+    RowExclusive,
+    ShareUpdateExclusive,
+    Share,
+    ShareRowExclusive,
+    Exclusive,
+    AccessExclusive,
+}
+
+impl LockMode {
+    /// 共享/排他二分（行锁与内部串行化锁使用）。
+    #[must_use]
+    pub fn is_shared(self) -> bool {
+        matches!(self, LockMode::AccessShare | LockMode::RowShare)
+    }
+
+    /// 与已持有模式是否冲突（对称，见 PostgreSQL `Table 13.2`）。
+    #[must_use]
+    pub fn conflicts_with(self, held: LockMode) -> bool {
+        use LockMode::*;
+        match held {
+            AccessShare => matches!(self, AccessExclusive),
+            RowShare => matches!(self, Exclusive | AccessExclusive),
+            RowExclusive => matches!(
+                self,
+                Share | ShareRowExclusive | Exclusive | AccessExclusive
+            ),
+            ShareUpdateExclusive => matches!(
+                self,
+                ShareUpdateExclusive | Share | ShareRowExclusive | Exclusive | AccessExclusive
+            ),
+            Share => matches!(
+                self,
+                RowExclusive
+                    | ShareUpdateExclusive
+                    | ShareRowExclusive
+                    | Exclusive
+                    | AccessExclusive
+            ),
+            ShareRowExclusive => matches!(
+                self,
+                RowExclusive
+                    | ShareUpdateExclusive
+                    | Share
+                    | ShareRowExclusive
+                    | Exclusive
+                    | AccessExclusive
+            ),
+            Exclusive => matches!(
+                self,
+                RowShare
+                    | RowExclusive
+                    | ShareUpdateExclusive
+                    | Share
+                    | ShareRowExclusive
+                    | Exclusive
+                    | AccessExclusive
+            ),
+            AccessExclusive => true,
+        }
+    }
 }
 
 /// 持久化强度。

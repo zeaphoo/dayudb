@@ -83,7 +83,7 @@
 | | `COPY ... FROM/TO <file>` | ✅ | 文本与 CSV 格式；`WITH (FORMAT csv, HEADER, DELIMITER, NULL, QUOTE)`（`ESCAPE` 须等于 `QUOTE`）；需超级用户；`FORMAT binary`/`FORCE_QUOTE` 等 `0A000` |
 | | `COPY ... FROM STDIN` / `TO STDOUT` | ✅ | 文本与 CSV（含引号内换行、`HEADER`）；`BINARY` `0A000`；CSV 一次性缓冲后解析 |
 | 其它 | `SET TRANSACTION` 事务特性 | ✅ | |
-| | `LOCK [TABLE] t IN <mode> MODE [NOWAIT]` | ◐ | 8 种模式映射为共享/排他两类；事务外 `25P01`；`NOWAIT` → `55P03` |
+| | `LOCK [TABLE] t IN <mode> MODE [NOWAIT]` | ✅ | 8 种模式按 PostgreSQL 冲突矩阵（表级）；事务外 `25P01`；`NOWAIT` → `55P03` |
 
 ## 2. 表达式与运算符
 

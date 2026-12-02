@@ -342,3 +342,59 @@ fn default_partition_catches_unmatched_rows() {
         .unwrap();
     assert_eq!(column(&mut session, "SELECT count(*) FROM l_def", 0), ["1"]);
 }
+
+/// 8 种表锁模式按 PostgreSQL 冲突矩阵互斥（`NOWAIT` 让判定即时）。
+#[test]
+fn table_lock_modes_follow_pg_conflict_matrix() {
+    let (_dir, database) = open();
+    let mut setup = database.connect();
+    setup
+        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY)", &[])
+        .unwrap();
+
+    // (持有者模式, 请求者模式, 是否冲突)
+    let cases = [
+        ("ACCESS SHARE", "ACCESS SHARE", false),
+        ("ACCESS SHARE", "ACCESS EXCLUSIVE", true),
+        ("ROW SHARE", "ROW SHARE", false),
+        ("ROW SHARE", "EXCLUSIVE", true),
+        ("ROW EXCLUSIVE", "SHARE", true),
+        ("ROW EXCLUSIVE", "ROW EXCLUSIVE", false),
+        ("SHARE UPDATE EXCLUSIVE", "SHARE UPDATE EXCLUSIVE", true),
+        // PG：RowExclusive 与 ShareUpdateExclusive 不冲突。
+        ("SHARE UPDATE EXCLUSIVE", "ROW EXCLUSIVE", false),
+        ("SHARE", "ACCESS SHARE", false),
+        ("SHARE", "ROW EXCLUSIVE", true),
+        ("SHARE ROW EXCLUSIVE", "SHARE", true),
+        ("SHARE ROW EXCLUSIVE", "ACCESS SHARE", false),
+        ("EXCLUSIVE", "ROW SHARE", true),
+        ("EXCLUSIVE", "ACCESS SHARE", false),
+        ("ACCESS EXCLUSIVE", "ACCESS SHARE", true),
+        ("ACCESS EXCLUSIVE", "ACCESS EXCLUSIVE", true),
+    ];
+    for (held, requested, conflicts) in cases {
+        let mut holder = database.connect();
+        holder.execute("BEGIN", &[]).unwrap();
+        holder
+            .execute(&format!("LOCK TABLE t IN {held} MODE"), &[])
+            .unwrap();
+        let mut requester = database.connect();
+        requester.execute("BEGIN", &[]).unwrap();
+        let result = requester.execute(&format!("LOCK TABLE t IN {requested} MODE NOWAIT"), &[]);
+        let blocked = result
+            .as_ref()
+            .err()
+            .map(|error| error.sqlstate().to_string())
+            .unwrap_or_default();
+        if conflicts {
+            assert_eq!(blocked, "55P03", "held={held} requested={requested}");
+        } else {
+            assert!(
+                result.is_ok(),
+                "held={held} requested={requested} should not conflict: {blocked}"
+            );
+        }
+        let _ = requester.execute("ROLLBACK", &[]);
+        holder.execute("COMMIT", &[]).unwrap();
+    }
+}

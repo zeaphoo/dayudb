@@ -3,7 +3,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use dayudb_storage::{
-    Durability, Engine, Error, KeyIter, KeyRange, KvPair, ReadTransaction, Result, WriteTransaction,
+    Durability, Engine, Error, KeyIter, KeyRange, KvPair, LockMode, ReadTransaction, Result,
+    WriteTransaction,
 };
 
 use crate::ast::Isolation;
@@ -25,7 +26,8 @@ pub struct LockManager {
 
 #[derive(Debug, Default)]
 struct LockState {
-    holders: HashMap<Vec<u8>, Vec<(u64, bool)>>,
+    /// 每个键的持有者及其（最强的）锁模式。
+    holders: HashMap<Vec<u8>, Vec<(u64, LockMode)>>,
     held_by: HashMap<u64, HashSet<Vec<u8>>>,
     waiting: HashMap<u64, Vec<u8>>,
     aborted: HashSet<u64>,
@@ -93,6 +95,16 @@ impl LockManager {
     }
 
     fn acquire(&self, tx: u64, key: &[u8], exclusive: bool) -> Result<()> {
+        // 行锁与内部串行化锁：共享 → Share，排他 → AccessExclusive（互相冲突）。
+        let mode = if exclusive {
+            LockMode::AccessExclusive
+        } else {
+            LockMode::Share
+        };
+        self.acquire_mode(tx, key, mode)
+    }
+
+    fn acquire_mode(&self, tx: u64, key: &[u8], mode: LockMode) -> Result<()> {
         let timeout = *self.timeout.lock().expect("lock timeout poisoned");
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().expect("lock state poisoned");
@@ -102,8 +114,8 @@ impl LockManager {
                 state.waiting.remove(&tx);
                 return Err(Error::Deadlock);
             }
-            if compatible(&state, key, tx, exclusive) {
-                add_holder(&mut state, tx, key, exclusive);
+            if compatible(&state, key, tx, mode) {
+                add_holder(&mut state, tx, key, mode);
                 state.waiting.remove(&tx);
                 return Ok(());
             }
@@ -137,12 +149,21 @@ impl LockManager {
 
     /// 非阻塞加锁：冲突时返回 `false`，不等待。
     fn try_acquire(&self, tx: u64, key: &[u8], exclusive: bool) -> Result<bool> {
+        let mode = if exclusive {
+            LockMode::AccessExclusive
+        } else {
+            LockMode::Share
+        };
+        self.try_acquire_mode(tx, key, mode)
+    }
+
+    fn try_acquire_mode(&self, tx: u64, key: &[u8], mode: LockMode) -> Result<bool> {
         let mut state = self.state.lock().expect("lock state poisoned");
         if state.aborted.remove(&tx) {
             return Err(Error::Deadlock);
         }
-        if compatible(&state, key, tx, exclusive) {
-            add_holder(&mut state, tx, key, exclusive);
+        if compatible(&state, key, tx, mode) {
+            add_holder(&mut state, tx, key, mode);
             return Ok(true);
         }
         Ok(false)
@@ -171,23 +192,40 @@ impl LockManager {
     }
 }
 
-fn compatible(state: &LockState, key: &[u8], tx: u64, exclusive: bool) -> bool {
+fn compatible(state: &LockState, key: &[u8], tx: u64, mode: LockMode) -> bool {
     let Some(holders) = state.holders.get(key) else {
         return true;
     };
     holders
         .iter()
-        .all(|(owner, held_exclusive)| *owner == tx || (!exclusive && !*held_exclusive))
+        .all(|(owner, held)| *owner == tx || !mode.conflicts_with(*held))
 }
 
-fn add_holder(state: &mut LockState, tx: u64, key: &[u8], exclusive: bool) {
+fn add_holder(state: &mut LockState, tx: u64, key: &[u8], mode: LockMode) {
     let entry = state.holders.entry(key.to_vec()).or_default();
     if let Some(existing) = entry.iter_mut().find(|(owner, _)| *owner == tx) {
-        existing.1 |= exclusive;
+        // 同一事务重复加锁：保留更强的模式（PG：持有多个锁等价于持有其并集）。
+        if strength(mode) > strength(existing.1) {
+            existing.1 = mode;
+        }
     } else {
-        entry.push((tx, exclusive));
+        entry.push((tx, mode));
     }
     state.held_by.entry(tx).or_default().insert(key.to_vec());
+}
+
+/// 模式强度排序（用于同一事务的锁升级）。
+fn strength(mode: LockMode) -> u8 {
+    match mode {
+        LockMode::AccessShare => 0,
+        LockMode::RowShare => 1,
+        LockMode::RowExclusive => 2,
+        LockMode::ShareUpdateExclusive => 3,
+        LockMode::Share => 4,
+        LockMode::ShareRowExclusive => 5,
+        LockMode::Exclusive => 6,
+        LockMode::AccessExclusive => 7,
+    }
 }
 
 fn detect_deadlock(state: &mut LockState, requester: u64) -> Option<u64> {
@@ -524,6 +562,16 @@ impl WriteTransaction for BufferedTxn {
 
     fn try_lock(&mut self, key: &[u8], exclusive: bool) -> Result<bool> {
         self.locks.try_acquire(self.tx_id, key, exclusive)
+    }
+
+    fn lock_mode(&mut self, key: &[u8], mode: LockMode) -> Result<()> {
+        self.started = true;
+        self.locks.acquire_mode(self.tx_id, key, mode)
+    }
+
+    fn try_lock_mode(&mut self, key: &[u8], mode: LockMode) -> Result<bool> {
+        self.started = true;
+        self.locks.try_acquire_mode(self.tx_id, key, mode)
     }
 
     fn refresh_snapshot(&mut self) -> Result<()> {

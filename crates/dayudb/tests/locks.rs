@@ -103,8 +103,12 @@ fn lock_table_modes_and_nowait() {
     second
         .execute("LOCK TABLE t IN ACCESS SHARE MODE", &[])
         .unwrap();
-    let error = second
+    // PG 的冲突矩阵：ACCESS SHARE 只与 ACCESS EXCLUSIVE 冲突。
+    second
         .execute("LOCK TABLE t IN EXCLUSIVE MODE NOWAIT", &[])
+        .unwrap();
+    let error = second
+        .execute("LOCK TABLE t IN ACCESS EXCLUSIVE MODE NOWAIT", &[])
         .unwrap_err();
     assert_eq!(error.sqlstate(), "55P03");
     second.execute("ROLLBACK", &[]).unwrap();
