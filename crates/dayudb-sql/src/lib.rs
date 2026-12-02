@@ -34,7 +34,7 @@ pub fn declared_size(name: &str, canonical: ColumnType) -> i16 {
     i16::try_from(catalog_views::declared_size(name, canonical)).unwrap_or(-1)
 }
 pub use txn::LockManager;
-pub use value::Value;
+pub use value::{array_literal, parse_array_literal, Value};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

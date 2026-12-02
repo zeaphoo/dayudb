@@ -254,7 +254,9 @@ pub(crate) fn type_oid(ty: ColumnType) -> i64 {
         ColumnType::Array(kind) => match kind {
             ArrayKind::Text => 1009,
             ArrayKind::BigInt => 1016,
+            ArrayKind::Int => 1007,
             ArrayKind::Boolean => 1000,
+            ArrayKind::Double => 1022,
         },
     })
 }
@@ -277,6 +279,11 @@ pub(crate) fn declared_oid(name: &str, canonical: ColumnType) -> i64 {
     match name {
         "bool" => 16,
         "bytea" => 17,
+        "text[]" => 1009,
+        "int8[]" => 1016,
+        "int4[]" => 1007,
+        "bool[]" => 1000,
+        "float8[]" => 1022,
         "char" => 18,
         "name" => 19,
         "int8" => 20,

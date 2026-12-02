@@ -86,12 +86,42 @@ pub enum ColumnType {
     Array(ArrayKind),
 }
 
-/// 运行期数组的元素类别（仅用于线协议 OID 与静态类型）。
+/// 数组的元素类别：决定 OID、元素规范类型与二进制线格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrayKind {
     Text,
+    /// `int8`（`BIGINT[]`）。
     BigInt,
+    /// `int4`（`INT[]` / `INTEGER[]`）：存储仍是 `BigInt`，线格式是 int32。
+    Int,
     Boolean,
+    /// `float8`（`DOUBLE PRECISION[]`）。
+    Double,
+}
+
+impl ArrayKind {
+    /// 元素的规范存储类型。
+    #[must_use]
+    pub fn element_type(self) -> ColumnType {
+        match self {
+            ArrayKind::Text => ColumnType::Text,
+            ArrayKind::BigInt | ArrayKind::Int => ColumnType::BigInt,
+            ArrayKind::Boolean => ColumnType::Boolean,
+            ArrayKind::Double => ColumnType::Double,
+        }
+    }
+
+    /// 元素在 PG 里的 OID（`array_send` 头里的 `elemtype`）。
+    #[must_use]
+    pub fn element_oid(self) -> u32 {
+        match self {
+            ArrayKind::Text => 25,
+            ArrayKind::BigInt => 20,
+            ArrayKind::Int => 23,
+            ArrayKind::Boolean => 16,
+            ArrayKind::Double => 701,
+        }
+    }
 }
 
 impl ColumnType {
@@ -114,7 +144,9 @@ impl ColumnType {
             ColumnType::Array(kind) => match kind {
                 ArrayKind::Text => "TEXT[]".into(),
                 ArrayKind::BigInt => "BIGINT[]".into(),
+                ArrayKind::Int => "INTEGER[]".into(),
                 ArrayKind::Boolean => "BOOLEAN[]".into(),
+                ArrayKind::Double => "DOUBLE PRECISION[]".into(),
             },
         }
     }
@@ -134,8 +166,12 @@ impl ColumnType {
             ColumnType::Bytea => 11,
             ColumnType::Jsonb => 12,
             ColumnType::Uuid => 13,
-            // 数组只出现在表达式与元数据中，不写入存储。
-            ColumnType::Array(_) => 14,
+            // 数组列标签 20..=24；14 曾是占位，从未写入过存储。
+            ColumnType::Array(ArrayKind::Text) => 20,
+            ColumnType::Array(ArrayKind::BigInt) => 21,
+            ColumnType::Array(ArrayKind::Int) => 22,
+            ColumnType::Array(ArrayKind::Boolean) => 23,
+            ColumnType::Array(ArrayKind::Double) => 24,
         }
     }
 
@@ -157,6 +193,11 @@ impl ColumnType {
             11 => Ok(ColumnType::Bytea),
             12 => Ok(ColumnType::Jsonb),
             13 => Ok(ColumnType::Uuid),
+            20 => Ok(ColumnType::Array(ArrayKind::Text)),
+            21 => Ok(ColumnType::Array(ArrayKind::BigInt)),
+            22 => Ok(ColumnType::Array(ArrayKind::Int)),
+            23 => Ok(ColumnType::Array(ArrayKind::Boolean)),
+            24 => Ok(ColumnType::Array(ArrayKind::Double)),
             other => Err(Error::Corrupted(format!("unknown column type {other}"))),
         }
     }
@@ -240,7 +281,9 @@ impl ColumnType {
             ColumnType::Array(kind) => match kind {
                 ArrayKind::Text => "text[]",
                 ArrayKind::BigInt => "int8[]",
+                ArrayKind::Int => "int4[]",
                 ArrayKind::Boolean => "bool[]",
+                ArrayKind::Double => "float8[]",
             },
         }
     }

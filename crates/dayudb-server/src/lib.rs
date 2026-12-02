@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use dayudb::{
-    parse_bytea, parse_date, parse_interval, parse_numeric, parse_time, parse_timestamp,
-    ColumnInfo, ColumnType, Database, Json, QueryResult, Session, Value,
+    parse_array_literal, parse_bytea, parse_date, parse_interval, parse_numeric, parse_time,
+    parse_timestamp, ArrayKind, ColumnInfo, ColumnType, Database, Json, QueryResult, Session,
+    Value,
 };
 
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
@@ -992,6 +993,11 @@ fn parse_binary_parameter(bytes: &[u8], oid: u32) -> Result<Value, ProtocolError
     let invalid =
         || ProtocolError::new("22P02", format!("invalid binary input for type oid {oid}"));
     match oid {
+        1000 => decode_array_binary(bytes, ArrayKind::Boolean, oid),
+        1007 => decode_array_binary(bytes, ArrayKind::Int, oid),
+        1009 => decode_array_binary(bytes, ArrayKind::Text, oid),
+        1016 => decode_array_binary(bytes, ArrayKind::BigInt, oid),
+        1022 => decode_array_binary(bytes, ArrayKind::Double, oid),
         16 if bytes.len() == 1 => Ok(Value::Boolean(bytes[0] != 0)),
         17 => Ok(Value::Bytea(bytes.to_vec())),
         20 if bytes.len() == 8 => Ok(Value::BigInt(i64::from_be_bytes(
@@ -1962,7 +1968,9 @@ fn type_oid(ty: ColumnType) -> u32 {
         ColumnType::Array(kind) => match kind {
             dayudb::ArrayKind::Text => 1009,
             dayudb::ArrayKind::BigInt => 1016,
+            dayudb::ArrayKind::Int => 1007,
             dayudb::ArrayKind::Boolean => 1000,
+            dayudb::ArrayKind::Double => 1022,
         },
     }
 }
@@ -2036,7 +2044,138 @@ fn command_tag(sql: &str, result: &QueryResult) -> String {
     }
 }
 
+/// PostgreSQL `array_send`：`ndim | hasnull | elemtype | dim | lbound | 元素*`。
+fn encode_array_binary(value: &Value, kind: ArrayKind) -> io::Result<Vec<u8>> {
+    let items = match value {
+        Value::Null => Vec::new(),
+        other => parse_array_literal(&other.format())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+    };
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&1i32.to_be_bytes());
+    let has_null = items.iter().any(Option::is_none);
+    bytes.extend_from_slice(&i32::from(has_null).to_be_bytes());
+    bytes.extend_from_slice(&kind.element_oid().to_be_bytes());
+    bytes.extend_from_slice(&(items.len() as i32).to_be_bytes());
+    bytes.extend_from_slice(&1i32.to_be_bytes());
+    for item in &items {
+        match item {
+            None => bytes.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(raw) => {
+                let payload = encode_array_element(raw, kind)?;
+                bytes.extend_from_slice(&(payload.len() as i32).to_be_bytes());
+                bytes.extend_from_slice(&payload);
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+fn encode_array_element(raw: &str, kind: ArrayKind) -> io::Result<Vec<u8>> {
+    match kind {
+        ArrayKind::Text => Ok(raw.as_bytes().to_vec()),
+        ArrayKind::BigInt => raw
+            .parse::<i64>()
+            .map(|number| number.to_be_bytes().to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid bigint element")),
+        ArrayKind::Int => raw
+            .parse::<i32>()
+            .map(|number| number.to_be_bytes().to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid int element")),
+        ArrayKind::Boolean => Ok(vec![u8::from(
+            raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("t") || raw == "1",
+        )]),
+        ArrayKind::Double => raw
+            .parse::<f64>()
+            .map(|number| number.to_bits().to_be_bytes().to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid float element")),
+    }
+}
+
+/// PostgreSQL `array_recv`：只接受一维数组，返回规范文本字面量。
+fn decode_array_binary(
+    bytes: &[u8],
+    kind: ArrayKind,
+    fallback_oid: u32,
+) -> Result<Value, ProtocolError> {
+    let invalid = || ProtocolError::new("22P02", "invalid binary array input");
+    if bytes.len() < 12 {
+        return Err(invalid());
+    }
+    let ndim = i32::from_be_bytes(bytes[0..4].try_into().expect("length checked"));
+    let _has_null = i32::from_be_bytes(bytes[4..8].try_into().expect("length checked"));
+    let _elem_oid = u32::from_be_bytes(bytes[8..12].try_into().expect("length checked"));
+    if ndim == 0 {
+        return Ok(Value::Text("{}".to_string()));
+    }
+    if ndim != 1 {
+        return Err(ProtocolError::new(
+            "0A000",
+            "multi-dimensional binary arrays are not supported",
+        ));
+    }
+    if bytes.len() < 20 {
+        return Err(invalid());
+    }
+    let count = i32::from_be_bytes(bytes[12..16].try_into().expect("length checked"));
+    if count < 0 {
+        return Err(invalid());
+    }
+    let mut offset = 20usize;
+    let mut items = Vec::new();
+    for _ in 0..count {
+        if bytes.len() < offset + 4 {
+            return Err(invalid());
+        }
+        let len = i32::from_be_bytes(
+            bytes[offset..offset + 4]
+                .try_into()
+                .expect("length checked"),
+        );
+        offset += 4;
+        if len < 0 {
+            items.push(Value::Null);
+            continue;
+        }
+        let len = len as usize;
+        if bytes.len() < offset + len {
+            return Err(invalid());
+        }
+        let payload = &bytes[offset..offset + len];
+        offset += len;
+        items.push(decode_array_element(payload, kind, fallback_oid)?);
+    }
+    Ok(Value::Text(dayudb::array_literal(&items)))
+}
+
+fn decode_array_element(
+    payload: &[u8],
+    kind: ArrayKind,
+    _fallback_oid: u32,
+) -> Result<Value, ProtocolError> {
+    let invalid = || ProtocolError::new("22P02", "invalid binary array element");
+    match kind {
+        ArrayKind::Text => std::str::from_utf8(payload)
+            .map(|text| Value::Text(text.to_string()))
+            .map_err(|_| ProtocolError::new("22021", "invalid UTF-8 array element")),
+        ArrayKind::BigInt if payload.len() == 8 => Ok(Value::BigInt(i64::from_be_bytes(
+            payload.try_into().expect("length checked"),
+        ))),
+        ArrayKind::Int if payload.len() == 4 => Ok(Value::BigInt(i32::from_be_bytes(
+            payload.try_into().expect("length checked"),
+        ) as i64)),
+        ArrayKind::Boolean if payload.len() == 1 => Ok(Value::Boolean(payload[0] != 0)),
+        ArrayKind::Double if payload.len() == 8 => Ok(Value::Double(f64::from_bits(
+            u64::from_be_bytes(payload.try_into().expect("length checked")),
+        ))),
+        _ => Err(invalid()),
+    }
+}
+
 fn encode_binary(value: &Value, ty: ColumnType, oid: u32) -> io::Result<Vec<u8>> {
+    if let ColumnType::Array(kind) = ty {
+        return encode_array_binary(value, kind);
+    }
     let mut bytes = Vec::new();
     // 声明类型优先：int2/int4/float4/oid 家族的线格式与规范类型不同。
     match oid {
@@ -2290,7 +2429,8 @@ fn startup_handshake<S: Read + Write>(
         }
     }
     if let Some(encoding) = params.get("client_encoding") {
-        let encoding = encoding.trim().to_ascii_uppercase();
+        // 客户端可能把值写成 `'UTF-8'`（asyncpg 就带引号）。
+        let encoding = encoding.trim().trim_matches('\'').to_ascii_uppercase();
         if !matches!(encoding.as_str(), "UTF8" | "UTF-8" | "UNICODE") {
             write_error_raw(
                 stream,
@@ -2568,6 +2708,36 @@ mod tests {
         assert_eq!(parse_param_heuristic("42"), Value::BigInt(42));
         assert_eq!(parse_param_heuristic("1.5"), Value::Double(1.5));
         assert_eq!(parse_param_heuristic("x"), Value::Text("x".into()));
+    }
+
+    #[test]
+    fn array_binary_roundtrip() {
+        // PostgreSQL array_send/array_recv 布局：int4[] 与 text[]（含 NULL）。
+        for (raw, kind, oid) in [
+            ("{1,2,3}", ArrayKind::Int, 1007),
+            ("{1,NULL,3}", ArrayKind::Int, 1007),
+            ("{}", ArrayKind::Int, 1007),
+            ("{9000000000}", ArrayKind::BigInt, 1016),
+            ("{x,\"y z\",NULL}", ArrayKind::Text, 1009),
+            ("{t,f}", ArrayKind::Boolean, 1000),
+            ("{1.5,2.0}", ArrayKind::Double, 1022),
+        ] {
+            let value = Value::Text(raw.to_string());
+            let encoded = encode_array_binary(&value, kind).unwrap();
+            assert_eq!(i32::from_be_bytes(encoded[0..4].try_into().unwrap()), 1);
+            assert_eq!(
+                u32::from_be_bytes(encoded[8..12].try_into().unwrap()),
+                kind.element_oid()
+            );
+            let decoded = decode_array_binary(&encoded, kind, oid).unwrap();
+            assert_eq!(decoded, Value::Text(raw.to_string()), "raw={raw}");
+        }
+        // 多维数组明确拒绝。
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2i32.to_be_bytes());
+        bytes.extend_from_slice(&0i32.to_be_bytes());
+        bytes.extend_from_slice(&23u32.to_be_bytes());
+        assert!(decode_array_binary(&bytes, ArrayKind::Int, 1007).is_err());
     }
 
     #[test]

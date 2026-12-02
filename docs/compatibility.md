@@ -253,6 +253,18 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 > 或调整断言；存储与索引格式不变。`CREATE INDEX ... NULLS FIRST/LAST` 返回 `0A000`
 （索引不参与 `ORDER BY`，不假装支持）。
 
+数组列已支持：`TEXT[]`、`INT[]`（int4）、`BIGINT[]`、`BOOLEAN[]`、`DOUBLE PRECISION[]`。
+写入按元素类型转换与校验（`22P02`/`22003`），存储为 PG 数组文本字面量；`arr[i]` 下标、
+`array_length`/`cardinality`/`array_append`/`array_prepend`/`array_cat`/`array_to_string`、
+`unnest`、`= ANY`、`<> ALL` 可用；`RowDescription` 报数组 OID，二进制按 `array_send` 编解码。
+多维数组、其他元素类型（`numeric[]` 等）、数组排序比较与 `ORDER BY` 明确 `0A000`。
+
+`set_config(name, value, is_local)` 只接受**无执行效果**的参数（`jit*`/`enable_*`/`parallel_*`/
+`vacuum_cost_*`/`constraint_exclusion`），其余 `0A000` 提示改用 `SET`——asyncpg 的类型自省
+会写 `set_config('jit','off',false)`，为此提供。`SHOW TRANSACTION ISOLATION LEVEL` /
+`SHOW TRANSACTION READ ONLY` 与只读参数 `transaction_isolation`/`transaction_read_only`
+已支持（SQLAlchemy 连接初始化依赖）。
+
 `LATERAL` 已支持（子查询与表函数）：右侧按左侧每行重建，`LEFT JOIN LATERAL ... ON true`
 保留左侧行；`LATERAL` 后跟普通表名报 `42601`，非 LATERAL 的相关引用报 `42P01`。
 
@@ -425,6 +437,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | `search_path`、`application_name` 等白名单参数 | 已存储并可 `SHOW` |
 | `REFRESH ... CONCURRENTLY`、`DECLARE ... BINARY CURSOR`、非默认 `COLLATE`、`ANALYZE VERBOSE`、`CREATE SEQUENCE ... AS <type>`、`PREPARE (types)` | 报错（`0A000`） |
 | 窗口 `ROWS/RANGE/GROUPS` 帧、`FILTER`、命名窗口、窗口套聚合 | 报错（`0A000`） |
+| 多维数组、`numeric[]` 等未支持元素类型、数组 `@>`/`<@`/`&&`、切片 | 报错（`0A000`） |
+| 数组排序比较（`<`/`<=`/`>`/`>=`）与 `ORDER BY 数组列` | 报错（`0A000`） |
 | `CREATE INDEX ... NULLS FIRST/LAST` | 报错（`0A000`） |
 | 启动包 `options`、`replication`、非 UTF8 `client_encoding` | 握手报错（`0A000`） |
 | `TRUNCATE ... RESTART IDENTITY`、`SET TRANSACTION READ ONLY`、`CREATE TABLE ... INHERITS` | 报错（`42601`/`0A000`） |

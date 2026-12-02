@@ -1,5 +1,6 @@
 use dayudb_catalog::{
-    ColumnType, PartitionKind, PolicyCommand, ReferentialAction, TriggerEvent, TriggerTiming,
+    ArrayKind, ColumnType, PartitionKind, PolicyCommand, ReferentialAction, TriggerEvent,
+    TriggerTiming,
 };
 
 use crate::ast::*;
@@ -430,6 +431,27 @@ impl Parser<'_> {
         if self.eat_word("show") {
             if self.eat_word("all") {
                 return Ok(Statement::Show { name: "all".into() });
+            }
+            // PG 的 `SHOW TRANSACTION ISOLATION LEVEL` / `SHOW TRANSACTION READ ONLY`
+            if self.tokens[self.pos].is_word("transaction") {
+                self.next();
+                if self.eat_word("isolation") {
+                    self.expect_word("level")?;
+                    return Ok(Statement::Show {
+                        name: "transaction_isolation".into(),
+                    });
+                }
+                if self.eat_word("read") {
+                    self.expect_word("only")?;
+                    return Ok(Statement::Show {
+                        name: "transaction_read_only".into(),
+                    });
+                }
+                return Err(Error::at(
+                    "42601",
+                    "expected ISOLATION LEVEL or READ ONLY after SHOW TRANSACTION",
+                    self.pos(),
+                ));
             }
             let start = self.pos;
             while !matches!(self.peek(), TokenKind::Eof | TokenKind::Symbol(";")) {
@@ -2942,17 +2964,33 @@ impl Parser<'_> {
         };
         if self.eat_symbol("[") {
             self.expect_symbol("]")?;
-            if !allow_array_suffix {
+            if self.eat_symbol("[") {
                 return Err(Error::at(
                     "0A000",
-                    "ARRAY column types are not supported",
+                    "multi-dimensional arrays are not supported",
                     pos,
                 ));
             }
-            self.last_type_array = true;
-            while self.eat_symbol("[") {
-                self.expect_symbol("]")?;
+            if allow_array_suffix {
+                // CAST 目标（`::int[]`）：保持文本数组表示，由赋值/写入路径规范化。
+                self.last_type_array = true;
+                return Ok(spec);
             }
+            let Some(kind) = array_element_kind(spec.ty, spec.declared) else {
+                return Err(Error::at(
+                    "0A000",
+                    format!(
+                        "ARRAY element type `{}` is not supported (text[], int4[], int8[], bool[], float8[])",
+                        spec.declared
+                    ),
+                    pos,
+                ));
+            };
+            return Ok(TypeSpec {
+                ty: ColumnType::Array(kind),
+                declared: array_declared_name(kind),
+                modifier: -1,
+            });
         }
         Ok(spec)
     }
@@ -4088,13 +4126,23 @@ impl Parser<'_> {
                     negated: false,
                 });
             }
+            // 非 ARRAY[...] / 子查询形式：`x = ANY(<数组表达式>)`，保留量化语义，
+            // 不能降级成只有一项的 IN 列表（否则数组列会被当成字符串比较）。
             let expr = self.parse_expr()?;
             self.expect_symbol(")")?;
-            return Ok(Expr::InList {
-                expr: Box::new(left),
-                list: vec![expr],
-                negated: false,
-            });
+            return Ok(Expr::Binary(
+                op.expect("comparison operator"),
+                Box::new(left),
+                Box::new(Expr::At(
+                    Box::new(Expr::Func {
+                        name: "any".into(),
+                        args: vec![expr],
+                        star: false,
+                        order_by: Vec::new(),
+                    }),
+                    0,
+                )),
+            ));
         }
         if let Some(op) = op {
             let right = self.parse_concat()?;
@@ -4401,11 +4449,12 @@ impl Parser<'_> {
             let target = self.cast_type()?;
             expr = Expr::Cast(Box::new(expr), target);
         }
-        // 下标与字段访问：客户端 introspection（psql `\d` 的 int2vector 查询）依赖这些
-        // 语法能被解析；dayudb 不支持用户级数组下标，按原值返回（已知宽松行为）。
+        // 下标：数组列按 `arr[i]` 取值；非数组基值的下标在求值期保持宽松
+        // （客户端 introspection 的 `int2vector` 查询依赖这些语法能被接受）。
         while self.eat_symbol("[") {
-            let _ = self.parse_expr()?;
+            let index = self.parse_expr()?;
             self.expect_symbol("]")?;
+            expr = Expr::Index(Box::new(expr), Box::new(index));
         }
         while self.eat_symbol(".") {
             let _ = self.ident()?;
@@ -4840,6 +4889,29 @@ fn unescape_string(text: &str) -> String {
         }
     }
     out
+}
+
+/// 列定义里的元素声明类型 → [`ArrayKind`]；不支持的元素类型返回 `None`。
+fn array_element_kind(ty: ColumnType, declared: &str) -> Option<ArrayKind> {
+    match (ty, declared) {
+        (ColumnType::Text, "text" | "varchar") => Some(ArrayKind::Text),
+        (ColumnType::BigInt, "int4") => Some(ArrayKind::Int),
+        (ColumnType::BigInt, "int8") => Some(ArrayKind::BigInt),
+        (ColumnType::Boolean, "bool") => Some(ArrayKind::Boolean),
+        (ColumnType::Double, "float8") => Some(ArrayKind::Double),
+        _ => None,
+    }
+}
+
+/// 数组列的声明类型名（与 `pg_attribute`/`format_type` 一致的 PG 内部名）。
+fn array_declared_name(kind: ArrayKind) -> &'static str {
+    match kind {
+        ArrayKind::Text => "text[]",
+        ArrayKind::BigInt => "int8[]",
+        ArrayKind::Int => "int4[]",
+        ArrayKind::Boolean => "bool[]",
+        ArrayKind::Double => "float8[]",
+    }
 }
 
 /// `parse_type` 认识的关键字集合：其余标识符按命名类型处理。

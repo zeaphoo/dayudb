@@ -28,7 +28,8 @@ pub use dayudb_catalog::{ArrayKind, ChangeEntry, ColumnType};
 pub use dayudb_sql::audit::{format_time as format_audit_time, parse_time as parse_audit_time};
 pub use dayudb_sql::json::Json;
 pub use dayudb_sql::value::{
-    parse_bytea, parse_date, parse_interval, parse_numeric, parse_time, parse_timestamp, parse_uuid,
+    array_literal, parse_array_literal, parse_bytea, parse_date, parse_interval, parse_numeric,
+    parse_time, parse_timestamp, parse_uuid,
 };
 pub use dayudb_sql::{
     declared_oid, declared_size, AuditEvent, AuditMode, AuditVerification, ColumnInfo,

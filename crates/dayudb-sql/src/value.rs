@@ -154,6 +154,7 @@ impl Value {
         let Some((&tag, payload)) = bytes.split_first() else {
             return Err(Error::internal("empty row cell"));
         };
+        // 数组列以规范文本字面量存储：单元 tag 是 Text(3)，不是数组标签。
         let expected = match ty {
             ColumnType::BigInt => 1,
             ColumnType::Double => 2,
@@ -168,7 +169,7 @@ impl Value {
             ColumnType::Bytea => 11,
             ColumnType::Jsonb => 12,
             ColumnType::Uuid => 13,
-            ColumnType::Array(_) => 14,
+            ColumnType::Array(_) => 3,
         };
         if tag != expected {
             return Err(Error::internal(format!(
@@ -183,7 +184,7 @@ impl Value {
             ColumnType::Double if payload.len() == 8 => Ok(Value::Double(f64::from_bits(
                 u64::from_be_bytes(payload.try_into().expect("length checked")),
             ))),
-            ColumnType::Text => String::from_utf8(payload.to_vec())
+            ColumnType::Text | ColumnType::Array(_) => String::from_utf8(payload.to_vec())
                 .map(Value::Text)
                 .map_err(|_| Error::internal("text cell is not valid UTF-8")),
             ColumnType::Boolean if payload.len() == 1 => Ok(Value::Boolean(payload[0] != 0)),
@@ -1175,6 +1176,113 @@ pub fn to_char(value: &Value, pattern: &str) -> Result<String> {
         output.push_str(&token);
     }
     Ok(output)
+}
+
+/// 把元素渲染成 PG 数组文本字面量：`{a,"b,c",NULL}`。
+pub fn array_literal(items: &[Value]) -> String {
+    let mut out = String::from("{");
+    for (index, value) in items.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        if value.is_null() {
+            out.push_str("NULL");
+            continue;
+        }
+        let text = value.format();
+        let needs_quote = text.is_empty()
+            || text.eq_ignore_ascii_case("null")
+            || text
+                .chars()
+                .any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_whitespace());
+        if needs_quote {
+            out.push('"');
+            for character in text.chars() {
+                if matches!(character, '"' | '\\') {
+                    out.push('\\');
+                }
+                out.push(character);
+            }
+            out.push('"');
+        } else {
+            out.push_str(&text);
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// 解析 PG 数组字面量 `{a,"b,c",NULL}` → 元素原始 token（`None` = NULL）。
+/// 兼容 int2vector 风格（`1 2 3`）。
+/// 解析 PG 数组字面量 `{a,"b,c",NULL}` → 元素原始 token（`None` = NULL）。
+pub fn parse_array_literal(text: &str) -> Result<Vec<Option<String>>> {
+    let text = text.trim();
+    let Some(inner) = text
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        // 兼容 int2vector 风格：`1 2 3`。
+        return Ok(text
+            .split_whitespace()
+            .filter(|token| !token.is_empty())
+            .map(|token| Some(token.to_string()))
+            .collect());
+    };
+    let mut tokens: Vec<Option<String>> = Vec::new();
+    let mut buffer = String::new();
+    let mut quoted = false;
+    let mut present = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '"' if !quoted => {
+                quoted = true;
+                present = true;
+            }
+            '"' if quoted => {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    buffer.push('"');
+                } else {
+                    quoted = false;
+                }
+            }
+            '\\' if quoted => {
+                if let Some(next) = chars.next() {
+                    buffer.push(next);
+                }
+            }
+            ',' if !quoted => {
+                tokens.push(finish_array_token(&mut buffer, present));
+                present = false;
+            }
+            other => {
+                if !other.is_whitespace() || quoted {
+                    buffer.push(other);
+                    present = true;
+                }
+            }
+        }
+    }
+    if quoted {
+        return Err(Error::sql(
+            "22P02",
+            "malformed array literal: unterminated quote",
+        ));
+    }
+    if present || !buffer.is_empty() {
+        tokens.push(finish_array_token(&mut buffer, present));
+    }
+    Ok(tokens)
+}
+
+fn finish_array_token(buffer: &mut String, present: bool) -> Option<String> {
+    let token = std::mem::take(buffer);
+    if !present || token.eq_ignore_ascii_case("NULL") {
+        None
+    } else {
+        Some(token)
+    }
 }
 
 #[cfg(test)]

@@ -99,7 +99,8 @@
 | `ILIKE` / `NOT ILIKE` | ✅ | 大小写折叠后按 LIKE 匹配 |
 | `~` / `!~`（正则） | ✅ | |
 | `\|\|`（字符串拼接） | ✅ | NULL 传播；非文本 → `42883` |
-| 数组列 `INT[]` | ❌ `0A000` | 运行期数组仅来自 `array[...]`/`array_agg`；表达式下标/字段访问按原值解析（psql introspection 依赖） |
+| 数组列 `TEXT[]`/`INT[]`/`BIGINT[]`/`BOOLEAN[]`/`DOUBLE PRECISION[]` | ✅ | 存储为规范字面量，写入按元素类型校验；`arr[i]` 下标（1-based，越界/NULL → NULL）；`array_length`/`cardinality`/`array_append`/`array_prepend`/`array_cat`/`array_to_string`；`unnest`、`= ANY`、`<> ALL`。**不支持**：多维（`0A000`）、其他元素类型（`0A000`，如 `numeric[]`/`smallint[]`）、数组排序比较与 `ORDER BY`（`0A000`）、`@>`/`<@`/`&&`、切片 |
+| 非数组基值的下标（`indkey[0]` 等 introspection） | ◐ | 解析并被接受，按原值返回（psql `\d` 依赖）；数组列才执行真实下标 |
 | 嵌套深度 | ✅ | 查询/函数 16、表达式 32、JSON 512；超限 `54001`（不再栈溢出） |
 | `type 'literal'`（`bool`/`int2`/`int4`/`int8`/`float4`/`float8`/`numeric`/`text`/`varchar`/`char`/`uuid`/`jsonb`/日期时间） | ✅ | 走显式 CAST；`numeric` 保留字面量 scale |
 | `EXPLAIN [(options)]` | ✅ | 支持 `ANALYZE`/`COSTS`/`FORMAT TEXT`/`VERBOSE`（基础 Output 行）；计划细节仍简化 |

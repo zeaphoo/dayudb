@@ -1,6 +1,7 @@
 # 类型映射
 
-dayudb 只有 **13 种规范类型**（canonical type）参与存储与计算。DDL 里写的类型名会映射到规范类型，
+dayudb 只有 **13 种规范类型**（canonical type）参与存储与计算，外加**数组列**
+（元素类型为下列之一，存储为 PG 数组文本字面量）。DDL 里写的类型名会映射到规范类型，
 但**声明类型与 typmod 保存在 Catalog**，目录视图（`\d`、`pg_attribute`、`information_schema`）
 按声明类型输出。
 
@@ -35,8 +36,25 @@ version 9 的表没有自有序列，解码为 `sequence = None`。
 | `BYTEA` | 11 | `bytea` | 17 | 原始字节 |
 | `JSONB` | 12 | `jsonb` | 3802 | 1 字节版本号 `1` + 规范化 UTF-8 文本（PG `jsonb_send`） |
 | `UUID` | 13 | `uuid` | 2950 | 16 字节 |
+| `TEXT[]` | 3（文本） | `text[]` | 1009 | `array_send` |
+| `INTEGER[]` | 3（文本） | `int4[]` | 1007 | `array_send`，元素 int32 |
+| `BIGINT[]` | 3（文本） | `int8[]` | 1016 | `array_send`，元素 int64 |
+| `BOOLEAN[]` | 3（文本） | `bool[]` | 1000 | `array_send`，元素 1 字节 |
+| `DOUBLE PRECISION[]` | 3（文本） | `float8[]` | 1022 | `array_send`，元素 float64 |
 
 `NUMERIC` 的 `atttypmod` 为 `((precision << 16) | scale) + 4`，其余类型的 `atttypmod` 为 `-1`。
+
+数组列的存储单元仍是**文本**（规范字面量 `{a,"b c",NULL}`），所以 cell tag 是 3；元素类型由
+列类型/声明类型承载，写入时逐元素转换与校验（`int4` 范围 `22003`、非法元素 `22P02`）。
+线协议文本格式就是该字面量；二进制格式按 PostgreSQL `array_send`：
+
+```
+int32 ndim=1 | int32 hasnull | uint32 elemtype | int32 dim | int32 lbound=1
+( int32 len | payload )*        # len = -1 表示 NULL 元素
+```
+
+数组比较只支持 `=` / `<>`（按规范字面量，等价于逐元素相等）；`<`/`>`/`<=`/`>=` 与
+`ORDER BY` 返回 `0A000`（PG 的数组排序是逐元素字典序，需要元素类型，不做半成品）。
 
 运行期还有一个**不可存储**的数组类型 `Array(ArrayKind)`（`text[]`/`int8[]`/`bool[]`，
 OID 1009/1016/1000），由 `array[...]` 与 `array_agg` 产生，只用于表达式与线协议文本格式。

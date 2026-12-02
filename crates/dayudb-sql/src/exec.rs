@@ -233,7 +233,9 @@ use crate::ast::{
     JoinKind, LikeClause, MergeWhen, OnConflict, OrderBy, Overriding, PartitionBounds, Query,
     QueryBody, Select, SelectItem, SetOp, Statement, UnOp, UniqueDef,
 };
-use crate::value::{add_interval, coerce_numeric, parse_interval};
+use crate::value::{
+    add_interval, array_literal, coerce_numeric, parse_array_literal, parse_interval,
+};
 use crate::{ColumnInfo, DeclaredColumn, Error, QueryResult, Result, Value};
 
 const ROW_TYPE: u8 = 2;
@@ -1277,6 +1279,14 @@ fn execute_select(
     }
 
     if !query.order_by.is_empty() {
+        for order in &query.order_by {
+            if static_array_kind(&order.expr, &from.columns).is_some() {
+                return Err(Error::sql(
+                    "0A000",
+                    "ORDER BY on array columns is not supported",
+                ));
+            }
+        }
         projected.sort_by(|(_, left, _, _), (_, right, _, _)| {
             compare_order_keys(&query.order_by, left, right)
         });
@@ -1722,42 +1732,120 @@ fn output_meta(
     }
 }
 
-/// PostgreSQL 数组文本字面量（`{a,b}`，必要时加引号）。
-fn array_literal(items: &[Value]) -> String {
-    let mut out = String::from("{");
-    for (index, value) in items.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        if value.is_null() {
-            out.push_str("NULL");
-            continue;
-        }
-        let text = value.format();
-        let needs_quote = text.is_empty()
-            || text.eq_ignore_ascii_case("null")
-            || text
-                .chars()
-                .any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_whitespace());
-        if needs_quote {
-            out.push('"');
-            for character in text.chars() {
-                if matches!(character, '"' | '\\') {
-                    out.push('\\');
+/// 把单个元素规范化成数组的元素类型（`array_append`/`array_prepend`）。
+fn coerce_array_element(value: Value, element_type: ColumnType) -> Result<Value> {
+    match value {
+        Value::Null => Ok(Value::Null),
+        other => {
+            let coerced = cast(other, element_type)?;
+            if element_type == ColumnType::BigInt {
+                if let Value::BigInt(number) = &coerced {
+                    let _ = number;
                 }
-                out.push(character);
             }
-            out.push('"');
-        } else {
-            out.push_str(&text);
+            Ok(coerced)
         }
     }
-    out.push('}');
-    out
 }
 
-/// 解析 `{a,b}` 或 int2vector 风格的 `1 2 3`。
+/// 按元素类型规范化数组字面量：解析 → 逐元素 cast → 重新生成规范字面量。
+fn coerce_array(value: Value, kind: ArrayKind, column: &str) -> Result<Value> {
+    let text = match value {
+        Value::Null => return Ok(Value::Null),
+        Value::Text(text) => text,
+        other => {
+            return Err(Error::sql(
+                "42804",
+                format!(
+                    "column \"{column}\" is of type {} but expression is of type {}",
+                    ColumnType::Array(kind).name(),
+                    other.type_name()
+                ),
+            ))
+        }
+    };
+    let element_type = kind.element_type();
+    let mut values = Vec::new();
+    for token in parse_array_literal(&text)? {
+        let Some(raw) = token else {
+            values.push(Value::Null);
+            continue;
+        };
+        let element = cast(Value::Text(raw.clone()), element_type).map_err(|error| {
+            Error::sql(
+                "22P02",
+                format!("invalid input syntax for array element \"{raw}\": {error}"),
+            )
+        })?;
+        if kind == ArrayKind::Int {
+            match &element {
+                Value::BigInt(number) if i32::try_from(*number).is_err() => {
+                    return Err(Error::sql(
+                        "22003",
+                        format!("value \"{number}\" is out of range for type integer"),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        values.push(element);
+    }
+    Ok(Value::Text(array_literal(&values)))
+}
+
+/// 数组表达式的静态元素类别：列引用与 `::type[]` 能确定，其余返回 `None`。
+fn static_array_kind(expr: &Expr, columns: &[ColumnMeta]) -> Option<ArrayKind> {
+    match expr {
+        Expr::Column(name) => {
+            let bare = name.rsplit('.').next().unwrap_or(name);
+            columns
+                .iter()
+                .find(|column| column.name == *name || column.name == bare)
+                .and_then(|column| match column.ty {
+                    ColumnType::Array(kind) => Some(kind),
+                    _ => None,
+                })
+        }
+        // `::type[]` 的 `declared` 是元素类型名（`int4`、`text` ...），数组性由 `array` 标记。
+        Expr::Cast(_, target) if target.array => match target.declared.trim_end_matches("[]") {
+            "text" | "varchar" => Some(ArrayKind::Text),
+            "int4" => Some(ArrayKind::Int),
+            "int8" => Some(ArrayKind::BigInt),
+            "bool" => Some(ArrayKind::Boolean),
+            "float8" => Some(ArrayKind::Double),
+            _ => None,
+        },
+        Expr::At(inner, _) => static_array_kind(inner, columns),
+        _ => None,
+    }
+}
+
 fn parse_array_items(value: &Value) -> Result<Vec<Value>> {
+    parse_array_items_with(value, None)
+}
+
+/// 按已知元素类别解析数组；`kind = None` 时保留历史猜测（数字 token → BIGINT）。
+fn parse_array_items_with(value: &Value, kind: Option<ArrayKind>) -> Result<Vec<Value>> {
+    if let Some(kind) = kind {
+        let text = match value {
+            Value::Null => return Ok(Vec::new()),
+            Value::Text(text) => text.clone(),
+            other => {
+                return Err(Error::sql(
+                    "42804",
+                    format!("expected an array, got {}", other.type_name()),
+                ))
+            }
+        };
+        let element_type = kind.element_type();
+        return parse_array_literal(&text)?
+            .into_iter()
+            .map(|token| match token {
+                None => Ok(Value::Null),
+                Some(raw) => cast(Value::Text(raw), element_type),
+            })
+            .collect();
+    }
     match value {
         Value::Null => Ok(Vec::new()),
         Value::Text(text) => {
@@ -1955,7 +2043,10 @@ fn eval_srf(
     match name {
         "unnest" => {
             let value = scalar_arg(args, 0, env, ctx, params, name)?;
-            parse_array_items(&value)
+            let kind = args
+                .first()
+                .and_then(|arg| static_array_kind(arg, env.columns));
+            parse_array_items_with(&value, kind)
         }
         "generate_series" => eval_generate_series_values(args, env, ctx, params),
         "regexp_matches" => {
@@ -2053,7 +2144,10 @@ fn eval_srf(
                     "generate_subscripts only supports one-dimensional arrays",
                 ));
             }
-            let items = parse_array_items(&value)?;
+            let kind = args
+                .first()
+                .and_then(|arg| static_array_kind(arg, env.columns));
+            let items = parse_array_items_with(&value, kind)?;
             Ok((1..=items.len())
                 .map(|index| Value::BigInt(index as i64))
                 .collect())
@@ -2127,6 +2221,7 @@ fn contains_window(expr: &Expr) -> bool {
         | Expr::IsTruth(inner, _, _)
         | Expr::Cast(inner, _) => contains_window(inner),
         Expr::Binary(_, left, right) => contains_window(left) || contains_window(right),
+        Expr::Index(base, index) => contains_window(base) || contains_window(index),
         Expr::Func { args, order_by, .. } => {
             args.iter().any(contains_window)
                 || order_by.iter().any(|order| contains_window(&order.expr))
@@ -2546,6 +2641,39 @@ fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> 
             "42P20",
             "window functions are not allowed in this context",
         )),
+        Expr::Index(base, index) => {
+            let kind = static_array_kind(base, env.columns);
+            let value = eval(base, env, ctx, params)?;
+            let Some(kind) = kind else {
+                // 非数组基值：保持历史宽松行为（psql introspection 的 `int2vector[0]`）。
+                return Ok(value);
+            };
+            let position = eval(index, env, ctx, params)?;
+            let position = match position {
+                Value::Null => return Ok(Value::Null),
+                Value::BigInt(number) => number,
+                other => match other.format().parse::<i64>() {
+                    Ok(number) => number,
+                    Err(_) => {
+                        return Err(Error::sql(
+                            "42804",
+                            format!(
+                                "array subscript must be an integer, not {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                },
+            };
+            let items = parse_array_items_with(&value, Some(kind))?;
+            if position < 1 {
+                return Ok(Value::Null);
+            }
+            Ok(items
+                .get((position - 1) as usize)
+                .cloned()
+                .unwrap_or(Value::Null))
+        }
         Expr::At(inner, position) => eval(inner, env, ctx, params).map_err(|error| {
             let text = error.to_string();
             if text.contains("format()")
@@ -2577,6 +2705,16 @@ fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> 
         Expr::Unary(op, inner) => eval_unary(*op, eval(inner, env, ctx, params)?),
         Expr::Binary(op, left, right) => {
             if is_comparison(*op) {
+                // 数组排序是逐元素字典序（需要元素类型）；只支持 = / <>。
+                if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                    && (static_array_kind(left, env.columns).is_some()
+                        || static_array_kind(right, env.columns).is_some())
+                {
+                    return Err(Error::sql(
+                        "0A000",
+                        "array ordering comparisons (<, <=, >, >=) are not supported",
+                    ));
+                }
                 let right_inner = match right.as_ref() {
                     Expr::At(inner, _) => inner.as_ref(),
                     other => other,
@@ -2598,7 +2736,10 @@ fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> 
                                 ))
                             }
                         };
-                        let items = parse_array_items(&array)?;
+                        let kind = args
+                            .first()
+                            .and_then(|arg| static_array_kind(arg, env.columns));
+                        let items = parse_array_items_with(&array, kind)?;
                         return quantified_compare(*op, &left_value, &items, quantifier == "all");
                     }
                 }
@@ -3010,6 +3151,104 @@ fn eval_scalar_function(
     params: &[Value],
 ) -> Result<Option<Value>> {
     let value = match name {
+        // `set_config(name, value, is_local)`：只为 PG 兼容的「无执行效果」参数而存在
+        // （asyncpg 的类型自省会写 `set_config('jit','off',false)`）。
+        "set_config" => {
+            let name = eval(&args[0], env, ctx, params)?.format();
+            let value = eval(&args[1], env, ctx, params)?.format();
+            let (canonical, canonical_value) = crate::settings::set(&name, &value)?;
+            if !crate::settings::is_accepted_without_effect(&canonical) {
+                return Err(Error::sql(
+                    "0A000",
+                    format!(
+                        "set_config() is only supported for parameters without execution effect; use SET {canonical}"
+                    ),
+                ));
+            }
+            Value::Text(canonical_value)
+        }
+        // ---- 数组函数（元素类型由数组参数的静态类型决定）----
+        "array_length" | "cardinality" => {
+            let array = eval(&args[0], env, ctx, params)?;
+            if array.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let kind = static_array_kind(&args[0], env.columns);
+            let items = parse_array_items_with(&array, kind)?;
+            if name == "cardinality" {
+                Value::BigInt(items.len() as i64)
+            } else {
+                let dimension = eval(&args[1], env, ctx, params)?;
+                let dimension = match dimension {
+                    Value::BigInt(number) => number,
+                    other => other.format().parse::<i64>().unwrap_or(0),
+                };
+                if dimension == 1 && !items.is_empty() {
+                    Value::BigInt(items.len() as i64)
+                } else {
+                    Value::Null
+                }
+            }
+        }
+        "array_to_string" => {
+            let array = eval(&args[0], env, ctx, params)?;
+            if array.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let kind = static_array_kind(&args[0], env.columns);
+            let items = parse_array_items_with(&array, kind)?;
+            let delimiter = eval(&args[1], env, ctx, params)?.format();
+            let null_text = match args.get(2) {
+                Some(expr) => {
+                    let value = eval(expr, env, ctx, params)?;
+                    if value.is_null() {
+                        None
+                    } else {
+                        Some(value.format())
+                    }
+                }
+                None => None,
+            };
+            let mut out = String::new();
+            let mut first = true;
+            for item in &items {
+                if !first {
+                    out.push_str(&delimiter);
+                }
+                first = false;
+                if item.is_null() {
+                    if let Some(null_text) = &null_text {
+                        out.push_str(null_text);
+                    }
+                } else {
+                    out.push_str(&item.format());
+                }
+            }
+            Value::Text(out)
+        }
+        "array_append" | "array_prepend" | "array_cat" => {
+            let array_index = usize::from(name == "array_prepend");
+            let array = eval(&args[array_index], env, ctx, params)?;
+            let kind = static_array_kind(&args[array_index], env.columns);
+            let mut items = parse_array_items_with(&array, kind)?;
+            let element_type = kind.map_or(ColumnType::Text, ArrayKind::element_type);
+            match name {
+                "array_cat" => {
+                    let other = eval(&args[1], env, ctx, params)?;
+                    let other_kind = static_array_kind(&args[1], env.columns).or(kind);
+                    items.extend(parse_array_items_with(&other, other_kind)?);
+                }
+                "array_append" => {
+                    let element = eval(&args[1], env, ctx, params)?;
+                    items.push(coerce_array_element(element, element_type)?);
+                }
+                _ => {
+                    let element = eval(&args[0], env, ctx, params)?;
+                    items.insert(0, coerce_array_element(element, element_type)?);
+                }
+            }
+            Value::Text(array_literal(&items))
+        }
         "coalesce" => {
             for arg in args {
                 let value = eval(arg, env, ctx, params)?;
@@ -4426,8 +4665,10 @@ fn format_type_oid(oid: i64, typmod: i64) -> String {
         2206 => "regtype".to_string(),
         2950 => "uuid".to_string(),
         1000 => "boolean[]".to_string(),
+        1007 => "integer[]".to_string(),
         1009 => "text[]".to_string(),
         1016 => "bigint[]".to_string(),
+        1022 => "double precision[]".to_string(),
         3802 => "jsonb".to_string(),
         4089 => "regnamespace".to_string(),
         4096 => "regrole".to_string(),
@@ -5535,6 +5776,10 @@ fn static_type(
     match expr {
         Expr::At(inner, _) => static_type(inner, columns, params, tx),
         Expr::Variadic(inner) => static_type(inner, columns, params, tx),
+        Expr::Index(base, _) => Ok(match static_array_kind(base, columns) {
+            Some(kind) => kind.element_type(),
+            None => static_type(base, columns, params, tx)?,
+        }),
         Expr::Window(spec) => Ok(match spec.name.as_str() {
             "row_number" | "rank" | "dense_rank" | "count" => ColumnType::BigInt,
             "sum" | "avg" => ColumnType::Numeric {
@@ -5647,8 +5892,18 @@ fn static_type(
             "jsonb_build_object" | "to_jsonb" | "to_json" | "jsonb_extract_path" => {
                 Ok(ColumnType::Jsonb)
             }
+            "set_config" => Ok(ColumnType::Text),
             "array_to_string" => Ok(ColumnType::Text),
-            "array_length" => Ok(ColumnType::BigInt),
+            "array_length" | "cardinality" => Ok(ColumnType::BigInt),
+            "array_append" | "array_prepend" | "array_cat" => {
+                let source = match name.as_str() {
+                    "array_prepend" => args.get(1),
+                    _ => args.first(),
+                };
+                Ok(source
+                    .and_then(|arg| static_array_kind(arg, columns))
+                    .map_or(ColumnType::Text, ColumnType::Array))
+            }
             "array_agg" => {
                 let element = args.first().map_or(Ok(ColumnType::Text), |arg| {
                     static_type(arg, columns, params, tx)
@@ -6525,6 +6780,10 @@ fn infer_expr(expr: &Expr, columns: &[ColumnMeta], types: &mut [Option<ColumnTyp
     match expr {
         Expr::At(inner, _) => infer_expr(inner, columns, types),
         Expr::Variadic(inner) => infer_expr(inner, columns, types),
+        Expr::Index(base, index) => {
+            infer_expr(base, columns, types);
+            infer_expr(index, columns, types);
+        }
         Expr::Window(spec) => {
             for arg in &spec.args {
                 infer_expr(arg, columns, types);
@@ -8280,6 +8539,9 @@ fn check_unique_constraints(
 }
 
 fn coerce(value: Value, ty: ColumnType, column: &str) -> Result<Value> {
+    if let ColumnType::Array(kind) = ty {
+        return coerce_array(value, kind, column);
+    }
     let result = match (value, ty) {
         (Value::Null, _) => Value::Null,
         (Value::BigInt(value), ColumnType::BigInt) => Value::BigInt(value),

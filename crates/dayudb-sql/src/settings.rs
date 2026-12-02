@@ -18,6 +18,8 @@ const READ_ONLY: &[&str] = &[
     "server_version",
     "server_version_num",
     "session_authorization",
+    "transaction_isolation",
+    "transaction_read_only",
 ];
 
 /// 已知但未实现的参数：`SET` 返回 `0A000`。
@@ -107,6 +109,8 @@ pub fn defaults() -> HashMap<String, String> {
         ("client_encoding", "UTF8"),
         ("datestyle", "ISO, MDY"),
         ("default_transaction_isolation", "read committed"),
+        ("transaction_isolation", "read committed"),
+        ("transaction_read_only", "off"),
         ("extra_float_digits", "1"),
         ("integer_datetimes", "on"),
         ("intervalstyle", "postgres"),
@@ -149,6 +153,19 @@ fn normalize_name(name: &str) -> String {
     name.trim().trim_matches('"').to_ascii_lowercase()
 }
 
+/// 接受但**不影响执行**的参数（无对应实现，`SHOW` 回显）：`jit*`、`enable_*`、
+/// `parallel_*`、`vacuum_cost_*`、`constraint_exclusion`。
+#[must_use]
+pub fn is_accepted_without_effect(name: &str) -> bool {
+    let name = normalize_name(name);
+    name == "constraint_exclusion"
+        || name == "jit"
+        || name.starts_with("jit_")
+        || name.starts_with("enable_")
+        || name.starts_with("parallel_")
+        || name.starts_with("vacuum_cost_")
+}
+
 fn is_unsupported(name: &str) -> bool {
     let name = normalize_name(name);
     UNSUPPORTED.contains(&name.as_str()) || name.starts_with("log_")
@@ -165,7 +182,7 @@ pub fn set(name: &str, raw: &str) -> Result<(String, String)> {
             _ => return Err(invalid_value("allow_in_place_tablespaces", &value)),
         },
         "application_name" => truncate(&value, 63),
-        "client_encoding" => match value.to_ascii_uppercase().as_str() {
+        "client_encoding" => match value.trim_matches('\'').to_ascii_uppercase().as_str() {
             "UTF8" | "UTF-8" | "UNICODE" => "UTF8".to_string(),
             _ => {
                 return Err(Error::sql(

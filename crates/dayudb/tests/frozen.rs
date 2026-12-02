@@ -37,8 +37,16 @@ fn frozen_constructs_error() {
         ),
         // 窗口函数出现在 WHERE：SQL 语义禁止
         ("SELECT id FROM t WHERE row_number() OVER () = 1", "42P20"),
-        // ARRAY 列与下标运算
-        ("CREATE TABLE arr (id BIGINT PRIMARY KEY, v INT[])", "0A000"),
+        // 未支持的数组形态：多维、未支持的元素类型、数组排序比较
+        (
+            "CREATE TABLE arr (id BIGINT PRIMARY KEY, v INT[][])",
+            "0A000",
+        ),
+        (
+            "CREATE TABLE arr (id BIGINT PRIMARY KEY, v NUMERIC(10,2)[])",
+            "0A000",
+        ),
+        ("SELECT id FROM t ORDER BY '{1}'::int[]", "0A000"),
         // 递归 CTE
         ("WITH RECURSIVE c AS (SELECT 1) SELECT * FROM c", "0A000"),
         // SERIALIZABLE

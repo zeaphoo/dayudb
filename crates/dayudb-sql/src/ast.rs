@@ -758,6 +758,8 @@ pub enum Expr {
         branches: Vec<(Expr, Expr)>,
         else_expr: Option<Box<Expr>>,
     },
+    /// 数组下标：`base[index]`（1-based；仅对数组静态类型生效）。
+    Index(Box<Expr>, Box<Expr>),
     Default,
 }
 
