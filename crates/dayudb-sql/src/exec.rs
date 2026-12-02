@@ -301,6 +301,8 @@ pub struct ExecContext {
     pub(crate) scanned_rows: u64,
     /// 当前查询作用域内的 CTE；每次引用重新执行。
     pub(crate) ctes: Vec<(String, crate::ast::Cte)>,
+    /// 已物化的 CTE（递归 CTE 求值结果）；`cte_relation` 优先查这里。
+    pub(crate) materialized_ctes: Vec<(String, Relation)>,
     /// 正在执行的 CTE（检测自引用）。
     active_ctes: Vec<String>,
     /// 查询/函数递归深度；防止无限递归把进程栈打爆。
@@ -320,6 +322,7 @@ impl ExecContext {
             trigger_depth: 0,
             scanned_rows: 0,
             ctes: Vec::new(),
+            materialized_ctes: Vec::new(),
             active_ctes: Vec::new(),
             query_depth: 0,
             settings: HashMap::new(),
@@ -533,12 +536,354 @@ fn execute_query_scoped(
         return execute_query_body(rt, ctx, query, params, outer);
     }
     let saved = ctx.ctes.len();
+    let saved_materialized = ctx.materialized_ctes.len();
     for cte in &query.with {
-        ctx.ctes.push((cte.name.clone(), cte.clone()));
+        // `WITH RECURSIVE` 里只有真的自引用的 CTE 才物化求值；其余保持惰性。
+        if cte.recursive && count_query_references(&cte.query, &cte.name) > 0 {
+            let relation = evaluate_recursive_cte(rt, ctx, cte, params, outer)?;
+            ctx.materialized_ctes.push((cte.name.clone(), relation));
+        } else {
+            ctx.ctes.push((cte.name.clone(), cte.clone()));
+        }
     }
     let result = execute_query_body(rt, ctx, query, params, outer);
     ctx.ctes.truncate(saved);
+    ctx.materialized_ctes.truncate(saved_materialized);
     result
+}
+
+/// 递归 CTE 的迭代/行数上限：与生成函数同量级，超限 `54001`。
+const RECURSIVE_ITERATION_LIMIT: usize = 1000;
+const RECURSIVE_ROW_LIMIT: usize = 1_000_000;
+
+/// 把递归 CTE 的查询体拆成 `UNION [ALL]` 链；`INTERSECT`/`EXCEPT` 与混合 ALL 拒绝。
+fn flatten_union_terms<'a>(
+    query: &'a Query,
+    terms: &mut Vec<&'a Query>,
+    all: &mut Option<bool>,
+) -> Result<()> {
+    match &query.body {
+        QueryBody::SetOp {
+            op: SetOp::Union,
+            all: term_all,
+            left,
+            right,
+        } => {
+            if let Some(previous) = *all {
+                if previous != *term_all {
+                    return Err(Error::sql(
+                        "0A000",
+                        "mixing UNION and UNION ALL in a recursive CTE is not supported",
+                    ));
+                }
+            }
+            *all = Some(*term_all);
+            flatten_union_terms(left, terms, all)?;
+            flatten_union_terms(right, terms, all)?;
+            Ok(())
+        }
+        QueryBody::SetOp { .. } => Err(Error::sql(
+            "0A000",
+            "recursive CTE requires UNION or UNION ALL",
+        )),
+        _ => {
+            terms.push(query);
+            Ok(())
+        }
+    }
+}
+
+/// 不动点求值：`result = 非递归项`，然后反复把 CTE 绑定到上一轮增量求递归项。
+fn evaluate_recursive_cte(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    cte: &crate::ast::Cte,
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<Relation> {
+    if cte.query.limit.is_some() || cte.query.offset.is_some() {
+        return Err(Error::sql(
+            "0A000",
+            "LIMIT/OFFSET in a recursive CTE is not supported",
+        ));
+    }
+    let mut terms: Vec<&Query> = Vec::new();
+    let mut all = None;
+    flatten_union_terms(&cte.query, &mut terms, &mut all)?;
+    let Some(all) = all else {
+        return Err(Error::sql(
+            "0A000",
+            "recursive CTE requires UNION or UNION ALL",
+        ));
+    };
+    let recursive_terms: Vec<usize> = terms
+        .iter()
+        .enumerate()
+        .filter(|(_, term)| count_query_references(term, &cte.name) > 0)
+        .map(|(index, _)| index)
+        .collect();
+    if recursive_terms.len() != 1 {
+        return Err(Error::sql(
+            "0A000",
+            "recursive CTE must reference itself in exactly one UNION term",
+        ));
+    }
+    let recursive_index = recursive_terms[0];
+    if count_query_references(terms[recursive_index], &cte.name) > 1 {
+        return Err(Error::sql(
+            "0A000",
+            "recursive reference to the CTE must not appear more than once",
+        ));
+    }
+
+    // 非递归项（可以有多项）：列定义以第一个非递归项为准。
+    let mut columns: Option<Vec<ColumnMeta>> = None;
+    let mut accumulated: Vec<Vec<Value>> = Vec::new();
+    for (index, term) in terms.iter().enumerate() {
+        if index == recursive_index {
+            continue;
+        }
+        let relation = execute_query_inner(rt, ctx, term, params, outer)?;
+        if columns.is_none() {
+            columns = Some(relation.columns.clone());
+        }
+        accumulated.extend(relation.rows);
+    }
+    let Some(mut columns) = columns else {
+        return Err(Error::sql(
+            "42P19",
+            "recursive query must have a non-recursive term",
+        ));
+    };
+    if let Some(names) = &cte.columns {
+        if names.len() != columns.len() {
+            return Err(Error::sql(
+                "42601",
+                format!(
+                    "WITH query \"{}\" has {} columns available but {} columns specified",
+                    cte.name,
+                    columns.len(),
+                    names.len()
+                ),
+            ));
+        }
+        for (column, name) in columns.iter_mut().zip(names) {
+            column.name = name.clone();
+        }
+    }
+    if !all {
+        dedupe_rows(&mut accumulated);
+    }
+
+    let mut working = accumulated.clone();
+    let mut iterations = 0usize;
+    while !working.is_empty() {
+        iterations += 1;
+        if iterations > RECURSIVE_ITERATION_LIMIT {
+            return Err(Error::sql(
+                "54001",
+                format!(
+                    "recursive query \"{}\" exceeded {} iterations",
+                    cte.name, RECURSIVE_ITERATION_LIMIT
+                ),
+            ));
+        }
+        let bound = Relation {
+            columns: columns.clone(),
+            rows: working.clone(),
+            keys: Vec::new(),
+        };
+        ctx.materialized_ctes.push((cte.name.clone(), bound));
+        let evaluated = execute_query_inner(rt, ctx, terms[recursive_index], params, outer);
+        ctx.materialized_ctes.pop();
+        let relation = evaluated?;
+        if relation.columns.len() != columns.len() {
+            return Err(Error::sql(
+                "42601",
+                "each UNION query must have the same number of columns",
+            ));
+        }
+        let mut batch = relation.rows;
+        if !all {
+            // UNION：与历史结果去重，批内也去重。
+            batch.retain(|row| !accumulated.contains(row));
+            dedupe_rows(&mut batch);
+        }
+        if batch.is_empty() {
+            break;
+        }
+        accumulated.extend(batch.iter().cloned());
+        if accumulated.len() > RECURSIVE_ROW_LIMIT {
+            return Err(Error::sql(
+                "54001",
+                format!(
+                    "recursive query \"{}\" exceeded {} rows",
+                    cte.name, RECURSIVE_ROW_LIMIT
+                ),
+            ));
+        }
+        working = batch;
+    }
+
+    let mut relation = Relation {
+        columns,
+        rows: accumulated,
+        keys: Vec::new(),
+    };
+    if !cte.query.order_by.is_empty() {
+        sort_relation(&mut relation, &cte.query.order_by, params, None)?;
+    }
+    Ok(relation)
+}
+
+fn dedupe_rows(rows: &mut Vec<Vec<Value>>) {
+    let mut seen: Vec<Vec<Value>> = Vec::new();
+    rows.retain(|row| {
+        if seen.contains(row) {
+            false
+        } else {
+            seen.push(row.clone());
+            true
+        }
+    });
+}
+
+/// 查询体里对某个关系名的引用次数（含子查询/表达式里的子查询）。
+fn count_query_references(query: &Query, name: &str) -> usize {
+    match &query.body {
+        QueryBody::Select(select) => count_select_references(select, name),
+        QueryBody::Values(rows) => rows
+            .iter()
+            .flatten()
+            .map(|expr| count_expr_references(expr, name))
+            .sum(),
+        QueryBody::SetOp { left, right, .. } => {
+            count_query_references(left, name) + count_query_references(right, name)
+        }
+        QueryBody::Nested(inner) => count_query_references(inner, name),
+    }
+}
+
+fn count_select_references(select: &Select, name: &str) -> usize {
+    let from = select
+        .from
+        .as_ref()
+        .map_or(0, |item| count_from_references(item, name));
+    let filter = select
+        .filter
+        .as_ref()
+        .map_or(0, |expr| count_expr_references(expr, name));
+    let group = select
+        .group_by
+        .iter()
+        .map(|expr| count_expr_references(expr, name))
+        .sum::<usize>();
+    let having = select
+        .having
+        .as_ref()
+        .map_or(0, |expr| count_expr_references(expr, name));
+    let items = select
+        .items
+        .iter()
+        .map(|item| match item {
+            SelectItem::Expr(expr, _) => count_expr_references(expr, name),
+            _ => 0,
+        })
+        .sum::<usize>();
+    from + filter + group + having + items
+}
+
+fn count_from_references(item: &FromItem, name: &str) -> usize {
+    match item {
+        FromItem::Table { name: table, .. } => {
+            usize::from(canonical_relation_name(table) == name || table == name)
+        }
+        FromItem::Derived { query, .. } => count_query_references(query, name),
+        FromItem::Function { args, .. } => args
+            .iter()
+            .map(|arg| count_expr_references(arg, name))
+            .sum(),
+        FromItem::Join {
+            left, right, on, ..
+        } => {
+            count_from_references(left, name)
+                + count_from_references(right, name)
+                + on.as_ref()
+                    .map_or(0, |expr| count_expr_references(expr, name))
+        }
+    }
+}
+
+fn count_expr_references(expr: &Expr, name: &str) -> usize {
+    match expr {
+        Expr::Subquery(query) | Expr::Exists(query) => count_query_references(query, name),
+        Expr::InSubquery { expr, query, .. } => {
+            count_expr_references(expr, name) + count_query_references(query, name)
+        }
+        Expr::At(inner, _)
+        | Expr::Variadic(inner)
+        | Expr::Unary(_, inner)
+        | Expr::IsNull(inner, _)
+        | Expr::IsTruth(inner, _, _)
+        | Expr::Cast(inner, _) => count_expr_references(inner, name),
+        Expr::Index(base, index) => {
+            count_expr_references(base, name) + count_expr_references(index, name)
+        }
+        Expr::Binary(_, left, right) => {
+            count_expr_references(left, name) + count_expr_references(right, name)
+        }
+        Expr::Func { args, order_by, .. } => {
+            args.iter()
+                .map(|arg| count_expr_references(arg, name))
+                .sum::<usize>()
+                + order_by
+                    .iter()
+                    .map(|order| count_expr_references(&order.expr, name))
+                    .sum::<usize>()
+        }
+        Expr::Window(spec) => {
+            spec.args
+                .iter()
+                .map(|arg| count_expr_references(arg, name))
+                .sum::<usize>()
+                + spec
+                    .partition_by
+                    .iter()
+                    .map(|arg| count_expr_references(arg, name))
+                    .sum::<usize>()
+                + spec
+                    .order_by
+                    .iter()
+                    .map(|order| count_expr_references(&order.expr, name))
+                    .sum::<usize>()
+        }
+        Expr::InList { expr, list, .. } => {
+            count_expr_references(expr, name)
+                + list
+                    .iter()
+                    .map(|item| count_expr_references(item, name))
+                    .sum::<usize>()
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .map_or(0, |expr| count_expr_references(expr, name))
+                + branches
+                    .iter()
+                    .map(|(when, then)| {
+                        count_expr_references(when, name) + count_expr_references(then, name)
+                    })
+                    .sum::<usize>()
+                + else_expr
+                    .as_deref()
+                    .map_or(0, |expr| count_expr_references(expr, name))
+        }
+        _ => 0,
+    }
 }
 
 /// CTE 解析：命中当前作用域时执行其查询（每次引用重新执行）。
@@ -549,6 +894,24 @@ fn cte_relation(
     alias: Option<&str>,
     params: &[Value],
 ) -> Result<Option<Relation>> {
+    // 递归 CTE 已经物化：直接返回副本并套用引用处的限定符/列别名。
+    if let Some(position) = ctx
+        .materialized_ctes
+        .iter()
+        .rposition(|(cte_name, _)| cte_name == name)
+    {
+        let mut relation = ctx.materialized_ctes[position].1.clone();
+        for column in &mut relation.columns {
+            column.qualifier = Some(alias.unwrap_or(name).to_string());
+        }
+        // 引用处的 `AS x(a, b)` 列别名只影响本次引用。
+        if let Some(alias) = alias {
+            for column in &mut relation.columns {
+                column.qualifier = Some(alias.to_string());
+            }
+        }
+        return Ok(Some(relation));
+    }
     let Some(position) = ctx.ctes.iter().rposition(|(cte_name, _)| cte_name == name) else {
         return Ok(None);
     };
@@ -1793,6 +2156,18 @@ fn coerce_array(value: Value, kind: ArrayKind, column: &str) -> Result<Value> {
     Ok(Value::Text(array_literal(&values)))
 }
 
+/// `CAST(x AS <type>[])` 的元素类别；`declared` 是元素类型名（`int4`、`text` ...）。
+fn cast_array_kind(target: &crate::ast::CastType) -> Option<ArrayKind> {
+    match target.declared.trim_end_matches("[]") {
+        "text" | "varchar" | "name" => Some(ArrayKind::Text),
+        "int4" | "int2" | "oid" => Some(ArrayKind::Int),
+        "int8" => Some(ArrayKind::BigInt),
+        "bool" => Some(ArrayKind::Boolean),
+        "float8" | "float4" => Some(ArrayKind::Double),
+        _ => None,
+    }
+}
+
 /// 数组表达式的静态元素类别：列引用与 `::type[]` 能确定，其余返回 `None`。
 fn static_array_kind(expr: &Expr, columns: &[ColumnMeta]) -> Option<ArrayKind> {
     match expr {
@@ -1806,15 +2181,7 @@ fn static_array_kind(expr: &Expr, columns: &[ColumnMeta]) -> Option<ArrayKind> {
                     _ => None,
                 })
         }
-        // `::type[]` 的 `declared` 是元素类型名（`int4`、`text` ...），数组性由 `array` 标记。
-        Expr::Cast(_, target) if target.array => match target.declared.trim_end_matches("[]") {
-            "text" | "varchar" => Some(ArrayKind::Text),
-            "int4" => Some(ArrayKind::Int),
-            "int8" => Some(ArrayKind::BigInt),
-            "bool" => Some(ArrayKind::Boolean),
-            "float8" => Some(ArrayKind::Double),
-            _ => None,
-        },
+        Expr::Cast(_, target) if target.array => cast_array_kind(target),
         Expr::At(inner, _) => static_array_kind(inner, columns),
         _ => None,
     }
@@ -6421,7 +6788,108 @@ pub(crate) fn describe_statement(
     }
 }
 
+/// 按 AST 规划 CTE 的列定义（不执行查询）：供 Parse/Describe 与列解析使用。
+fn planned_cte_columns(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    name: &str,
+    alias: Option<&str>,
+    params: &[Value],
+) -> Result<Option<Vec<ColumnMeta>>> {
+    let Some(position) = ctx.ctes.iter().rposition(|(cte_name, _)| cte_name == name) else {
+        return Ok(None);
+    };
+    if ctx.active_ctes.iter().any(|active| active == name) {
+        return Ok(None);
+    }
+    let cte = ctx.ctes[position].1.clone();
+    ctx.active_ctes.push(name.to_string());
+    let planned = if cte.recursive && count_query_references(&cte.query, &cte.name) > 0 {
+        plan_recursive_cte_columns(rt, ctx, &cte, params)
+    } else {
+        plan_query_columns(rt, ctx, &cte.query, params)
+    };
+    ctx.active_ctes.pop();
+    let Ok(mut columns) = planned else {
+        // 规划失败时退回执行路径（例如视图/函数里的复杂形态）。
+        return Ok(None);
+    };
+    if let Some(names) = &cte.columns {
+        if names.len() != columns.len() {
+            return Err(Error::sql(
+                "42601",
+                format!(
+                    "WITH query \"{name}\" has {} columns available but {} columns specified",
+                    columns.len(),
+                    names.len()
+                ),
+            ));
+        }
+        for (column, name) in columns.iter_mut().zip(names) {
+            column.name = name.clone();
+        }
+    }
+    let qualifier = alias.unwrap_or(name).to_string();
+    for column in &mut columns {
+        column.qualifier = Some(qualifier.clone());
+    }
+    Ok(Some(columns))
+}
+
+/// 递归 CTE 的列定义只取非递归项（PG 同）。
+fn plan_recursive_cte_columns(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    cte: &crate::ast::Cte,
+    params: &[Value],
+) -> Result<Vec<ColumnMeta>> {
+    let mut terms: Vec<&Query> = Vec::new();
+    let mut all = None;
+    flatten_union_terms(&cte.query, &mut terms, &mut all)?;
+    let Some(first) = terms
+        .iter()
+        .find(|term| count_query_references(term, &cte.name) == 0)
+    else {
+        return Err(Error::sql(
+            "42P19",
+            "recursive query must have a non-recursive term",
+        ));
+    };
+    plan_query_columns(rt, ctx, first, params)
+}
+
+/// 在规划作用域里执行 `f`：`query.with` 的 CTE 以 AST 形式可见（不需要执行）。
+fn with_planned_ctes<T>(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    query: &Query,
+    params: &[Value],
+    f: impl FnOnce(&dyn ReadTransaction, &mut ExecContext, &[Value]) -> Result<T>,
+) -> Result<T> {
+    let saved = ctx.ctes.len();
+    for cte in &query.with {
+        ctx.ctes.push((cte.name.clone(), cte.clone()));
+    }
+    let result = f(rt, ctx, params);
+    ctx.ctes.truncate(saved);
+    result
+}
+
 fn plan_query_columns(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    query: &Query,
+    params: &[Value],
+) -> Result<Vec<ColumnMeta>> {
+    if query.with.is_empty() {
+        return plan_query_body_columns(rt, ctx, query, params);
+    }
+    with_planned_ctes(rt, ctx, query, params, |rt, ctx, params| {
+        plan_query_body_columns(rt, ctx, query, params)
+    })
+}
+
+fn plan_query_body_columns(
     rt: &dyn ReadTransaction,
     ctx: &mut ExecContext,
     query: &Query,
@@ -6554,6 +7022,10 @@ fn relation_columns(
     alias: Option<&str>,
     params: &[Value],
 ) -> Result<Vec<ColumnMeta>> {
+    // 解析期（Parse/Describe）不执行 CTE，只按 AST 规划列定义。
+    if let Some(columns) = planned_cte_columns(rt, ctx, name, alias, params)? {
+        return Ok(columns);
+    }
     if let Some(relation) = cte_relation(rt, ctx, name, alias, params)? {
         return Ok(relation.columns);
     }
@@ -6736,8 +7208,40 @@ fn infer_query(
     query: &Query,
     types: &mut [Option<ColumnType>],
 ) -> Result<()> {
+    if !query.with.is_empty() {
+        let saved = ctx.ctes.len();
+        for cte in &query.with {
+            ctx.ctes.push((cte.name.clone(), cte.clone()));
+        }
+        // CTE 定义里的 `$n` 同样要推断（asyncpg 的类型自省就写在 CTE 里）。
+        let mut result = Ok(());
+        for cte in &query.with {
+            result = infer_query(rt, ctx, &cte.query, types);
+            if result.is_err() {
+                break;
+            }
+        }
+        if result.is_ok() {
+            result = infer_query_body(rt, ctx, query, types);
+        }
+        ctx.ctes.truncate(saved);
+        return result;
+    }
+    infer_query_body(rt, ctx, query, types)
+}
+
+fn infer_query_body(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    query: &Query,
+    types: &mut [Option<ColumnType>],
+) -> Result<()> {
     match &query.body {
         QueryBody::Select(select) => {
+            // 派生表/JOIN ON 里的 `$n` 也要推断（asyncpg 的自省查询就写在派生表里）。
+            if let Some(item) = &select.from {
+                infer_from(rt, ctx, item, types)?;
+            }
             let from = match &select.from {
                 Some(item) => from_columns(rt, ctx, item, &[])?,
                 None => Vec::new(),
@@ -6776,6 +7280,34 @@ fn infer_query(
     Ok(())
 }
 
+/// 推断 FROM 子树里的参数类型：派生表递归、函数参数、JOIN ON。
+fn infer_from(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    item: &FromItem,
+    types: &mut [Option<ColumnType>],
+) -> Result<()> {
+    match item {
+        FromItem::Table { .. } => {}
+        FromItem::Derived { query, .. } => infer_query(rt, ctx, query, types)?,
+        FromItem::Function { args, .. } => {
+            for arg in args {
+                infer_expr(arg, &[], types);
+            }
+        }
+        FromItem::Join {
+            left, right, on, ..
+        } => {
+            infer_from(rt, ctx, left, types)?;
+            infer_from(rt, ctx, right, types)?;
+            if let Some(on) = on {
+                infer_expr(on, &[], types);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn infer_expr(expr: &Expr, columns: &[ColumnMeta], types: &mut [Option<ColumnType>]) {
     match expr {
         Expr::At(inner, _) => infer_expr(inner, columns, types),
@@ -6796,7 +7328,15 @@ fn infer_expr(expr: &Expr, columns: &[ColumnMeta], types: &mut [Option<ColumnTyp
             }
         }
         Expr::Cast(inner, target) => {
-            assign_parameter(inner, target.ty, types);
+            // `$1::int4[]` 这类参数要按数组类型上报（驱动据此选数组编解码器）。
+            match if target.array {
+                cast_array_kind(target).map(ColumnType::Array)
+            } else {
+                Some(target.ty)
+            } {
+                Some(ty) => assign_parameter(inner, ty, types),
+                None => assign_parameter(inner, target.ty, types),
+            }
             infer_expr(inner, columns, types);
         }
         Expr::Unary(_, inner) => infer_expr(inner, columns, types),
@@ -8676,6 +9216,19 @@ fn enforce_declared_write(value: Value, declared: &str, modifier: i32) -> Result
 
 /// 显式 `CAST`：先规范转换，再按 PG 语义截断/检查范围（不报长度错误）。
 fn cast_typed(value: Value, target: &crate::ast::CastType) -> Result<Value> {
+    // `oid::regtype::text` 这类 OID 到名字的转换：PG 的 reg*out 对 InvalidOid 输出 `-`。
+    if matches!(
+        target.declared.as_str(),
+        "regtype" | "regclass" | "regproc" | "regnamespace" | "regrole"
+    ) {
+        if let Value::BigInt(oid) = value {
+            return Ok(Value::Text(if oid == 0 {
+                "-".to_string()
+            } else {
+                format_type_oid(oid, -1)
+            }));
+        }
+    }
     if target.array {
         return Ok(match value {
             Value::Null => Value::Null,

@@ -89,16 +89,18 @@ fn cte_works_inside_derived_table_and_aggregates() {
 }
 
 #[test]
-fn recursive_and_materialized_are_rejected() {
+fn recursive_without_self_reference_is_a_normal_cte() {
     let (_dir, database) = open();
     let mut session = database.connect();
-    let error = session
+    // `WITH RECURSIVE` 里不自引用的 CTE 按普通 CTE 处理（PG 行为）。
+    let result = session
         .execute(
             "WITH RECURSIVE c AS (SELECT 1 UNION ALL SELECT 2) SELECT * FROM c",
             &[],
         )
-        .unwrap_err();
-    assert_eq!(error.sqlstate(), "0A000");
+        .unwrap();
+    assert_eq!(result.rows.len(), 2);
+    // MATERIALIZED 提示仍然不支持。
     let error = session
         .execute("WITH c AS MATERIALIZED (SELECT 1) SELECT * FROM c", &[])
         .unwrap_err();

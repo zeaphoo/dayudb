@@ -47,8 +47,10 @@ fn frozen_constructs_error() {
             "0A000",
         ),
         ("SELECT id FROM t ORDER BY '{1}'::int[]", "0A000"),
-        // 递归 CTE
-        ("WITH RECURSIVE c AS (SELECT 1) SELECT * FROM c", "0A000"),
+        // 递归 CTE 的形态限制（INTERSECT / 多次自引用 / LIMIT）
+        ("WITH RECURSIVE c AS (SELECT 1 INTERSECT SELECT x FROM c) SELECT * FROM c", "0A000"),
+        ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT a.x FROM c a, c b WHERE a.x < 2) SELECT * FROM c", "0A000"),
+        ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 3) SELECT * FROM c", "0A000"),
         // SERIALIZABLE
         ("BEGIN ISOLATION LEVEL SERIALIZABLE", "0A000"),
         // 依赖 pg_dump 的系统函数

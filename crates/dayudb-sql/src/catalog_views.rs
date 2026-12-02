@@ -127,6 +127,12 @@ pub(crate) fn relation(
         "pg_stat_user_tables" => Some(pg_stat_user_tables(rt, alias)?),
         "pg_roles" => Some(pg_roles(rt, alias)?),
         "pg_statistic_ext" => Some(pg_statistic_ext(alias)),
+        "pg_range" => Some(relation_with(
+            alias,
+            "pg_range",
+            PG_RANGE_COLUMNS,
+            Vec::new(),
+        )),
         "pg_publication" => Some(empty_relation(alias, "pg_publication")),
         "pg_publication_namespace" => Some(empty_relation(alias, "pg_publication_namespace")),
         "pg_publication_rel" => Some(empty_relation(alias, "pg_publication_rel")),
@@ -1148,6 +1154,17 @@ fn pg_inherits(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation
     Ok(relation_with(alias, "pg_inherits", columns, rows))
 }
 
+/// `pg_range`：没有 range/multirange 类型，恒为空集（客户端会 `LEFT JOIN` 它）。
+const PG_RANGE_COLUMNS: &[(&str, ColumnType)] = &[
+    ("rngtypid", ColumnType::BigInt),
+    ("rngsubtype", ColumnType::BigInt),
+    ("rngmultitypid", ColumnType::BigInt),
+    ("rngcollation", ColumnType::BigInt),
+    ("rngsubopc", ColumnType::BigInt),
+    ("rngcanonical", ColumnType::Text),
+    ("rngsubdiff", ColumnType::Text),
+];
+
 fn empty_relation(alias: Option<&str>, name: &str) -> Relation {
     let columns = &[
         ("oid", ColumnType::BigInt),
@@ -1588,38 +1605,45 @@ fn pg_type(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
         ("typdefault", ColumnType::Text),
         ("typacl", ColumnType::Text),
     ];
+    // (oid, typname, typlen, typbyval, typcategory, typelem, typarray)
     let types = [
-        (16, "bool", 1, true, "B"),
-        (17, "bytea", -1, false, "U"),
-        (18, "char", 1, true, "S"),
-        (19, "name", 64, false, "S"),
-        (20, "int8", 8, true, "N"),
-        (21, "int2", 2, true, "N"),
-        (23, "int4", 4, true, "N"),
-        (24, "regproc", 4, true, "N"),
-        (25, "text", -1, false, "S"),
-        (26, "oid", 4, true, "N"),
-        (114, "json", -1, false, "U"),
-        (700, "float4", 4, true, "N"),
-        (701, "float8", 8, true, "N"),
-        (1042, "bpchar", -1, false, "S"),
-        (1043, "varchar", -1, false, "S"),
-        (1082, "date", 4, true, "D"),
-        (1083, "time", 8, true, "D"),
-        (1114, "timestamp", 8, true, "D"),
-        (1184, "timestamptz", 8, true, "D"),
-        (1186, "interval", 16, false, "T"),
-        (1700, "numeric", -1, false, "N"),
-        (2205, "regclass", 4, true, "N"),
-        (2206, "regtype", 4, true, "N"),
-        (2950, "uuid", 16, false, "U"),
-        (3802, "jsonb", -1, false, "U"),
-        (4089, "regnamespace", 4, true, "N"),
-        (4096, "regrole", 4, true, "N"),
+        (16, "bool", 1, true, "B", 0, 1000),
+        (17, "bytea", -1, false, "U", 0, 0),
+        (18, "char", 1, true, "S", 0, 0),
+        (19, "name", 64, false, "S", 0, 0),
+        (20, "int8", 8, true, "N", 0, 1016),
+        (21, "int2", 2, true, "N", 0, 0),
+        (23, "int4", 4, true, "N", 0, 1007),
+        (24, "regproc", 4, true, "N", 0, 0),
+        (25, "text", -1, false, "S", 0, 1009),
+        (26, "oid", 4, true, "N", 0, 0),
+        (114, "json", -1, false, "U", 0, 0),
+        (700, "float4", 4, true, "N", 0, 0),
+        (701, "float8", 8, true, "N", 0, 1022),
+        (1042, "bpchar", -1, false, "S", 0, 0),
+        (1043, "varchar", -1, false, "S", 0, 0),
+        (1082, "date", 4, true, "D", 0, 0),
+        (1083, "time", 8, true, "D", 0, 0),
+        (1114, "timestamp", 8, true, "D", 0, 0),
+        (1184, "timestamptz", 8, true, "D", 0, 0),
+        (1186, "interval", 16, false, "T", 0, 0),
+        (1700, "numeric", -1, false, "N", 0, 0),
+        (2205, "regclass", 4, true, "N", 0, 0),
+        (2206, "regtype", 4, true, "N", 0, 0),
+        (2950, "uuid", 16, false, "U", 0, 0),
+        (3802, "jsonb", -1, false, "U", 0, 0),
+        (4089, "regnamespace", 4, true, "N", 0, 0),
+        (4096, "regrole", 4, true, "N", 0, 0),
+        // 数组类型：`typelem` 指元素类型，`typarray` 为 0（PG 同）。
+        (1000, "_bool", -1, false, "A", 16, 0),
+        (1007, "_int4", -1, false, "A", 23, 0),
+        (1009, "_text", -1, false, "A", 25, 0),
+        (1016, "_int8", -1, false, "A", 20, 0),
+        (1022, "_float8", -1, false, "A", 701, 0),
     ];
     let mut rows: Vec<Vec<Value>> = types
         .iter()
-        .map(|(oid, name, len, byval, category)| {
+        .map(|(oid, name, len, byval, category, elem, array)| {
             vec![
                 integer(*oid),
                 text(*name),
@@ -1633,8 +1657,8 @@ fn pg_type(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
                 boolean(true),
                 text(","),
                 integer(0),
-                integer(0),
-                integer(0),
+                integer(*elem),
+                integer(*array),
                 integer(0),
                 integer(0),
                 integer(0),

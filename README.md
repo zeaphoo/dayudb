@@ -30,8 +30,9 @@ SQL 与类型清单见 [`docs/sql-surface.md`](docs/sql-surface.md)、[`docs/typ
 | 服务端 | pgwire v3 全部报文、trust / SCRAM-SHA-256、TLS、`COPY`（文本）、游标、`PREPARE`、`LISTEN/NOTIFY`、取消请求、`pg_catalog`/`information_schema` 只读投影 |
 | 运维 | 逻辑备份/恢复、KV 级物理快照、CDC、PITR 重放、审计日志（哈希链）、`pg_stat_activity`、`pg_stat_user_tables`、`pg_settings` |
 
-**当前不承诺**：`ARRAY` 列与下标运算符、递归 CTE、窗口帧（`ROWS/RANGE`）、
-窗口套聚合、`pg_dump`/`pg_basebackup`、`SERIALIZABLE`、在线 DDL。
+**当前不承诺**：数组运算符（`@>`/`<@`/`&&`）与多维数组、窗口帧（`ROWS/RANGE`）、
+窗口套聚合、递归 CTE 的 `INTERSECT`/`EXCEPT`、`pg_dump`/`pg_basebackup`、
+`SERIALIZABLE`、在线 DDL。
 逐条状态以 `docs/sql-surface.md` 为准，并发/事务语义见 `docs/acid.md`。
 
 ## 构建与测试

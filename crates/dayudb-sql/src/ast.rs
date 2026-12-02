@@ -424,6 +424,8 @@ pub struct Cte {
     pub name: String,
     pub columns: Option<Vec<String>>,
     pub query: Box<Query>,
+    /// `WITH RECURSIVE` 列表中的 CTE：允许自引用（真的自引用才按不动点求值）。
+    pub recursive: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -3490,13 +3490,7 @@ impl Parser<'_> {
     }
 
     fn parse_cte_list(&mut self) -> Result<Vec<Cte>> {
-        if self.eat_word("recursive") {
-            return Err(Error::at(
-                "0A000",
-                "WITH RECURSIVE is not supported",
-                self.pos(),
-            ));
-        }
+        let recursive = self.eat_word("recursive");
         let mut ctes = Vec::new();
         loop {
             let name = self.ident()?;
@@ -3523,6 +3517,7 @@ impl Parser<'_> {
                 name,
                 columns,
                 query: Box::new(query),
+                recursive,
             });
             if !self.eat_symbol(",") {
                 break;
@@ -4760,7 +4755,11 @@ impl Parser<'_> {
             }
             TokenKind::Word(word) => self.parse_word_primary(word, pos),
             TokenKind::Symbol("(") => {
-                if self.tokens[self.pos].is_word("select") {
+                // 括号子查询：`(SELECT ...)`、`(VALUES ...)`、`(WITH ... SELECT ...)`。
+                if self.tokens[self.pos].is_word("select")
+                    || self.tokens[self.pos].is_word("values")
+                    || self.tokens[self.pos].is_word("with")
+                {
                     let query = self.parse_query()?;
                     self.expect_symbol(")")?;
                     return Ok(Expr::Subquery(Box::new(query)));

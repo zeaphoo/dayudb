@@ -53,7 +53,8 @@
 | | 标量/`IN`/`EXISTS`/相关子查询 | ✅ | |
 | | `UNION/INTERSECT/EXCEPT [ALL]` | ✅ | |
 | | `VALUES (...)` 作为查询体 | ✅ | |
-| | CTE（`WITH ... AS`） | ✅ | 非递归；每次引用重新执行；`RECURSIVE`/`MATERIALIZED` → `0A000` |
+| | CTE（`WITH ... AS`） | ✅ | 非递归：每次引用重新执行；递归（`WITH RECURSIVE`，见下）；`AS MATERIALIZED` → `0A000` |
+| | `WITH RECURSIVE cte AS (非递归 UNION [ALL] 递归)` | ✅ | 不动点求值：CTE 绑定到上一轮增量；`UNION` 跨迭代去重、`UNION ALL` 不去重；上限 1000 轮 / 100 万行（`54001`）。**限制**：必须是 `UNION [ALL]` 链（`INTERSECT`/`EXCEPT` 与混用 `0A000`）、递归项恰好引用 CTE 一次（多次 `0A000`）、CTE 体上的 `LIMIT/OFFSET` `0A000`；`ORDER BY` 在迭代后排序 |
 | | `LATERAL` | ✅ | 支持 `LATERAL (SELECT ...)` 与 `LATERAL fn(...)`：右侧每行用左侧**单行**作外层环境重建；`LEFT JOIN LATERAL ... ON true` 保留左侧行；`LATERAL` 后跟表名报 `42601`；非 LATERAL 的相关引用报 `42P01` |
 | | 窗口函数（`OVER`） | ◐ | 支持 `row_number`/`rank`/`dense_rank` 与聚合（`sum`/`avg`/`count`/`min`/`max`/`array_agg`/`string_agg`/`bool_*`）+ `PARTITION BY`/`ORDER BY`；默认帧 `RANGE UNBOUNDED PRECEDING .. CURRENT ROW`（含 peers），无 `ORDER BY` 时整分区。**不支持** `ROWS/RANGE/GROUPS` 帧（`0A000`）、`FILTER`、命名窗口、窗口套聚合（`0A000`）；`WHERE/GROUP BY/HAVING/RETURNING` 里出现返回 `42P20` |
 | | `DISTINCT ON (expr, ...)` | ✅ | 每组保留 `ORDER BY` 后的第一行；`ON` 表达式必须是 `ORDER BY` 前缀，否则 `42P10`；支持位置序号与聚合 |

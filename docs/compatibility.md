@@ -267,6 +267,19 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 `ALTER TABLE ... DROP PRIMARY KEY`（简写）已支持，等价于 `DROP CONSTRAINT <table>_pkey`。
 
+目录补全（客户端类型自省依赖）：`pg_range` 作为空集视图提供（没有 range 类型），
+`pg_type` 增加数组类型行（`_int4`/`_text`/`_int8`/`_bool`/`_float8`，`typelem`/`typarray`
+成对设置），`oid::regtype::text` 按 PG 的 `regtypeout` 输出类型名（`InvalidOid` → `-`）。
+`Parse` 阶段的参数类型推断覆盖 CTE 定义、派生表与 `JOIN ... ON`，`$n::int4[]` 这类
+数组参数按数组 OID 上报（驱动才会选数组编解码器）。
+
+已知缺口：**asyncpg ≥ 0.30 的参数化查询**仍不可用。它的类型自省依赖
+`WITH RECURSIVE` / `pg_range` / `pg_type` 数组行（以上已补齐）以及自省查询里
+`$1::oid[]` 的 `oid[]` 类型；我们把 `oid[]` 映射为 `int4[]` 上报，asyncpg 会把它当成
+「未知数组类型」再次触发自省，形成客户端侧递归（`RecursionError`）。绕行：
+`asyncpg.connect(..., statement_cache_size=0)` 之外仍需禁用类型自省；
+`scripts/compat` 的 asyncpg 用例不经过该路径，仍然通过。
+
 `LATERAL` 已支持（子查询与表函数）：右侧按左侧每行重建，`LEFT JOIN LATERAL ... ON true`
 保留左侧行；`LATERAL` 后跟普通表名报 `42601`，非 LATERAL 的相关引用报 `42P01`。
 
@@ -330,7 +343,14 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `LIKE ... ESCAPE` 返回 `0A000`。
 
 非递归 CTE（`WITH ... AS`）同样已支持：改写成派生表，**每次引用重新执行**（PG12+ 内联语义），
-`WITH RECURSIVE` 与 `AS MATERIALIZED` 返回 `0A000`。
+`AS MATERIALIZED` 返回 `0A000`。
+
+`WITH RECURSIVE` 已支持：递归 CTE 先物化，再以「非递归项 → 反复求值递归项」的不动点方式展开，
+CTE 名在递归项里绑定到**上一轮增量**（PG 语义）；`UNION` 跨迭代去重、`UNION ALL` 不去重。
+上限 1000 轮 / 100 万行，超限 `54001`。限制：递归体必须是 `UNION [ALL]` 链
+（`INTERSECT`/`EXCEPT`、混用 `UNION`/`UNION ALL` 均 `0A000`），递归项只能引用 CTE 一次
+（多次 `0A000`），CTE 体上不允许 `LIMIT/OFFSET`（`0A000`），`ORDER BY` 在迭代结束后排序。
+重新定义同名 CTE 的内层 `WITH` 不视为自引用。
 
 `INSERT ... SELECT` 自 2026-12 起支持：源查询在写入前物化（自引用不会膨胀），
 列数不匹配 `42601`，`ON CONFLICT`/`RETURNING`/identity 规则与 `VALUES` 一致。
@@ -440,6 +460,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | `REFRESH ... CONCURRENTLY`、`DECLARE ... BINARY CURSOR`、非默认 `COLLATE`、`ANALYZE VERBOSE`、`CREATE SEQUENCE ... AS <type>`、`PREPARE (types)` | 报错（`0A000`） |
 | 窗口 `ROWS/RANGE/GROUPS` 帧、`FILTER`、命名窗口、窗口套聚合 | 报错（`0A000`） |
 | 多维数组、`numeric[]` 等未支持元素类型、数组 `@>`/`<@`/`&&`、切片 | 报错（`0A000`） |
+| 递归 CTE 的 `INTERSECT`/`EXCEPT`、混用 `UNION`/`UNION ALL`、多次自引用、`LIMIT` | 报错（`0A000`） |
+| 递归 CTE 超过 1000 轮或 100 万行 | 报错（`54001`） |
 | 数组排序比较（`<`/`<=`/`>`/`>=`）与 `ORDER BY 数组列` | 报错（`0A000`） |
 | `CREATE INDEX ... NULLS FIRST/LAST` | 报错（`0A000`） |
 | 启动包 `options`、`replication`、非 UTF8 `client_encoding` | 握手报错（`0A000`） |

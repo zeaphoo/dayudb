@@ -763,7 +763,13 @@ fn parse_parse_message(payload: &[u8]) -> Result<(String, String, Vec<u32>), Pro
 }
 
 fn resolve_parameter_oids(session: &mut Session, sql: &str, param_oids: &mut [u32]) {
-    if let Ok(types) = session.infer_parameter_types(sql, param_oids.len()) {
+    let inferred = session.infer_parameter_types(sql, param_oids.len());
+    if std::env::var_os("DAYUDB_DEBUG_INFER").is_some() {
+        if let Err(error) = &inferred {
+            eprintln!("parameter inference failed: {error}");
+        }
+    }
+    if let Ok(types) = inferred {
         for (oid, ty) in param_oids.iter_mut().zip(types) {
             if *oid == 0 {
                 *oid = type_oid(ty);
