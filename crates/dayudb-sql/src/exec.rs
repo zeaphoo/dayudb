@@ -13211,6 +13211,10 @@ fn alter_table_action(
             if_exists,
             cascade,
         } => drop_constraint(tx, ctx, table, &name, if_exists, cascade),
+        AlterTableAction::DropPrimaryKey { cascade } => {
+            let name = table.primary_key_constraint_name();
+            drop_constraint(tx, ctx, table, &name, false, cascade)
+        }
         AlterTableAction::ValidateConstraint(name) => validate_constraint(tx, ctx, table, &name),
         AlterTableAction::OwnerTo(_) => Err(Error::internal(
             "ALTER TABLE ... OWNER TO must be handled before generic actions",

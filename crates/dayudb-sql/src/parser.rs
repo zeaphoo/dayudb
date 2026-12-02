@@ -2440,6 +2440,10 @@ impl Parser<'_> {
                     cascade,
                 });
             }
+            if self.eat_word("primary") && self.eat_word("key") {
+                let cascade = self.parse_drop_behavior();
+                return Ok(AlterTableAction::DropPrimaryKey { cascade });
+            }
             self.eat_word("column");
             let if_exists = self.parse_if_exists()?;
             let name = self.object_name()?;

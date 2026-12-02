@@ -26,7 +26,7 @@
 | | `ALTER TABLE RENAME CONSTRAINT` / `VALIDATE CONSTRAINT` | ✅ | `VALIDATE` 校验已有行并把 `convalidated` 置 true；UNIQUE 无需校验 |
 | | `ALTER TABLE OWNER TO` | ✅ | |
 | | `ALTER TABLE ... ALTER COLUMN ... [SET DATA] TYPE [USING expr]` | ✅ | 用旧类型解码行、按表达式转换、重写行 + 重建索引；主键列会重写主键行键 |
-| | `ALTER TABLE ... DROP PRIMARY KEY`（简写） | ❌ `42601` | 用 `DROP CONSTRAINT <pkey>`；`ADD PRIMARY KEY (...)` 已支持 |
+| | `ALTER TABLE ... DROP PRIMARY KEY`（简写） | ✅ | 等价于 `DROP CONSTRAINT <table>_pkey`；删后行键回退为隐藏 rowid |
 | | `SMALLSERIAL` / `SERIAL` / `BIGSERIAL` | ✅ | 建表时创建 `<table>_<column>_seq`，`DROP TABLE/COLUMN` 级联删除 |
 | | `GENERATED { ALWAYS \| BY DEFAULT } AS IDENTITY [(START WITH n INCREMENT BY n)]` | ✅ | 其他序列选项 `0A000`；`ALTER COLUMN ... ADD GENERATED` 未实现 |
 | 数据 | `INSERT ... OVERRIDING SYSTEM/USER VALUE` | ✅ | 仅对 identity 列有意义 |

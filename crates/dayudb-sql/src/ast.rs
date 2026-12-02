@@ -598,6 +598,10 @@ pub enum AlterTableAction {
         if_exists: bool,
         cascade: bool,
     },
+    /// `ALTER TABLE ... DROP PRIMARY KEY`（约束名由执行期按表推断）。
+    DropPrimaryKey {
+        cascade: bool,
+    },
     ValidateConstraint(String),
     OwnerTo(String),
     RowSecurity {

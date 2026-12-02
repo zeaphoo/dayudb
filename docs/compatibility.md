@@ -265,6 +265,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `SHOW TRANSACTION READ ONLY` 与只读参数 `transaction_isolation`/`transaction_read_only`
 已支持（SQLAlchemy 连接初始化依赖）。
 
+`ALTER TABLE ... DROP PRIMARY KEY`（简写）已支持，等价于 `DROP CONSTRAINT <table>_pkey`。
+
 `LATERAL` 已支持（子查询与表函数）：右侧按左侧每行重建，`LEFT JOIN LATERAL ... ON true`
 保留左侧行；`LATERAL` 后跟普通表名报 `42601`，非 LATERAL 的相关引用报 `42P01`。
 
