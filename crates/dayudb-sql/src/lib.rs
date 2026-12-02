@@ -299,8 +299,10 @@ impl Session {
     #[must_use]
     pub fn with_lock_manager(engine: Arc<dyn Engine>, locks: Arc<LockManager>) -> Self {
         let pid = activity::register(dayudb_catalog::BOOTSTRAP_USER);
+        let mut ctx = exec::ExecContext::new(Arc::clone(&engine));
+        ctx.temp_schema = Some(format!("pg_temp_{pid}"));
         Self {
-            ctx: exec::ExecContext::new(Arc::clone(&engine)),
+            ctx,
             engine,
             locks,
             tx: None,
@@ -440,6 +442,29 @@ impl Session {
         self.pending_listen.clear();
         self.pending_notify.clear();
         self.savepoint_notify.clear();
+    }
+
+    /// 关闭会话：删除会话私有的临时 schema（表、索引、行与目录）。
+    pub fn close(&mut self) {
+        let Some(schema) = self.ctx.temp_schema.clone() else {
+            return;
+        };
+        let Ok(read) = self.engine.begin_read() else {
+            return;
+        };
+        let exists = dayudb_catalog::get_schema(&*read, &schema)
+            .map(|schema| schema.is_some())
+            .unwrap_or(false);
+        drop(read);
+        if !exists {
+            return;
+        }
+        let Ok(mut tx) = self.engine.begin_write() else {
+            return;
+        };
+        exec::set_temp_schema(Some(schema.clone()));
+        let _ = exec::drop_schema(&mut *tx, &self.ctx, &schema, true, true);
+        let _ = tx.commit();
     }
 
     /// 取走已提交、待投递的通知（协议层/嵌入式调用方负责真正发送）。
@@ -752,14 +777,18 @@ impl Session {
             .get("search_path")
             .cloned()
             .unwrap_or_else(|| "main".to_string());
-        exec::set_search_path(
-            search_path
-                .split(',')
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty())
-                .collect(),
-            self.ctx.user(),
-        );
+        let mut path: Vec<String> = search_path
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+        // 临时 schema 永远排在最前（PG 语义）；不存在时解析会跳过。
+        if let Some(schema) = self.ctx.temp_schema.clone() {
+            path.retain(|item| item != &schema);
+            path.insert(0, schema);
+        }
+        exec::set_temp_schema(self.ctx.temp_schema.clone());
+        exec::set_search_path(path, self.ctx.user());
         crate::value::set_date_style(settings.get("datestyle").map_or("ISO, MDY", String::as_str));
         self.ctx.set_settings(settings);
         if self.aborted
@@ -1432,6 +1461,8 @@ fn to_result(relation: exec::Relation) -> QueryResult {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // 兜底：会话对象销毁时删除临时 schema（正常路径由 `close()` 完成）。
+        self.close();
         activity::unregister(self.pid);
     }
 }

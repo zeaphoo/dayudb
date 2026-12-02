@@ -41,6 +41,8 @@ psql "host=127.0.0.1 port=7890 user=test dbname=test"
 
 - 线程-连接模型，无连接池与限流。
 - 未启用 TLS 时口令握手可能被嗅探。
+- `CREATE TEMP TABLE` 建在会话私有 schema `pg_temp_<pid>`，会话结束自动删除；进程异常退出会
+  留下 `pg_temp_*` 残留 schema（需手工 `DROP SCHEMA ... CASCADE`）。
 - `COPY` 支持文本（`\N` 表示 NULL）与 CSV（`WITH (FORMAT csv, HEADER, ...)`）格式；`BINARY` 不支持。
 - 取消请求通过关闭目标连接实现；长查询不会立即收到算子级取消。
 - `LISTEN/NOTIFY` 为单机内存实现，**事务提交时投递**（回滚丢弃），重启后监听注册与未投递通知丢失。

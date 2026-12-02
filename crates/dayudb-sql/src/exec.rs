@@ -11,6 +11,22 @@ static SEQUENCE_LOCK: Mutex<()> = Mutex::new(());
 thread_local! {
     static SEARCH_PATH: std::cell::RefCell<Vec<String>> =
         std::cell::RefCell::new(vec!["public".to_string()]);
+    /// 当前会话的临时 schema（`pg_temp_<pid>`）；用于拒绝跨会话访问。
+    static TEMP_SCHEMA: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 设置当前会话的临时 schema（每个语句开始时由 `Session` 刷新）。
+pub(crate) fn set_temp_schema(schema: Option<String>) {
+    TEMP_SCHEMA.with(|slot| *slot.borrow_mut() = schema);
+}
+
+fn temp_schema_name() -> Option<String> {
+    TEMP_SCHEMA.with(|slot| slot.borrow().clone())
+}
+
+/// 其他会话的临时 schema：目录里存在，但当前会话不可访问。
+fn is_foreign_temp_schema(schema: &str) -> bool {
+    schema.starts_with("pg_temp_") && temp_schema_name().as_deref() != Some(schema)
 }
 
 /// 把设置里的原始 `search_path` 展开成实际路径：`$user` 替换为当前用户。
@@ -169,6 +185,12 @@ fn relation_name_in_schema(table: &str, name: &str) -> String {
 }
 
 fn resolve_relation_read(tx: &dyn ReadTransaction, name: &str) -> Result<Option<String>> {
+    if let Some((schema, _)) = name.split_once('.') {
+        if is_foreign_temp_schema(schema) {
+            // 其他会话的临时表：对本会话不存在。
+            return Ok(None);
+        }
+    }
     if name.contains('.') {
         ensure_schema(tx, name)?;
         let canonical = canonical_relation_name(name);
@@ -198,12 +220,24 @@ fn resolve_relation_read(tx: &dyn ReadTransaction, name: &str) -> Result<Option<
 }
 
 fn resolve_relation_write(tx: &dyn ReadTransaction, name: &str) -> Result<String> {
+    if let Some((schema, _)) = name.split_once('.') {
+        if is_foreign_temp_schema(schema) {
+            return Err(Error::sql(
+                "3F000",
+                format!("schema \"{schema}\" does not exist"),
+            ));
+        }
+    }
     if name.contains('.') {
         let canonical = canonical_relation_name(name);
         ensure_schema(tx, &canonical)?;
         return Ok(canonical);
     }
     for schema in search_path() {
+        // 会话临时 schema 永远不是持久对象的创建目标（PG 同）。
+        if schema.starts_with("pg_temp_") {
+            continue;
+        }
         if matches!(schema.as_str(), "public" | "main") {
             return Ok(name.to_string());
         }
@@ -305,6 +339,8 @@ pub struct ExecContext {
     pub(crate) materialized_ctes: Vec<(String, Relation)>,
     /// 正在执行的 CTE（检测自引用）。
     active_ctes: Vec<String>,
+    /// `CREATE TEMP TABLE` 使用的会话私有 schema（`pg_temp_<pid>`）。
+    pub(crate) temp_schema: Option<String>,
     /// 查询/函数递归深度；防止无限递归把进程栈打爆。
     query_depth: usize,
     /// 当前会话参数快照，供 `current_setting` 读取。
@@ -324,6 +360,7 @@ impl ExecContext {
             ctes: Vec::new(),
             materialized_ctes: Vec::new(),
             active_ctes: Vec::new(),
+            temp_schema: None,
             query_depth: 0,
             settings: HashMap::new(),
         }
@@ -8154,6 +8191,7 @@ pub(crate) fn execute_mutation(
         ),
         Statement::CreateTable {
             name,
+            temp,
             columns,
             like,
             primary_key,
@@ -8166,6 +8204,7 @@ pub(crate) fn execute_mutation(
             tx,
             ctx,
             name,
+            temp,
             columns,
             like,
             primary_key,
@@ -8625,6 +8664,7 @@ fn create_table(
     tx: &mut dyn WriteTransaction,
     ctx: &ExecContext,
     name: String,
+    temp: bool,
     columns: Vec<ColumnDef>,
     like: Vec<LikeClause>,
     primary_key: Vec<String>,
@@ -8634,7 +8674,25 @@ fn create_table(
     partition_by: Option<(String, PartitionKind)>,
     if_not_exists: bool,
 ) -> Result<QueryResult> {
-    let name = resolve_relation_write(tx.as_read(), &name)?;
+    // TEMP 表放在会话私有 schema 里：同名表在不同会话之间互不可见。
+    let name = if temp {
+        let schema = ctx.temp_schema.clone().ok_or_else(|| {
+            Error::internal("CREATE TEMP TABLE requires a session-scoped temp schema")
+        })?;
+        if catalog::get_schema(tx.as_read(), &schema)?.is_none() {
+            let owner = ctx.user().to_string();
+            catalog::create_schema(
+                tx,
+                &catalog::Schema {
+                    name: schema.clone(),
+                    owner,
+                },
+            )?;
+        }
+        format!("{schema}.{}", name.trim_start_matches("pg_temp."))
+    } else {
+        resolve_relation_write(tx.as_read(), &name)?
+    };
     if catalog::get_table(tx.as_read(), &name)?.is_some()
         || catalog::get_view(tx.as_read(), &name)?.is_some()
     {
@@ -11258,7 +11316,7 @@ fn rename_schema(
     Ok(QueryResult::empty())
 }
 
-fn drop_schema(
+pub(crate) fn drop_schema(
     tx: &mut dyn WriteTransaction,
     ctx: &ExecContext,
     name: &str,

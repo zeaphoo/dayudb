@@ -1065,11 +1065,11 @@ impl Parser<'_> {
         if self.eat_word("policy") {
             return self.parse_create_policy();
         }
-        // TEMP/UNLOGGED 没有独立持久化/会话语义：按普通表处理（文档标注）。
-        let _temp = self.eat_word("temp") || self.eat_word("temporary");
+        // TEMP 建在会话私有 schema；UNLOGGED 仍按普通表处理（文档标注）。
+        let temp = self.eat_word("temp") || self.eat_word("temporary");
         let _unlogged = self.eat_word("unlogged");
         if self.eat_word("table") {
-            return self.parse_create_table();
+            return self.parse_create_table(temp);
         }
         if self.eat_word("view") {
             return self.parse_create_view(false);
@@ -1093,7 +1093,7 @@ impl Parser<'_> {
         ))
     }
 
-    fn parse_create_table(&mut self) -> Result<Statement> {
+    fn parse_create_table(&mut self, temp: bool) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.object_name()?;
         let mut columns = None;
@@ -1368,6 +1368,7 @@ impl Parser<'_> {
         };
         Ok(Statement::CreateTable {
             name,
+            temp,
             columns,
             like,
             primary_key,

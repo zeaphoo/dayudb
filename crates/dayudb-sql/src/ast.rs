@@ -29,6 +29,8 @@ pub enum Statement {
     },
     CreateTable {
         name: String,
+        /// `CREATE TEMP TABLE`：建在会话私有的 `pg_temp_<pid>` schema 里。
+        temp: bool,
         columns: Vec<ColumnDef>,
         /// `CREATE TABLE ... (LIKE source)`：复制源表列定义（不含约束/默认值）。
         like: Vec<LikeClause>,

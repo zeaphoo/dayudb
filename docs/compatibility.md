@@ -209,7 +209,9 @@ CSV 支持引号内的分隔符/换行、`""` 转义、按需最小加引号；�
 
 服务端文件 `COPY ... FROM/TO '<path>'`（需超级用户）、`CREATE TABLESPACE` /
 `TABLESPACE` 子句、`ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON`
-已支持（物理/存储参数为空操作）；`CREATE TEMP TABLE` 按普通表处理，**没有会话级隔离**；
+已支持（物理/存储参数为空操作）；`CREATE TEMP TABLE` 建在会话私有 schema `pg_temp_<pid>`
+（同名表跨会话互不冲突、其他会话按 `42P01` 处理、会话结束删除；`ON COMMIT DELETE ROWS/DROP`
+与异常退出残留清理未实现）；
 `GRANT/REVOKE ... ON SCHEMA` 在单 schema 下为空操作。
 
 `FROM ... AS x(a,b)`、`IS [NOT] TRUE/FALSE/UNKNOWN`、`0b/0o/0x` 字面量、
