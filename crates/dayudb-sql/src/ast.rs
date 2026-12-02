@@ -168,6 +168,11 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
+    /// `ALTER DOMAIN <name> <action>`。
+    AlterDomain {
+        name: String,
+        action: AlterDomainAction,
+    },
     CreateDomain {
         name: String,
         base: ColumnType,
@@ -300,7 +305,12 @@ pub enum Statement {
     Analyze {
         table: Option<String>,
     },
-    Vacuum,
+    /// `VACUUM [ANALYZE] [table]`：Fjall 无回收语义，`ANALYZE` 仍会真跑统计；
+    /// `FULL`/`FREEZE` 与未知选项在解析期报 `0A000`。
+    Vacuum {
+        analyze: bool,
+        table: Option<String>,
+    },
     Explain {
         analyze: bool,
         /// `EXPLAIN (COSTS OFF)`：省略 cost/rows。
@@ -542,6 +552,11 @@ pub struct PartitionBounds {
     pub from: Option<String>,
     pub to: Option<String>,
     pub values: Vec<String>,
+    /// `FOR VALUES WITH (MODULUS m, REMAINDER r)`。
+    pub modulus: Option<i64>,
+    pub remainder: Option<i64>,
+    /// `PARTITION OF ... DEFAULT`。
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -742,6 +757,27 @@ pub struct CopyStatement {
     /// 文件路径；`STDIN`/`STDOUT` 为 `None`（协议层处理）。
     pub path: Option<String>,
     pub options: crate::copy::CopyOptions,
+}
+
+/// `ALTER DOMAIN` 的动作。
+#[derive(Debug, Clone)]
+pub enum AlterDomainAction {
+    SetNotNull,
+    DropNotNull,
+    SetDefault(String),
+    DropDefault,
+    AddConstraint {
+        name: Option<String>,
+        expression: String,
+        not_valid: bool,
+    },
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+    },
+    ValidateConstraint(String),
+    RenameTo(String),
+    OwnerTo(String),
 }
 
 #[derive(Debug, Clone)]

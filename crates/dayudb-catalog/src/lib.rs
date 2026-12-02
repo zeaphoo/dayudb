@@ -637,6 +637,8 @@ impl Grant {
 pub enum PartitionKind {
     Range,
     List,
+    /// 哈希分区：`FOR VALUES WITH (MODULUS m, REMAINDER r)`。
+    Hash,
 }
 
 impl PartitionKind {
@@ -645,6 +647,7 @@ impl PartitionKind {
         match self {
             PartitionKind::Range => "RANGE",
             PartitionKind::List => "LIST",
+            PartitionKind::Hash => "HASH",
         }
     }
 
@@ -652,6 +655,7 @@ impl PartitionKind {
         match self {
             PartitionKind::Range => 0,
             PartitionKind::List => 1,
+            PartitionKind::Hash => 2,
         }
     }
 
@@ -659,6 +663,7 @@ impl PartitionKind {
         Ok(match tag {
             0 => PartitionKind::Range,
             1 => PartitionKind::List,
+            2 => PartitionKind::Hash,
             other => return Err(Error::Corrupted(format!("unknown partition kind {other}"))),
         })
     }
@@ -682,6 +687,12 @@ pub struct PartitionChild {
     pub to: Option<String>,
     /// LIST 的取值（SQL 字面量文本）。
     pub values: Vec<String>,
+    /// HASH 的 `MODULUS`。
+    pub modulus: Option<i64>,
+    /// HASH 的 `REMAINDER`。
+    pub remainder: Option<i64>,
+    /// `DEFAULT` 分区：兜住没有其它子表匹配的行。
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2059,6 +2070,11 @@ pub fn drop_enum(tx: &mut dyn WriteTransaction, name: &str) -> Result<bool> {
     Ok(true)
 }
 
+pub fn delete_domain(tx: &mut dyn WriteTransaction, name: &str) -> Result<()> {
+    tx.delete(&domain_key(name))?;
+    Ok(())
+}
+
 pub fn create_domain(tx: &mut dyn WriteTransaction, value: &DomainType) -> Result<()> {
     if get_domain(tx, &value.name)?.is_some() {
         return Err(Error::TypeExists(value.name.clone()));
@@ -2295,13 +2311,22 @@ fn encode_partition_child(value: &PartitionChild) -> Vec<u8> {
     for item in &value.values {
         push_str(&mut payload, item);
     }
-    encode_revisioned(PARTITION_CHILD_TYPE, 1, &payload)
+    // version 2：HASH 边界 + DEFAULT 标记
+    payload.push(u8::from(value.modulus.is_some()));
+    if let Some(modulus) = value.modulus {
+        payload.extend_from_slice(&modulus.to_be_bytes());
+    }
+    payload.push(u8::from(value.remainder.is_some()));
+    if let Some(remainder) = value.remainder {
+        payload.extend_from_slice(&remainder.to_be_bytes());
+    }
+    payload.push(u8::from(value.is_default));
+    encode_revisioned(PARTITION_CHILD_TYPE, 2, &payload)
 }
 
 fn decode_partition_child(bytes: &[u8]) -> Result<PartitionChild> {
-    let payload = decode_revisioned_version(bytes, PARTITION_CHILD_TYPE, 1)
-        .map_err(|error| Error::Corrupted(error.to_string()))?
-        .1;
+    let (version, payload) = decode_revisioned_version(bytes, PARTITION_CHILD_TYPE, 2)
+        .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let child = cursor.string()?;
     let parent = cursor.string()?;
@@ -2319,6 +2344,21 @@ fn decode_partition_child(bytes: &[u8]) -> Result<PartitionChild> {
     for _ in 0..count {
         values.push(cursor.string()?);
     }
+    let (modulus, remainder, is_default) = if version >= 2 {
+        let modulus = if cursor.u8()? == 0 {
+            None
+        } else {
+            Some(cursor.i64()?)
+        };
+        let remainder = if cursor.u8()? == 0 {
+            None
+        } else {
+            Some(cursor.i64()?)
+        };
+        (modulus, remainder, cursor.u8()? != 0)
+    } else {
+        (None, None, false)
+    };
     Ok(PartitionChild {
         child,
         parent,
@@ -2326,6 +2366,9 @@ fn decode_partition_child(bytes: &[u8]) -> Result<PartitionChild> {
         from,
         to,
         values,
+        modulus,
+        remainder,
+        is_default,
     })
 }
 

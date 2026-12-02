@@ -360,11 +360,8 @@ impl Parser<'_> {
             });
         }
         if self.eat_word("vacuum") {
-            // 维护语句：消费选项与表名，执行层为空操作（见 compatibility）。
-            while !matches!(self.peek(), TokenKind::Eof) && !self.tokens[self.pos].is_symbol(";") {
-                self.next();
-            }
-            return Ok(Statement::Vacuum);
+            let (analyze, table) = self.parse_vacuum_options()?;
+            return Ok(Statement::Vacuum { analyze, table });
         }
         if self.eat_word("analyze") {
             if self.eat_word("verbose") {
@@ -975,6 +972,14 @@ impl Parser<'_> {
             return self.parse_create_role(true);
         }
         if self.eat_word("tablespace") {
+            // Fjall 只有一个数据目录，没有物理位置分离；明确报错而不是假装接受。
+            return Err(Error::at(
+                "0A000",
+                "TABLESPACE is not supported: the data directory is the only storage location",
+                self.pos(),
+            ));
+        }
+        if self.eat_word("tablespace_disabled") {
             let name = self.object_name()?;
             if self.eat_word("with") {
                 // WITH (option = value, ...)
@@ -1150,44 +1155,21 @@ impl Parser<'_> {
         if self.eat_word("partition") {
             self.expect_word("of")?;
             let parent = self.object_name()?;
-            self.expect_word("for")?;
-            self.expect_word("values")?;
-            let bounds = if self.eat_word("from") {
-                self.expect_symbol("(")?;
-                let from = self.parse_expression_text()?;
-                self.expect_symbol(")")?;
-                self.expect_word("to")?;
-                self.expect_symbol("(")?;
-                let to = self.parse_expression_text()?;
-                self.expect_symbol(")")?;
-                PartitionBounds {
-                    kind: PartitionKind::Range,
-                    from: Some(from),
-                    to: Some(to),
-                    values: Vec::new(),
-                }
-            } else if self.eat_word("in") {
-                self.expect_symbol("(")?;
-                let mut values = Vec::new();
-                loop {
-                    values.push(self.parse_expression_text()?);
-                    if !self.eat_symbol(",") {
-                        break;
-                    }
-                }
-                self.expect_symbol(")")?;
+            // `PARTITION OF p DEFAULT`（没有 FOR VALUES）或 `FOR VALUES ...`。
+            let bounds = if self.eat_word("default") {
                 PartitionBounds {
                     kind: PartitionKind::List,
                     from: None,
                     to: None,
-                    values,
+                    values: Vec::new(),
+                    modulus: None,
+                    remainder: None,
+                    is_default: true,
                 }
             } else {
-                return Err(Error::at(
-                    "42601",
-                    "expected FROM or IN after FOR VALUES",
-                    self.pos(),
-                ));
+                self.expect_word("for")?;
+                self.expect_word("values")?;
+                self.parse_partition_bounds()?
             };
             return Ok(Statement::CreatePartition {
                 name,
@@ -1334,7 +1316,11 @@ impl Parser<'_> {
                 self.expect_symbol("(")?;
                 self.skip_option_list()?;
             } else if self.eat_word("tablespace") {
-                let _ = self.object_name()?;
+                return Err(Error::at(
+                    "0A000",
+                    "TABLESPACE is not supported: the data directory is the only storage location",
+                    self.pos(),
+                ));
             } else if self.eat_word("on") {
                 self.expect_word("commit")?;
                 if self.eat_word("preserve") || self.eat_word("delete") {
@@ -1352,10 +1338,12 @@ impl Parser<'_> {
                 PartitionKind::Range
             } else if self.eat_word("list") {
                 PartitionKind::List
+            } else if self.eat_word("hash") {
+                PartitionKind::Hash
             } else {
                 return Err(Error::at(
                     "0A000",
-                    "only PARTITION BY RANGE / LIST is supported",
+                    "only PARTITION BY RANGE / LIST / HASH is supported",
                     self.pos(),
                 ));
             };
@@ -2282,6 +2270,11 @@ impl Parser<'_> {
             let action = self.parse_alter_table_action()?;
             return Ok(Statement::AlterTable { table, action });
         }
+        if self.eat_word("domain") {
+            let name = self.object_name()?;
+            let action = self.parse_alter_domain_action()?;
+            return Ok(Statement::AlterDomain { name, action });
+        }
         if self.eat_word("type") {
             let name = self.object_name()?;
             if self.eat_word("add") {
@@ -2371,6 +2364,49 @@ impl Parser<'_> {
     }
 
     fn parse_partition_bounds(&mut self) -> Result<PartitionBounds> {
+        if self.eat_word("default") {
+            return Ok(PartitionBounds {
+                kind: PartitionKind::List,
+                from: None,
+                to: None,
+                values: Vec::new(),
+                modulus: None,
+                remainder: None,
+                is_default: true,
+            });
+        }
+        if self.eat_word("with") {
+            self.expect_symbol("(")?;
+            let mut modulus = None;
+            let mut remainder = None;
+            loop {
+                let option = self.ident()?;
+                match option.as_str() {
+                    "modulus" => modulus = Some(self.parse_i64_literal()?),
+                    "remainder" => remainder = Some(self.parse_i64_literal()?),
+                    other => {
+                        return Err(Error::at(
+                            "0A000",
+                            format!("partition bound option \"{other}\" is not supported"),
+                            self.pos(),
+                        ))
+                    }
+                }
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+            return Ok(PartitionBounds {
+                kind: PartitionKind::Hash,
+                from: None,
+                to: None,
+                values: Vec::new(),
+                modulus,
+                remainder,
+                is_default: false,
+            });
+        }
         if self.eat_word("from") {
             self.expect_symbol("(")?;
             let from = self.parse_expression_text()?;
@@ -2384,6 +2420,9 @@ impl Parser<'_> {
                 from: Some(from),
                 to: Some(to),
                 values: Vec::new(),
+                modulus: None,
+                remainder: None,
+                is_default: false,
             });
         }
         if self.eat_word("in") {
@@ -2401,6 +2440,9 @@ impl Parser<'_> {
                 from: None,
                 to: None,
                 values,
+                modulus: None,
+                remainder: None,
+                is_default: false,
             });
         }
         Err(Error::at(
@@ -2576,15 +2618,21 @@ impl Parser<'_> {
         }
         if self.eat_word("set") {
             if self.eat_symbol("(") {
-                self.skip_option_list()?;
-                return Ok(AlterTableAction::Noop("ALTER TABLE SET options".into()));
+                return Err(Error::at(
+                    "0A000",
+                    "storage parameters (WITH/SET (...)) are not supported by the LSM engine",
+                    self.pos(),
+                ));
             }
             if self.eat_word("schema") {
                 return Ok(AlterTableAction::SetSchema(self.object_name()?));
             }
             if self.eat_word("tablespace") {
-                let _ = self.object_name()?;
-                return Ok(AlterTableAction::Noop("ALTER TABLE SET TABLESPACE".into()));
+                return Err(Error::at(
+                    "0A000",
+                    "TABLESPACE is not supported: the data directory is the only storage location",
+                    self.pos(),
+                ));
             }
             if self.eat_word("logged") || self.eat_word("unlogged") {
                 return Ok(AlterTableAction::Noop("ALTER TABLE SET LOGGED".into()));
@@ -2597,8 +2645,11 @@ impl Parser<'_> {
         }
         if self.eat_word("reset") {
             if self.eat_symbol("(") {
-                self.skip_option_list()?;
-                return Ok(AlterTableAction::Noop("ALTER TABLE RESET options".into()));
+                return Err(Error::at(
+                    "0A000",
+                    "storage parameters (WITH/SET (...)) are not supported by the LSM engine",
+                    self.pos(),
+                ));
             }
             return Err(Error::at(
                 "42601",
@@ -2607,9 +2658,12 @@ impl Parser<'_> {
             ));
         }
         if self.eat_word("cluster") {
-            self.eat_word("on");
-            let _ = self.ident()?;
-            return Ok(AlterTableAction::Noop("ALTER TABLE CLUSTER ON".into()));
+            // `CLUSTER` 需要按索引物理重排；Fjall 下没有对应机制。
+            return Err(Error::at(
+                "0A000",
+                "CLUSTER / CLUSTER ON is not supported by the LSM engine",
+                self.pos(),
+            ));
         }
         if self.eat_word("alter") {
             self.eat_word("column");
@@ -2862,7 +2916,11 @@ impl Parser<'_> {
                 self.expect_symbol("(")?;
                 self.skip_option_list()?;
             } else if self.eat_word("tablespace") {
-                let _ = self.object_name()?;
+                return Err(Error::at(
+                    "0A000",
+                    "TABLESPACE is not supported: the data directory is the only storage location",
+                    self.pos(),
+                ));
             } else {
                 break;
             }
@@ -3118,6 +3176,131 @@ impl Parser<'_> {
         }
     }
 
+    /// `ALTER DOMAIN` 的动作。
+    fn parse_alter_domain_action(&mut self) -> Result<AlterDomainAction> {
+        if self.eat_word("set") {
+            if self.eat_word("not") {
+                self.expect_word("null")?;
+                return Ok(AlterDomainAction::SetNotNull);
+            }
+            self.expect_word("default")?;
+            // `ALTER DOMAIN ... SET DEFAULT <expr>`：expr 可以不带括号。
+            let start = self.pos;
+            while !matches!(self.peek(), TokenKind::Eof | TokenKind::Symbol(";")) {
+                self.next();
+            }
+            let expression = self.text_between(start, self.pos);
+            crate::parser::parse_expression(&expression)?;
+            return Ok(AlterDomainAction::SetDefault(expression));
+        }
+        if self.eat_word("drop") {
+            if self.eat_word("not") {
+                self.expect_word("null")?;
+                return Ok(AlterDomainAction::DropNotNull);
+            }
+            if self.eat_word("default") {
+                return Ok(AlterDomainAction::DropDefault);
+            }
+            self.expect_word("constraint")?;
+            let if_exists = self.parse_if_exists()?;
+            let name = self.ident()?;
+            self.parse_drop_behavior();
+            return Ok(AlterDomainAction::DropConstraint { name, if_exists });
+        }
+        if self.eat_word("add") {
+            let name = if self.eat_word("constraint") {
+                Some(self.ident()?)
+            } else {
+                None
+            };
+            self.expect_word("check")?;
+            let expression = self.parse_parenthesized_expression_text()?;
+            crate::parser::parse_expression(&expression)?;
+            let not_valid = if self.eat_word("not") {
+                self.expect_word("valid")?;
+                true
+            } else {
+                self.eat_word("valid");
+                false
+            };
+            return Ok(AlterDomainAction::AddConstraint {
+                name,
+                expression,
+                not_valid,
+            });
+        }
+        if self.eat_word("validate") {
+            self.expect_word("constraint")?;
+            return Ok(AlterDomainAction::ValidateConstraint(self.ident()?));
+        }
+        if self.eat_word("rename") {
+            self.expect_word("to")?;
+            return Ok(AlterDomainAction::RenameTo(self.ident()?));
+        }
+        if self.eat_word("owner") {
+            self.expect_word("to")?;
+            return Ok(AlterDomainAction::OwnerTo(self.ident()?));
+        }
+        Err(Error::at(
+            "42601",
+            "expected SET/DROP/ADD/VALIDATE/RENAME/OWNER after ALTER DOMAIN",
+            self.pos(),
+        ))
+    }
+
+    /// `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [(...)] [table]`。
+    ///
+    /// `FULL`/`FREEZE` 需要重写文件/冻结事务号，Fjall 下无法实现 → `0A000`；
+    /// 未知选项也报错，避免静默无操作。
+    fn parse_vacuum_options(&mut self) -> Result<(bool, Option<String>)> {
+        let mut analyze = false;
+        loop {
+            if self.eat_word("full") || self.eat_word("freeze") || self.eat_word("off") {
+                return Err(Error::at(
+                    "0A000",
+                    "VACUUM FULL/FREEZE is not supported",
+                    self.pos(),
+                ));
+            }
+            if self.eat_word("analyze") || self.eat_word("analyse") {
+                analyze = true;
+                continue;
+            }
+            if self.eat_word("verbose") {
+                continue;
+            }
+            if self.eat_symbol("(") {
+                loop {
+                    let option = self.ident()?;
+                    match option.as_str() {
+                        "analyze" | "analyse" => analyze = true,
+                        "verbose" => {}
+                        other => {
+                            return Err(Error::at(
+                                "0A000",
+                                format!("VACUUM option \"{other}\" is not supported"),
+                                self.pos(),
+                            ))
+                        }
+                    }
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+                continue;
+            }
+            break;
+        }
+        let table = if matches!(self.peek(), TokenKind::Eof) || self.tokens[self.pos].is_symbol(";")
+        {
+            None
+        } else {
+            Some(self.object_name()?)
+        };
+        Ok((analyze, table))
+    }
+
     fn parse_drop(&mut self) -> Result<Statement> {
         if self.eat_word("type") {
             let if_exists = self.parse_if_exists()?;
@@ -3249,11 +3432,11 @@ impl Parser<'_> {
             });
         }
         if self.eat_word("tablespace") {
-            let if_exists = self.parse_if_exists()?;
-            return Ok(Statement::DropTablespace {
-                name: self.object_name()?,
-                if_exists,
-            });
+            return Err(Error::at(
+                "0A000",
+                "TABLESPACE is not supported: the data directory is the only storage location",
+                self.pos(),
+            ));
         }
         if self.eat_word("table") {
             let if_exists = self.parse_if_exists()?;

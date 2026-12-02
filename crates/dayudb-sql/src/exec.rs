@@ -69,6 +69,31 @@ fn enum_expr_type(expr: &Expr, columns: &[ColumnMeta]) -> Option<String> {
     }
 }
 
+/// 目录 view 里的 `int2vector`/`oidvector` 列：允许被下标（历史宽松行为，psql `\d` 依赖）。
+fn catalog_vector_column(expr: &Expr, columns: &[ColumnMeta]) -> bool {
+    let Expr::Column(reference) = expr else {
+        return false;
+    };
+    let bare = reference.rsplit('.').next().unwrap_or(reference);
+    let Some(column) = columns
+        .iter()
+        .find(|column| column.name == *reference || column.name == bare)
+    else {
+        return false;
+    };
+    if matches!(
+        column.declared.name.as_deref(),
+        Some("int2vector" | "oidvector" | "regproc" | "regclass" | "regtype")
+    ) {
+        return true;
+    }
+    // 目录 view 里以文本投影的向量列（psql 的 `\d` 会对它们下标）。
+    matches!(
+        column.name.as_str(),
+        "indkey" | "indcollation" | "indclass" | "indoption" | "proargtypes" | "proallargtypes"
+    )
+}
+
 /// `ORDER BY` 键：枚举列按定义顺序排名排序（NULL 保持原值）。
 fn enum_order_key(expr: &Expr, columns: &[ColumnMeta], value: Value) -> Value {
     if value.is_null() {
@@ -3163,6 +3188,35 @@ fn collect_aggregate_keys<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+/// `MIN`/`MAX` 作用在枚举列上时按定义顺序选标签（PG 的 `pg_enum.enumsortorder`）。
+fn enum_aggregate_value(
+    name: &str,
+    values: &[Value],
+    arg: Option<&Expr>,
+    columns: &[ColumnMeta],
+) -> Option<Value> {
+    let expr = arg?;
+    let enum_name = enum_expr_type(expr, columns)?;
+    let mut best: Option<(i64, Value)> = None;
+    for value in values.iter().filter(|value| !value.is_null()) {
+        let rank = enum_rank(&enum_name, &value.format())?;
+        let replace = match best {
+            None => true,
+            Some((current, _)) => {
+                if name == "min" {
+                    rank < current
+                } else {
+                    rank > current
+                }
+            }
+        };
+        if replace {
+            best = Some((rank, value.clone()));
+        }
+    }
+    Some(best.map_or(Value::Null, |(_, value)| value))
+}
+
 /// 聚合函数的求值核心；`compute_aggregates` 与窗口函数共用。
 fn aggregate_from_values(name: &str, values: &[Value], delimiters: &[Value]) -> Result<Value> {
     let value = match name {
@@ -3344,7 +3398,14 @@ fn compute_aggregates(
             values = sorted_values;
             delimiters = sorted_delimiters;
         }
-        let value = aggregate_from_values(name, &values, &delimiters)?;
+        let value = if matches!(name.as_str(), "min" | "max") {
+            match enum_aggregate_value(name, &values, args.first(), columns) {
+                Some(value) => value,
+                None => aggregate_from_values(name, &values, &delimiters)?,
+            }
+        } else {
+            aggregate_from_values(name, &values, &delimiters)?
+        };
         result.insert(format!("{expr:?}"), value);
     }
     Ok(result)
@@ -3458,8 +3519,18 @@ fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> 
             let kind = static_array_kind(base, env.columns);
             let value = eval(base, env, ctx, params)?;
             let Some(kind) = kind else {
-                // 非数组基值：保持历史宽松行为（psql introspection 的 `int2vector[0]`）。
-                return Ok(value);
+                // 非数组基值：只对目录 view 的 int2vector/oidvector 家族保持宽松
+                // （psql 的 `\d` 依赖 `indkey[0]` 这类写法）；其余类型明确报错。
+                if catalog_vector_column(base, env.columns) {
+                    return Ok(value);
+                }
+                return Err(Error::sql(
+                    "42804",
+                    format!(
+                        "cannot subscript type {} because it is not an array",
+                        value.type_name()
+                    ),
+                ));
             };
             let position = eval(index, env, ctx, params)?;
             let position = match position {
@@ -8578,6 +8649,7 @@ pub(crate) fn execute_mutation(
             checks,
         } => create_domain_type(tx, ctx, name, base, not_null, default, checks),
         Statement::DropDomain { name, if_exists } => drop_domain_type(tx, ctx, &name, if_exists),
+        Statement::AlterDomain { name, action } => alter_domain(tx, ctx, &name, action),
         Statement::CreateFunction {
             name,
             args,
@@ -8665,18 +8737,16 @@ fn resolve_column_type(tx: &dyn ReadTransaction, column: &ColumnDef) -> Result<R
         });
     }
     if let Some(domain) = catalog::get_domain(tx, type_name)? {
-        // 域的 CHECK 用 `VALUE` 指代被约束的值，这里重写成列名。
-        let checks = domain
-            .checks
-            .iter()
-            .map(|check| rewrite_identifiers(check, "value", &column.name))
-            .collect::<Result<Vec<_>>>()?;
+        // 域约束在写入时按**当前**域定义校验（`validate_domain_values`），不复制到列上：
+        // 复制会在 `ALTER DOMAIN ADD/DROP CONSTRAINT` 之后留下过时的约束。
         return Ok(ResolvedColumn {
             ty: domain.base,
             type_ref: Some(format!("d:{type_name}")),
-            default: column.default.clone().or(domain.default.clone()),
-            not_null: column.not_null || domain.not_null,
-            checks,
+            default: column.default.clone(),
+            // 域 NOT NULL 也在写入时动态校验：不复制到列上，`ALTER DOMAIN DROP NOT NULL`
+            // 才能对已有列生效（列自身的 NOT NULL 仍保留）。
+            not_null: column.not_null,
+            checks: Vec::new(),
         });
     }
     Err(Error::sql(
@@ -9816,6 +9886,29 @@ fn decode_default(table: &Table, index: usize) -> Result<Option<Expr>> {
         .transpose()
 }
 
+/// 域自带的 DEFAULT：列没有自己的默认值时回退到当前域定义（`ALTER DOMAIN SET DEFAULT`
+/// 因此对已存在的列也生效）。
+fn decode_domain_default(
+    tx: &dyn ReadTransaction,
+    table: &Table,
+    index: usize,
+) -> Result<Option<Expr>> {
+    let Some(reference) = table.columns[index].type_ref.as_deref() else {
+        return Ok(None);
+    };
+    let Some(name) = reference.strip_prefix("d:") else {
+        return Ok(None);
+    };
+    let Some(domain) = catalog::get_domain(tx, name)? else {
+        return Ok(None);
+    };
+    domain
+        .default
+        .as_deref()
+        .map(crate::parser::parse_expression)
+        .transpose()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert(
     tx: &mut dyn WriteTransaction,
@@ -9947,6 +10040,8 @@ fn insert(
             for (index, _) in table.columns.iter().enumerate() {
                 if let Some(default) = decode_default(&table, index)? {
                     values[index] = eval(&default, &env, ctx, params)?;
+                } else if let Some(default) = decode_domain_default(tx.as_read(), &table, index)? {
+                    values[index] = eval(&default, &env, ctx, params)?;
                 }
             }
         } else {
@@ -9989,6 +10084,10 @@ fn insert(
                 if !targets.contains(&index) {
                     if let Some(default) = decode_default(&table, index)? {
                         values[index] = eval(&default, &env, ctx, params)?;
+                    } else if let Some(default) =
+                        decode_domain_default(tx.as_read(), &table, index)?
+                    {
+                        values[index] = eval(&default, &env, ctx, params)?;
                     }
                 }
             }
@@ -10007,6 +10106,7 @@ fn insert(
             values[*index] = coerce_column(eval(expression, &env, ctx, params)?, column)?;
         }
         validate_enum_values(tx.as_read(), &table, &values)?;
+        validate_domain_values(tx, ctx, &table, &values)?;
         validate_row(&table, &values)?;
         evaluate_checks(&table, &checks, &values, ctx, params)?;
 
@@ -10407,6 +10507,7 @@ fn update(
             continue;
         }
         validate_enum_values(tx.as_read(), &table, &values)?;
+        validate_domain_values(tx, ctx, &table, &values)?;
         validate_row(&table, &values)?;
         evaluate_checks(&table, &checks, &values, ctx, params)?;
         if let Some(policy) = check_policy.as_ref() {
@@ -12057,6 +12158,203 @@ fn create_enum_type(
     Ok(QueryResult::empty())
 }
 
+/// 使用某个域的列（表名 → 列下标）。
+fn domain_usages(tx: &dyn ReadTransaction, domain: &str) -> Result<Vec<(Table, Vec<usize>)>> {
+    let reference = format!("d:{domain}");
+    let mut usages = Vec::new();
+    for table in catalog::list_tables(tx)? {
+        let indices: Vec<usize> = table
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| column.type_ref.as_deref() == Some(reference.as_str()))
+            .map(|(index, _)| index)
+            .collect();
+        if !indices.is_empty() {
+            usages.push((table, indices));
+        }
+    }
+    Ok(usages)
+}
+
+/// `ALTER DOMAIN <name> ...`。
+fn alter_domain(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    name: &str,
+    action: crate::ast::AlterDomainAction,
+) -> Result<QueryResult> {
+    use crate::ast::AlterDomainAction;
+    let name = resolve_relation_write(tx.as_read(), name)?;
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to alter domain"));
+    }
+    let Some(mut domain) = catalog::get_domain(tx.as_read(), &name)? else {
+        return Err(Error::sql(
+            "42704",
+            format!("type \"{name}\" does not exist"),
+        ));
+    };
+    match action {
+        AlterDomainAction::SetNotNull => {
+            for (table, indices) in domain_usages(tx.as_read(), &name)? {
+                for (_, row) in scan_rows(tx.as_read(), &table)? {
+                    if indices.iter().any(|index| row[*index].is_null()) {
+                        return Err(Error::sql(
+                            "23502",
+                            format!(
+                                "column of table \"{}\" contains null values (domain {name} NOT NULL)",
+                                table.name
+                            ),
+                        ));
+                    }
+                }
+            }
+            domain.not_null = true;
+            catalog::put_domain(tx, &domain)?;
+        }
+        AlterDomainAction::DropNotNull => {
+            domain.not_null = false;
+            catalog::put_domain(tx, &domain)?;
+        }
+        AlterDomainAction::SetDefault(text) => {
+            domain.default = Some(text);
+            catalog::put_domain(tx, &domain)?;
+        }
+        AlterDomainAction::DropDefault => {
+            domain.default = None;
+            catalog::put_domain(tx, &domain)?;
+        }
+        AlterDomainAction::AddConstraint {
+            name: constraint,
+            expression,
+            not_valid,
+        } => {
+            let base = name.rsplit('.').next().unwrap_or(&name).to_string();
+            let check = match constraint {
+                Some(constraint) => format!("{} {} CHECK ({expression})", base, constraint),
+                None => expression.clone(),
+            };
+            let _ = check;
+            if !not_valid {
+                validate_domain_rows(tx, ctx, &name, &expression)?;
+            }
+            domain.checks.push(expression);
+            catalog::put_domain(tx, &domain)?;
+        }
+        AlterDomainAction::DropConstraint {
+            name: constraint,
+            if_exists,
+        } => {
+            let base = name.rsplit('.').next().unwrap_or(&name).to_string();
+            let position = (0..domain.checks.len()).find(|index| {
+                format!("{base}_check{index}") == constraint
+                    || format!("{}_check{index}", base.replace('.', "_")) == constraint
+            });
+            match position {
+                Some(position) => {
+                    domain.checks.remove(position);
+                    catalog::put_domain(tx, &domain)?;
+                }
+                None => {
+                    if if_exists {
+                        return Ok(QueryResult::empty());
+                    }
+                    return Err(Error::sql(
+                        "42704",
+                        format!("constraint \"{constraint}\" for domain {name} does not exist"),
+                    ));
+                }
+            }
+        }
+        AlterDomainAction::ValidateConstraint(constraint) => {
+            let base = name.rsplit('.').next().unwrap_or(&name).to_string();
+            let position = (0..domain.checks.len()).find(|index| {
+                format!("{base}_check{index}") == constraint
+                    || format!("{}_check{index}", base.replace('.', "_")) == constraint
+            });
+            let Some(position) = position else {
+                return Err(Error::sql(
+                    "42704",
+                    format!("constraint \"{constraint}\" for domain {name} does not exist"),
+                ));
+            };
+            let expression = domain.checks[position].clone();
+            validate_domain_rows(tx, ctx, &name, &expression)?;
+        }
+        AlterDomainAction::RenameTo(new) => {
+            let new_name = resolve_relation_write(tx.as_read(), &new)?;
+            if catalog::get_enum(tx.as_read(), &new_name)?.is_some()
+                || catalog::get_domain(tx.as_read(), &new_name)?.is_some()
+            {
+                return Err(Error::sql(
+                    "42710",
+                    format!("type \"{new_name}\" already exists"),
+                ));
+            }
+            // 引用列的类型引用与声明名一起改名。
+            for (mut table, indices) in domain_usages(tx.as_read(), &name)? {
+                for index in indices {
+                    table.columns[index].type_ref = Some(format!("d:{new_name}"));
+                    table.columns[index].declared_type = new_name.clone();
+                }
+                catalog::put_table(tx, &table)?;
+            }
+            catalog::delete_domain(tx, &name)?;
+            domain.name = new_name;
+            catalog::put_domain(tx, &domain)?;
+        }
+        AlterDomainAction::OwnerTo(_) => {
+            return Err(Error::sql(
+                "0A000",
+                "ALTER DOMAIN ... OWNER TO is not supported",
+            ));
+        }
+    }
+    Ok(QueryResult::empty())
+}
+
+/// 校验所有引用该域的行满足域 CHECK。
+fn validate_domain_rows(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    domain: &str,
+    expression: &str,
+) -> Result<()> {
+    for (table, indices) in domain_usages(tx.as_read(), domain)? {
+        let columns = table_column_meta(&table, Some(table.name.clone()));
+        for index in indices {
+            let column_name = table.columns[index].name.clone();
+            let rewritten = crate::parser::parse_expression(&rewrite_identifiers(
+                expression,
+                "value",
+                &column_name,
+            )?)?;
+            for (key, row) in scan_rows(tx.as_read(), &table)? {
+                let env = Env {
+                    columns: &columns,
+                    row: &row,
+                    outer: None,
+                };
+                if eval(&rewritten, &env, ctx, &[])?.truth() != Some(true) {
+                    return Err(Error::sql(
+                        "23514",
+                        format!(
+                            "value for domain {domain} violates check constraint \"{domain}_check\""
+                        ),
+                    )
+                    .with_detail(format!(
+                        "Failing row: table \"{}\" row {}",
+                        table.name,
+                        String::from_utf8_lossy(&key)
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn create_domain_type(
     tx: &mut dyn WriteTransaction,
     ctx: &ExecContext,
@@ -13184,6 +13482,62 @@ fn fire_triggers(
 }
 
 // ---------------------------------------------------------------------------
+// 域约束的动态校验
+// ---------------------------------------------------------------------------
+
+/// 按**当前**域定义校验 NOT NULL 与 CHECK（`VALUE` → 列名）。
+///
+/// 域约束不复制到列上，因此 `ALTER DOMAIN ADD/DROP CONSTRAINT` 立即对所有引用列生效，
+/// 也不会因为复制而残留过时约束。
+fn validate_domain_values(
+    tx: &mut dyn WriteTransaction,
+    ctx: &mut ExecContext,
+    table: &Table,
+    values: &[Value],
+) -> Result<()> {
+    for (index, column) in table.columns.iter().enumerate() {
+        let Some(reference) = column.type_ref.as_deref() else {
+            continue;
+        };
+        let Some(name) = reference.strip_prefix("d:") else {
+            continue;
+        };
+        let Some(domain) = catalog::get_domain(tx.as_read(), name)? else {
+            continue;
+        };
+        if domain.not_null && values[index].is_null() {
+            return Err(Error::sql(
+                "23502",
+                format!("domain {name} does not allow null values"),
+            ));
+        }
+        if values[index].is_null() || domain.checks.is_empty() {
+            continue;
+        }
+        let columns = table_column_meta(table, Some(table.name.clone()));
+        for check in &domain.checks {
+            let rewritten = crate::parser::parse_expression(&rewrite_identifiers(
+                check,
+                "value",
+                &column.name,
+            )?)?;
+            let env = Env {
+                columns: &columns,
+                row: values,
+                outer: None,
+            };
+            if eval(&rewritten, &env, ctx, &[])?.truth() != Some(true) {
+                return Err(Error::sql(
+                    "23514",
+                    format!("value for domain {name} violates check constraint"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // 分区表
 // ---------------------------------------------------------------------------
 
@@ -13224,6 +13578,11 @@ fn attach_partition(
             format!("\"{}\" is not a partitioned table", parent.name),
         )
     })?;
+    // DEFAULT 分区没有自己的边界类型：沿用父表的 kind。
+    let mut bounds = bounds;
+    if bounds.is_default {
+        bounds.kind = key.kind;
+    }
     if key.kind != bounds.kind {
         return Err(Error::sql(
             "42601",
@@ -13268,6 +13627,10 @@ fn attach_partition(
                 quote_ident_text(&key.column)
             )
         }
+        PartitionKind::List if bounds.is_default => {
+            // DEFAULT 分区：允许任何行；真正的「不得属于其它分区」在插入时保证。
+            "TRUE".to_string()
+        }
         PartitionKind::List => {
             if bounds.values.is_empty() {
                 return Err(Error::sql(
@@ -13281,6 +13644,24 @@ fn attach_partition(
                 bounds.values.join(", ")
             )
         }
+        PartitionKind::Hash => {
+            let (Some(modulus), Some(remainder)) = (bounds.modulus, bounds.remainder) else {
+                return Err(Error::sql(
+                    "42601",
+                    "HASH partition needs MODULUS and REMAINDER",
+                ));
+            };
+            if modulus <= 0 || remainder < 0 || remainder >= modulus {
+                return Err(Error::sql(
+                    "22023",
+                    "HASH partition MODULUS/REMAINDER is invalid",
+                ));
+            }
+            // 校验用与路由一致的哈希（表达式里没有 hash 函数，这里用 false 占位，
+            // 实际行校验在下面按 Value 计算）。
+            let _ = (modulus, remainder);
+            "TRUE".to_string()
+        }
     };
     let mut attached = child;
     let check = CheckConstraint {
@@ -13290,7 +13671,29 @@ fn attach_partition(
     };
     let parsed = crate::parser::parse_expression(&check.expression)?;
     let columns = table_column_meta(&attached, None);
+    let key_index = attached
+        .column(&key.column)
+        .map(|(index, _)| index)
+        .ok_or_else(|| Error::sql("42703", "partition column does not exist"))?;
     for (_, row) in scan_rows(tx.as_read(), &attached)? {
+        if bounds.kind == PartitionKind::Hash {
+            let (Some(modulus), Some(remainder)) = (bounds.modulus, bounds.remainder) else {
+                return Err(Error::sql(
+                    "42601",
+                    "HASH partition needs MODULUS and REMAINDER",
+                ));
+            };
+            if hash_partition_slot(&row[key_index], modulus) != remainder {
+                return Err(Error::sql(
+                    "23514",
+                    format!(
+                        "partition \"{}\" contains a row that violates the partition bound",
+                        attached.name
+                    ),
+                ));
+            }
+            continue;
+        }
         let env = Env {
             columns: &columns,
             row: &row,
@@ -13317,6 +13720,9 @@ fn attach_partition(
             from: bounds.from,
             to: bounds.to,
             values: bounds.values,
+            modulus: bounds.modulus,
+            remainder: bounds.remainder,
+            is_default: bounds.is_default,
         },
     )?;
     Ok(QueryResult::empty())
@@ -13376,6 +13782,11 @@ fn create_partition(
             format!("\"{}\" is not a partitioned table", parent.name),
         )
     })?;
+    // DEFAULT 分区没有自己的边界类型：沿用父表 kind。
+    let mut bounds = bounds;
+    if bounds.is_default {
+        bounds.kind = key.kind;
+    }
     if key.kind != bounds.kind {
         return Err(Error::sql(
             "42601",
@@ -13400,41 +13811,65 @@ fn create_partition(
         policies: Vec::new(),
     };
     // 用 CHECK 把分区边界写死在子表上，直接写子表也会被拦下。
-    let bound_check = match bounds.kind {
-        PartitionKind::Range => {
-            let from = bounds
-                .from
-                .as_deref()
-                .ok_or_else(|| Error::sql("42601", "RANGE partition needs FROM"))?;
-            let to = bounds
-                .to
-                .as_deref()
-                .ok_or_else(|| Error::sql("42601", "RANGE partition needs TO"))?;
-            format!(
-                "{} >= ({from}) AND {} < ({to})",
-                quote_ident_text(&key.column),
-                quote_ident_text(&key.column)
-            )
-        }
-        PartitionKind::List => {
-            if bounds.values.is_empty() {
-                return Err(Error::sql(
-                    "42601",
-                    "LIST partition needs at least one value",
-                ));
+    // HASH / DEFAULT 的边界无法用 SQL 表达式表达（依赖内部哈希），不生成 CHECK；
+    // 父表路由仍然只写入正确的子表（文档标注直接写子表不做校验）。
+    let bound_check = if bounds.is_default {
+        None
+    } else {
+        match bounds.kind {
+            PartitionKind::Range => Some({
+                let from = bounds
+                    .from
+                    .as_deref()
+                    .ok_or_else(|| Error::sql("42601", "RANGE partition needs FROM"))?;
+                let to = bounds
+                    .to
+                    .as_deref()
+                    .ok_or_else(|| Error::sql("42601", "RANGE partition needs TO"))?;
+                format!(
+                    "{} >= ({from}) AND {} < ({to})",
+                    quote_ident_text(&key.column),
+                    quote_ident_text(&key.column)
+                )
+            }),
+            PartitionKind::List if bounds.is_default => None,
+            PartitionKind::List => {
+                if bounds.values.is_empty() {
+                    return Err(Error::sql(
+                        "42601",
+                        "LIST partition needs at least one value",
+                    ));
+                }
+                Some(format!(
+                    "{} IN ({})",
+                    quote_ident_text(&key.column),
+                    bounds.values.join(", ")
+                ))
             }
-            format!(
-                "{} IN ({})",
-                quote_ident_text(&key.column),
-                bounds.values.join(", ")
-            )
+            PartitionKind::Hash => {
+                let (Some(modulus), Some(remainder)) = (bounds.modulus, bounds.remainder) else {
+                    return Err(Error::sql(
+                        "42601",
+                        "HASH partition needs MODULUS and REMAINDER",
+                    ));
+                };
+                if modulus <= 0 || remainder < 0 || remainder >= modulus {
+                    return Err(Error::sql(
+                        "22023",
+                        "HASH partition MODULUS/REMAINDER is invalid",
+                    ));
+                }
+                None
+            }
         }
     };
-    child.checks.push(catalog::CheckConstraint {
-        name: format!("{name}_partition_bound"),
-        expression: bound_check,
-        validated: true,
-    });
+    if let Some(expression) = bound_check {
+        child.checks.push(catalog::CheckConstraint {
+            name: format!("{name}_partition_bound"),
+            expression,
+            validated: true,
+        });
+    }
     catalog::create_table(tx, &child)?;
     if child.primary_key.is_empty() {
         catalog::put_rowid_counter(tx, &child.name, 0)?;
@@ -13448,6 +13883,9 @@ fn create_partition(
             from: bounds.from,
             to: bounds.to,
             values: bounds.values,
+            modulus: bounds.modulus,
+            remainder: bounds.remainder,
+            is_default: bounds.is_default,
         },
     )?;
     Ok(QueryResult::empty())
@@ -13467,7 +13905,17 @@ fn partition_contains(
     if value.is_null() {
         return Ok(false);
     }
+    if child.is_default {
+        // DEFAULT 分区是否命中由 routPartition 兜底判断（见 `route_partition`）。
+        return Ok(false);
+    }
     match child.kind {
+        PartitionKind::Hash => {
+            let (Some(modulus), Some(remainder)) = (child.modulus, child.remainder) else {
+                return Ok(false);
+            };
+            Ok(hash_partition_slot(value, modulus) == remainder)
+        }
         PartitionKind::List => {
             for text in &child.values {
                 let bound = partition_bound_value(ctx, text, params)?;
@@ -13674,6 +14122,10 @@ fn partition_child_may_match(
     constraints: &PruneConstraints,
     params: &[Value],
 ) -> Result<bool> {
+    // DEFAULT 分区可能兜住任何值；HASH 分区没有可用的边界条件 → 不裁剪。
+    if child.is_default || child.kind == PartitionKind::Hash {
+        return Ok(true);
+    }
     match child.kind {
         PartitionKind::List => {
             if constraints.equals.is_empty() {
@@ -13732,6 +14184,7 @@ fn partition_child_may_match(
             }
             Ok(true)
         }
+        PartitionKind::Hash => Ok(true),
     }
 }
 
@@ -13773,12 +14226,30 @@ fn route_partition(
             format!("partition column \"{}\" does not exist", key.column),
         )
     })?;
-    for child in catalog::list_partition_children(tx.as_read(), &parent.name)? {
-        if partition_contains(ctx, &child, &values[index], params)? {
-            return Ok(Some(child.child));
+    let children = catalog::list_partition_children(tx.as_read(), &parent.name)?;
+    for child in &children {
+        if !child.is_default && partition_contains(ctx, child, &values[index], params)? {
+            return Ok(Some(child.child.clone()));
         }
     }
-    Ok(None)
+    // 没有子表命中时落到 DEFAULT 分区。
+    Ok(children
+        .into_iter()
+        .find(|child| child.is_default)
+        .map(|child| child.child))
+}
+
+/// HASH 分区的槽位：`hash(value) % modulus`（哈希函数与 PG 不同，属实现细节）。
+fn hash_partition_slot(value: &Value, modulus: i64) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.format().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if modulus <= 0 {
+        return 0;
+    }
+    (hash % modulus as u64) as i64
 }
 
 // ---------------------------------------------------------------------------
@@ -16362,6 +16833,14 @@ fn explain_query(
         }
     }
     Ok(())
+}
+
+/// `VACUUM ANALYZE` 复用 `ANALYZE` 的实现。
+pub(crate) fn analyze_statement(
+    tx: &mut dyn WriteTransaction,
+    table: Option<&str>,
+) -> Result<QueryResult> {
+    analyze(tx, table)
 }
 
 fn analyze(tx: &mut dyn WriteTransaction, table: Option<&str>) -> Result<QueryResult> {

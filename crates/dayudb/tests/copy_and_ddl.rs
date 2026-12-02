@@ -50,7 +50,7 @@ fn copy_from_and_to_file() {
 }
 
 #[test]
-fn schema_grant_tablespace_and_alter_set_are_accepted() {
+fn schema_grant_and_storage_options() {
     let (_dir, database) = open();
     let mut session = database.connect();
     session
@@ -62,22 +62,19 @@ fn schema_grant_tablespace_and_alter_set_are_accepted() {
     session
         .execute("REVOKE ALL ON SCHEMA public FROM public", &[])
         .unwrap();
-    session
-        .execute("CREATE TABLESPACE ts LOCATION ''", &[])
-        .unwrap();
-    session
-        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY) TABLESPACE ts", &[])
-        .unwrap();
-    session
-        .execute("ALTER TABLE t SET (fillfactor = 70)", &[])
-        .unwrap();
-    session
-        .execute("ALTER TABLE t RESET (fillfactor)", &[])
-        .unwrap();
-    session
-        .execute("ALTER TABLE t SET TABLESPACE ts", &[])
-        .unwrap();
-    session.execute("DROP TABLESPACE ts", &[]).unwrap();
+    // 表空间与存储参数在 LSM 引擎下没有对应实现：明确 0A000，不假装接受。
+    for sql in [
+        "CREATE TABLESPACE ts LOCATION ''",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY) TABLESPACE ts",
+        "ALTER TABLE t SET (fillfactor = 70)",
+        "ALTER TABLE t RESET (fillfactor)",
+        "ALTER TABLE t SET TABLESPACE ts",
+        "ALTER TABLE t CLUSTER ON t_pkey",
+        "DROP TABLESPACE ts",
+    ] {
+        let error = session.execute(sql, &[]).unwrap_err();
+        assert_eq!(error.sqlstate(), "0A000", "{sql}");
+    }
     session
         .execute("SET allow_in_place_tablespaces = true", &[])
         .unwrap();

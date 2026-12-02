@@ -1181,6 +1181,9 @@ fn empty_relation(alias: Option<&str>, name: &str) -> Relation {
 }
 
 fn partition_bound_text(child: &catalog::PartitionChild) -> String {
+    if child.is_default {
+        return "DEFAULT".to_string();
+    }
     match child.kind {
         catalog::PartitionKind::Range => format!(
             "FOR VALUES FROM ({}) TO ({})",
@@ -1190,6 +1193,11 @@ fn partition_bound_text(child: &catalog::PartitionChild) -> String {
         catalog::PartitionKind::List => {
             format!("FOR VALUES IN ({})", child.values.join(", "))
         }
+        catalog::PartitionKind::Hash => format!(
+            "FOR VALUES WITH (MODULUS {}, REMAINDER {})",
+            child.modulus.unwrap_or(0),
+            child.remainder.unwrap_or(0)
+        ),
     }
 }
 

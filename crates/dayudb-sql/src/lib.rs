@@ -1173,7 +1173,24 @@ impl Session {
                     affected: 0,
                 })
             }
-            ast::Statement::Vacuum => Ok(QueryResult::empty()),
+            ast::Statement::Vacuum { analyze, table } => {
+                // Fjall 没有回收语义：普通 VACUUM 是空操作；`VACUUM ANALYZE` 真跑统计。
+                if !analyze {
+                    return Ok(QueryResult::empty());
+                }
+                let Some(tx) = self.tx.as_mut() else {
+                    // 自动提交：借一个写事务跑 ANALYZE。
+                    let mut tx = txn::BufferedTxn::new(
+                        Arc::clone(&self.engine),
+                        Arc::clone(&self.locks),
+                        ast::Isolation::ReadCommitted,
+                    )?;
+                    let result = exec::analyze_statement(&mut tx, table.as_deref())?;
+                    self.commit_tx(tx)?;
+                    return Ok(result);
+                };
+                exec::analyze_statement(tx, table.as_deref())
+            }
             ast::Statement::LockTable {
                 tables,
                 mode,

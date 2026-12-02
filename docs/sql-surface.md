@@ -67,14 +67,14 @@
 | | `CREATE/DROP SEQUENCE`、`nextval`/`currval`/`setval` | ✅ | |
 | | `CREATE [OR REPLACE] FUNCTION`（`sql`/`plpgsql` 子集） | ✅ | 支持 `AS '...'` 与 `RETURN expression`；接受 `PARALLEL`/`LEAKPROOF`/`COST`/`ROWS`/`WINDOW`；无 `DECLARE`/循环/异常/`RAISE`；无重载 |
 | | `CREATE/DROP TRIGGER` | ✅ | 仅 `FOR EACH ROW`；BEFORE 不能改写行 |
-| | `CREATE TYPE ... AS ENUM` / `CREATE DOMAIN` | ◐ | 存储为基类型（ENUM 即 `TEXT`），写入校验成员/域约束（`CHECK`/`NOT NULL`/`DEFAULT`）；**枚举顺序**用于 `ORDER BY` 与 `<`/`<=`/`>`/`>=`（`pg_enum.enumsortorder`）；`ALTER TYPE ... ADD VALUE [IF NOT EXISTS] [BEFORE|AFTER]` 与 `RENAME VALUE` 已支持。**限制**：`MIN/MAX` 聚合仍按文本比较；无 `ALTER DOMAIN`、`DROP VALUE`；`CREATE TYPE/DOMAIN` 需超级用户 |
+| | `CREATE TYPE ... AS ENUM` / `CREATE DOMAIN`、`ALTER TYPE`、`ALTER DOMAIN` | ✅ | ENUM 存标签文本但**按定义顺序**排序/比较（含 `MIN/MAX`）；`ALTER TYPE ADD VALUE [IF NOT EXISTS] [BEFORE|AFTER]`、`RENAME VALUE`；域约束（`CHECK`/`NOT NULL`/`DEFAULT`）**按当前域定义动态校验**，`ALTER DOMAIN SET/DROP NOT NULL`、`SET/DROP DEFAULT`、`ADD/DROP CONSTRAINT`、`VALIDATE CONSTRAINT`、`RENAME TO` 生效。**限制**：`ALTER DOMAIN ... OWNER TO`、`ALTER TYPE ... DROP VALUE` 未实现；`CREATE TYPE/DOMAIN` 需超级用户 |
 | | `CREATE/DROP POLICY` | ✅ | 无 `ALTER POLICY` |
 | | `CREATE/ALTER/DROP ROLE`、`ALTER ROLE ... RENAME`、`CREATE/DROP GROUP`、`SET SESSION AUTHORIZATION`、`GRANT`/`REVOKE` | ◐ | 持久化 `SUPERUSER`/`LOGIN`/`CREATEROLE`/`CREATEDB`；`SET SESSION AUTHORIZATION role|DEFAULT`；表级权限；`ON SCHEMA`/`ALL TABLES IN SCHEMA` 为空操作 |
-| `CREATE/DROP TABLESPACE`、`TABLESPACE` 子句 | ◐ | 接受为空操作 |
-| `ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON` | ◐ | 接受为空操作 |
+| `CREATE/DROP TABLESPACE`、`TABLESPACE` 子句 | ❌ `0A000` | Fjall 只有一个数据目录，没有物理位置分离；明确报错而不是假装接受 |
+| `ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON` | ❌ `0A000` | 存储参数/物理重排在 LSM 引擎下没有对应实现 |
 | `CREATE TEMP TABLE` | ✅ | 建在会话私有 schema `pg_temp_<pid>`：同名表跨会话互不冲突、其他会话不可见（`42P01`）、会话结束自动删除；持久 `CREATE TABLE` 仍落 `public`。**限制**：`ON COMMIT DELETE ROWS/DROP` 与异常退出后的残留清理未实现（`0A000`/文档） |
 | Schema | `CREATE/ALTER/DROP SCHEMA`、`schema.table`、`search_path`、`ALTER SCHEMA RENAME` | ✅ | 规范名 `public`/`main`；未限定表/视图/序列/索引/类型/函数按路径解析；rename 迁移数据与依赖对象 |
-| 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES`、`ATTACH/DETACH PARTITION` | ◐ | 父表 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 覆盖子表；ATTACH 校验列/边界；**分区裁剪**：单表父表的 `WHERE` 在分区键上给出 `=`/`IN`/区间（`AND` 组合）时跳过不可能命中的子表（`OR`/`NOT` 或非分区键条件一律不裁剪）；无 `DEFAULT`/`HASH` 分区；父表 `CREATE INDEX`/`MERGE`/`ON CONFLICT` 报 `0A000`（在子表上操作） |
+| 分区 | `PARTITION BY RANGE/LIST/HASH`、`PARTITION OF ... FOR VALUES`/`DEFAULT`、`ATTACH/DETACH PARTITION` | ◐ | 父表 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 覆盖子表；ATTACH 校验列/边界；**分区裁剪**（RANGE/LIST，`OR`/`NOT` 与非分区键条件不裁剪，`DEFAULT` 分区始终保留）；`HASH` 按 `MODULUS/REMAINDER` 路由（哈希函数为内部实现，`DEFAULT` 兜底）。**限制**：子表自身不做 HASH/DEFAULT 边界校验（直接写子表不拦）、无分区级索引；父表 `CREATE INDEX`/`MERGE`/`ON CONFLICT` 报 `0A000`（在子表上操作） |
 | 优化 | `ANALYZE`、`EXPLAIN`、`EXPLAIN ANALYZE` | ✅ | 无 `EXPLAIN (BUFFERS)` |
 | 会话 | `SET`/`SHOW`/`RESET` | ✅ | 白名单与语义见 `compatibility.md` 8.6；`DateStyle` 支持 ISO/Postgres/SQL/German 与只给 MDY/DMY/YMD；`SET LOCAL` 事务内有效 |
 | `PREPARE`/`EXECUTE`/`DEALLOCATE` | ✅ | 会话级，跨连接不保留 |
@@ -101,18 +101,18 @@
 | `~` / `!~`（正则） | ✅ | |
 | `\|\|`（字符串拼接） | ✅ | NULL 传播；非文本 → `42883` |
 | 数组列 `TEXT[]`/`INT[]`/`BIGINT[]`/`BOOLEAN[]`/`DOUBLE PRECISION[]` | ✅ | 存储为规范字面量，写入按元素类型校验；`arr[i]` 下标（1-based，越界/NULL → NULL）；`array_length`/`cardinality`/`array_append`/`array_prepend`/`array_cat`/`array_to_string`；`unnest`、`= ANY`、`<> ALL`。**不支持**：多维（`0A000`）、其他元素类型（`0A000`，如 `numeric[]`/`smallint[]`）、数组排序比较与 `ORDER BY`（`0A000`）、`@>`/`<@`/`&&`、切片 |
-| 非数组基值的下标（`indkey[0]` 等 introspection） | ◐ | 解析并被接受，按原值返回（psql `\d` 依赖）；数组列才执行真实下标 |
+| 非数组基值的下标 | ✅ 按类型拒绝 | 非数组表达式 `42804`；仅目录 view 的 `int2vector`/`oidvector` 列与 `indkey` 等向量列保留宽松行为（psql `\d` 依赖） |
 | 嵌套深度 | ✅ | 查询/函数 16、表达式 32、JSON 512；超限 `54001`（不再栈溢出） |
 | `type 'literal'`（`bool`/`int2`/`int4`/`int8`/`float4`/`float8`/`numeric`/`text`/`varchar`/`char`/`uuid`/`jsonb`/日期时间） | ✅ | 走显式 CAST；`numeric` 保留字面量 scale |
 | `EXPLAIN [(options)]` | ✅ | 支持 `ANALYZE`/`COSTS`/`FORMAT TEXT`/`VERBOSE`（基础 Output 行）；计划细节仍简化 |
 | 进制字面量 `0b`/`0o`/`0x` | ✅ | 也用于字符串→整数的隐式转换 |
 | `FROM ... AS x(a, b)`（表/派生表/函数） | ✅ | 数量不匹配 `42601` |
 | `pg_input_is_valid(text, type)` | ✅ | |
-| `VACUUM [options] [table]` | ◐ | 空操作（Fjall 无 vacuum） |
+| `VACUUM [ANALYZE] [table]`、`VACUUM (ANALYZE, VERBOSE)` | ✅ | `ANALYZE` 真跑统计；普通 `VACUUM` 是空操作（Fjall 无回收）；`FULL`/`FREEZE` 与未知选项 `0A000` |
 | `CREATE TABLE ... INHERITS` | ❌ `0A000` | 表继承不支持 |
 | `CASE`（简单/搜索） | ✅ | |
 | `CAST(x AS t)` / `x::t` | ✅ | |
-| `DEFAULT` | ◐ | 仅 `INSERT`/`UPDATE` 赋值位置 |
+| `DEFAULT` | ✅ | `INSERT ... VALUES (DEFAULT)`、`UPDATE ... SET c = DEFAULT`、`INSERT ... DEFAULT VALUES`；其它位置 `42601` |
 | `ORDER BY` 位置序号 | ✅ | 按输出列解析；越界 `42P10` |
 | `ORDER BY ... NULLS FIRST/LAST` | ✅ | 默认与 PG 一致：`ASC` → NULLS LAST，`DESC` → NULLS FIRST；聚合内 `ORDER BY` 与集合运算同样生效；`CREATE INDEX ... NULLS FIRST/LAST` 仍 `0A000` |
 | `GROUP BY` 位置序号 | ✅ | 按输出列解析；越界 `42P10`；引用聚合 `42803` |

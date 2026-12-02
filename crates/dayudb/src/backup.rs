@@ -116,6 +116,7 @@ pub fn dump(database: &Database) -> BackupResult<String> {
             let clause = match key.kind {
                 catalog::PartitionKind::Range => "RANGE",
                 catalog::PartitionKind::List => "LIST",
+                catalog::PartitionKind::Hash => "HASH",
             };
             statement = statement.trim_end().trim_end_matches(';').to_string();
             let _ = writeln!(
@@ -128,14 +129,23 @@ pub fn dump(database: &Database) -> BackupResult<String> {
     }
     // 子分区在父表之后创建（父表必须先存在）。
     for child in &partition_children {
-        let clause = match child.kind {
-            catalog::PartitionKind::Range => format!(
-                "FOR VALUES FROM ({}) TO ({})",
-                child.from.as_deref().unwrap_or("MINVALUE"),
-                child.to.as_deref().unwrap_or("MAXVALUE")
-            ),
-            catalog::PartitionKind::List => {
-                format!("FOR VALUES IN ({})", child.values.join(", "))
+        let clause = if child.is_default {
+            "DEFAULT".to_string()
+        } else {
+            match child.kind {
+                catalog::PartitionKind::Range => format!(
+                    "FOR VALUES FROM ({}) TO ({})",
+                    child.from.as_deref().unwrap_or("MINVALUE"),
+                    child.to.as_deref().unwrap_or("MAXVALUE")
+                ),
+                catalog::PartitionKind::List => {
+                    format!("FOR VALUES IN ({})", child.values.join(", "))
+                }
+                catalog::PartitionKind::Hash => format!(
+                    "FOR VALUES WITH (MODULUS {}, REMAINDER {})",
+                    child.modulus.unwrap_or(0),
+                    child.remainder.unwrap_or(0)
+                ),
             }
         };
         let _ = writeln!(

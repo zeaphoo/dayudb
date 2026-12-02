@@ -209,13 +209,16 @@ CSV 支持引号内的分隔符/换行、`""` 转义、按需最小加引号；�
 
 服务端文件 `COPY ... FROM/TO '<path>'`（需超级用户）、`CREATE TABLESPACE` /
 `TABLESPACE` 子句、`ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON`
-已支持（物理/存储参数为空操作）；`CREATE TEMP TABLE` 建在会话私有 schema `pg_temp_<pid>`
+`TABLESPACE` 相关（`CREATE/DROP TABLESPACE`、建表/建索引的 `TABLESPACE` 子句、
+`SET TABLESPACE`）与存储参数（`WITH (...)`, `ALTER TABLE SET/RESET (...)`、`CLUSTER ON`）
+在 LSM 引擎下没有对应实现，统一返回 `0A000`（不再静默接受）；`CREATE TEMP TABLE` 建在会话私有 schema `pg_temp_<pid>`
 （同名表跨会话互不冲突、其他会话按 `42P01` 处理、会话结束删除；`ON COMMIT DELETE ROWS/DROP`
 与异常退出残留清理未实现）；
 `GRANT/REVOKE ... ON SCHEMA` 在单 schema 下为空操作。
 
 `FROM ... AS x(a,b)`、`IS [NOT] TRUE/FALSE/UNKNOWN`、`0b/0o/0x` 字面量、
-`pg_input_is_valid()` 已支持；`VACUUM` 接受为空操作（Fjall 无 vacuum/回收语义），
+`pg_input_is_valid()` 已支持；`VACUUM [ANALYZE]` 中 `ANALYZE` 会真跑统计，普通 `VACUUM` 为空操作（Fjall 无回收语义），
+`VACUUM FULL`/`FREEZE` 与未知选项 `0A000`，
 `CREATE TABLE ... INHERITS` 返回 `0A000`。
 
 `type 'literal'` 字面量、`EXPLAIN (COSTS OFF/FORMAT TEXT/ANALYZE)`、`getdatabaseencoding()` 已支持；
@@ -245,6 +248,11 @@ CSV 支持引号内的分隔符/换行、`""` 转义、按需最小加引号；�
 `ON CONFLICT`（唯一索引）与 `MERGE`（全表匹配）可用；触发器/视图正常。
 无 `ctid`/`tableoid`。无主键分区表按子表维护 rowid 计数器；父表
 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 会路由/覆盖所有子表。
+分区：`PARTITION BY RANGE/LIST/HASH`，子分区 `FOR VALUES FROM/IN/WITH (MODULUS, REMAINDER)` 或 `DEFAULT`。
+`DEFAULT` 分区兜住没有其它子表命中的行；`HASH` 按 `hash(value) % MODULUS = REMAINDER` 路由
+（哈希函数是内部实现，与 PG 不同）。`ATTACH` 校验 RANGE/LIST 边界与列定义；HASH/DEFAULT
+子表**自身**不做边界校验（直接写子表不会拦下，父表路由始终正确）。
+
 分区裁剪：单表父表查询的 `WHERE` 在分区键上给出 `=`/`IN`/`<`/`<=`/`>`/`>=`（`AND` 组合）
 时跳过不可能命中的子表（RANGE 用 `[from, to)` 求交、LIST 用取值集合）；`OR`/`NOT`、非分区键
 条件、无法求值的表达式一律不裁剪（保守优先）。`COPY`/`TRUNCATE` 仍覆盖全部子表；
@@ -297,7 +305,10 @@ CSV 支持引号内的分隔符/换行、`""` 转义、按需最小加引号；�
 枚举（`CREATE TYPE ... AS ENUM`）：写入校验成员（`22P02`），`ORDER BY` 与 `<`/`<=`/`>`/`>=`
 按**枚举定义顺序**（`pg_enum.enumsortorder`）而不是字典序；`ALTER TYPE ... ADD VALUE
 [IF NOT EXISTS] [BEFORE|AFTER 'label']` 与 `ALTER TYPE ... RENAME VALUE 'old' TO 'new'` 已支持
-（重复标签 `42710`、锚点/旧标签不存在 `42704`）。`MIN/MAX` 聚合仍按文本比较（已知偏离）。
+（重复标签 `42710`、锚点/旧标签不存在 `42704`）。`MIN/MAX` 也按定义顺序。`ALTER DOMAIN` 支持 `SET/DROP NOT NULL`、`SET/DROP DEFAULT`、
+`ADD [CONSTRAINT] CHECK (...) [NOT VALID]`、`DROP CONSTRAINT [IF EXISTS]`、`VALIDATE CONSTRAINT`、
+`RENAME TO`；域约束在写入时按**当前**域定义校验（不复制到列上），因此 `ADD/DROP CONSTRAINT`
+对已存在的列立即生效。`ALTER DOMAIN ... OWNER TO`、`ALTER TYPE ... DROP VALUE` 未实现。
 `RENAME VALUE` 不会改写已有行（PG 同），旧标签的行会变成非法值，需自行 `UPDATE`。
 `CREATE TYPE`/`CREATE DOMAIN` 需要超级用户。
 
