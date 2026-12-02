@@ -245,6 +245,11 @@ CSV 支持引号内的分隔符/换行、`""` 转义、按需最小加引号；�
 `ON CONFLICT`（唯一索引）与 `MERGE`（全表匹配）可用；触发器/视图正常。
 无 `ctid`/`tableoid`。无主键分区表按子表维护 rowid 计数器；父表
 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 会路由/覆盖所有子表。
+分区裁剪：单表父表查询的 `WHERE` 在分区键上给出 `=`/`IN`/`<`/`<=`/`>`/`>=`（`AND` 组合）
+时跳过不可能命中的子表（RANGE 用 `[from, to)` 求交、LIST 用取值集合）；`OR`/`NOT`、非分区键
+条件、无法求值的表达式一律不裁剪（保守优先）。`COPY`/`TRUNCATE` 仍覆盖全部子表；
+`Session::scan_rows()` 可观测语句实际读取的行数。
+
 分区父表的 `CREATE INDEX`、`MERGE`、`ON CONFLICT` 明确返回 `0A000`，
 需在具体子表上操作。`ALTER TABLE ... ATTACH PARTITION` 校验列定义与边界（已有越界行
 返回 `23514`），`DETACH PARTITION` 保留子表数据；`CONCURRENTLY`/`FINALIZE` 明确 `0A000`。

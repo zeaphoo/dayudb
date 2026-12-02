@@ -74,7 +74,7 @@
 | `ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON` | ◐ | 接受为空操作 |
 | `CREATE TEMP TABLE` | ✅ | 建在会话私有 schema `pg_temp_<pid>`：同名表跨会话互不冲突、其他会话不可见（`42P01`）、会话结束自动删除；持久 `CREATE TABLE` 仍落 `public`。**限制**：`ON COMMIT DELETE ROWS/DROP` 与异常退出后的残留清理未实现（`0A000`/文档） |
 | Schema | `CREATE/ALTER/DROP SCHEMA`、`schema.table`、`search_path`、`ALTER SCHEMA RENAME` | ✅ | 规范名 `public`/`main`；未限定表/视图/序列/索引/类型/函数按路径解析；rename 迁移数据与依赖对象 |
-| 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES`、`ATTACH/DETACH PARTITION` | ◐ | 父表 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 覆盖子表；ATTACH 校验列/边界；无裁剪、无 `DEFAULT`/`HASH` 分区；父表 `CREATE INDEX`/`MERGE`/`ON CONFLICT` 报 `0A000`（在子表上操作） |
+| 分区 | `PARTITION BY RANGE/LIST`、`PARTITION OF ... FOR VALUES`、`ATTACH/DETACH PARTITION` | ◐ | 父表 `INSERT/SELECT/UPDATE/DELETE/COPY/TRUNCATE` 覆盖子表；ATTACH 校验列/边界；**分区裁剪**：单表父表的 `WHERE` 在分区键上给出 `=`/`IN`/区间（`AND` 组合）时跳过不可能命中的子表（`OR`/`NOT` 或非分区键条件一律不裁剪）；无 `DEFAULT`/`HASH` 分区；父表 `CREATE INDEX`/`MERGE`/`ON CONFLICT` 报 `0A000`（在子表上操作） |
 | 优化 | `ANALYZE`、`EXPLAIN`、`EXPLAIN ANALYZE` | ✅ | 无 `EXPLAIN (BUFFERS)` |
 | 会话 | `SET`/`SHOW`/`RESET` | ✅ | 白名单与语义见 `compatibility.md` 8.6；`DateStyle` 支持 ISO/Postgres/SQL/German 与只给 MDY/DMY/YMD；`SET LOCAL` 事务内有效 |
 | `PREPARE`/`EXECUTE`/`DEALLOCATE` | ✅ | 会话级，跨连接不保留 |

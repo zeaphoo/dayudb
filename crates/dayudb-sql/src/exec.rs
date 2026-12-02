@@ -341,6 +341,8 @@ pub struct ExecContext {
     active_ctes: Vec<String>,
     /// `CREATE TEMP TABLE` 使用的会话私有 schema（`pg_temp_<pid>`）。
     pub(crate) temp_schema: Option<String>,
+    /// 单表父表查询的 `WHERE`：用于分区裁剪（`(规范化表名, 过滤条件)`）。
+    pub(crate) partition_prune: Option<(String, Expr)>,
     /// 查询/函数递归深度；防止无限递归把进程栈打爆。
     query_depth: usize,
     /// 当前会话参数快照，供 `current_setting` 读取。
@@ -361,6 +363,7 @@ impl ExecContext {
             materialized_ctes: Vec::new(),
             active_ctes: Vec::new(),
             temp_schema: None,
+            partition_prune: None,
             query_depth: 0,
             settings: HashMap::new(),
         }
@@ -1747,38 +1750,50 @@ fn execute_select(
         }
     }
 
-    let mut from = match &select.from {
-        Some(FromItem::Table { name, alias, .. }) if select.filter.is_some() => {
-            let table = resolve_relation_read(rt, name)?
-                .and_then(|name| catalog::get_table(rt, &name).transpose())
-                .transpose()?;
-            if let Some(table) = table {
-                let plan = estimate_access(rt, &table, select.filter.as_ref(), params)?;
-                if let AccessPath::Index(index) = plan.path {
-                    scan_table_index(
-                        rt,
-                        ctx,
-                        &table,
-                        &index,
-                        alias.as_deref().unwrap_or(&table.name),
-                        select.filter.as_ref(),
-                        params,
-                    )?
+    // 单表父表 + WHERE：把过滤条件下推给分区裁剪（只在构建 FROM 期间生效）。
+    let prune = match (&select.from, &select.filter) {
+        (Some(FromItem::Table { name, .. }), Some(filter)) => {
+            Some((canonical_relation_name(name), filter.clone()))
+        }
+        _ => None,
+    };
+    let previous_prune = std::mem::replace(&mut ctx.partition_prune, prune);
+    // 用闭包包住构建过程：出错时也要恢复裁剪状态，避免影响下一条语句。
+    let built = (|| -> Result<Relation> {
+        Ok(match &select.from {
+            Some(FromItem::Table { name, alias, .. }) if select.filter.is_some() => {
+                let table = resolve_relation_read(rt, name)?
+                    .and_then(|name| catalog::get_table(rt, &name).transpose())
+                    .transpose()?;
+                if let Some(table) = table {
+                    let plan = estimate_access(rt, &table, select.filter.as_ref(), params)?;
+                    if let AccessPath::Index(index) = plan.path {
+                        scan_table_index(
+                            rt,
+                            ctx,
+                            &table,
+                            &index,
+                            alias.as_deref().unwrap_or(&table.name),
+                            select.filter.as_ref(),
+                            params,
+                        )?
+                    } else {
+                        build_from(rt, ctx, select.from.as_ref().expect("from"), params, outer)?
+                    }
                 } else {
                     build_from(rt, ctx, select.from.as_ref().expect("from"), params, outer)?
                 }
-            } else {
-                build_from(rt, ctx, select.from.as_ref().expect("from"), params, outer)?
             }
-        }
-        Some(item) => build_from(rt, ctx, item, params, outer)?,
-        None => Relation {
-            columns: Vec::new(),
-            rows: vec![Vec::new()],
-            keys: Vec::new(),
-        },
-    };
-
+            Some(item) => build_from(rt, ctx, item, params, outer)?,
+            None => Relation {
+                columns: Vec::new(),
+                rows: vec![Vec::new()],
+                keys: Vec::new(),
+            },
+        })
+    })();
+    ctx.partition_prune = previous_prune;
+    let mut from = built?;
     let mut rows: Vec<Vec<Value>> = Vec::new();
     for row in &from.rows {
         let env = Env {
@@ -7026,12 +7041,23 @@ fn load_relation(
         let columns = table_column_meta(&table, Some(alias.unwrap_or(name).to_string()));
         let mut rows = Vec::new();
         let mut keys = Vec::new();
-        if catalog::get_partition_key(rt, name)?.is_some() {
-            for child in catalog::list_partition_children(rt, name)? {
+        if let Some(key) = catalog::get_partition_key(rt, name)? {
+            let mut children = catalog::list_partition_children(rt, name)?;
+            // 单表父表查询的 WHERE 可用于裁剪子表集合。
+            let prune = ctx
+                .partition_prune
+                .clone()
+                .filter(|(target, _)| target == name);
+            if let Some((_, filter)) = prune {
+                children = prune_partition_children(ctx, children, &key, Some(&filter), params)?;
+            }
+            for child in children {
                 let Some(child_table) = catalog::get_table(rt, &child.child)? else {
                     continue;
                 };
-                for (key, row) in scan_rows(rt, &child_table)? {
+                let child_rows = scan_rows(rt, &child_table)?;
+                ctx.scanned_rows = ctx.scanned_rows.saturating_add(child_rows.len() as u64);
+                for (key, row) in child_rows {
                     rows.push(row);
                     keys.push(key);
                 }
@@ -10126,10 +10152,17 @@ fn update(
     }
     let table = load_table(tx.as_read(), table_name)?;
     require_privilege(tx.as_read(), ctx, &table, Privilege::Update)?;
-    if catalog::get_partition_key(tx.as_read(), table_name)?.is_some() {
+    if let Some(key) = catalog::get_partition_key(tx.as_read(), table_name)? {
         tx.lock(&table_lock_key(table_name), false)?;
         let mut result = QueryResult::default();
-        for child in catalog::list_partition_children(tx.as_read(), table_name)? {
+        let children = prune_partition_children(
+            ctx,
+            catalog::list_partition_children(tx.as_read(), table_name)?,
+            &key,
+            filter,
+            params,
+        )?;
+        for child in children {
             let one = update(
                 tx,
                 ctx,
@@ -10380,10 +10413,17 @@ fn delete(
     }
     let table = load_table(tx.as_read(), table_name)?;
     require_privilege(tx.as_read(), ctx, &table, Privilege::Delete)?;
-    if catalog::get_partition_key(tx.as_read(), table_name)?.is_some() {
+    if let Some(key) = catalog::get_partition_key(tx.as_read(), table_name)? {
         tx.lock(&table_lock_key(table_name), false)?;
         let mut result = QueryResult::default();
-        for child in catalog::list_partition_children(tx.as_read(), table_name)? {
+        let children = prune_partition_children(
+            ctx,
+            catalog::list_partition_children(tx.as_read(), table_name)?,
+            &key,
+            filter,
+            params,
+        )?;
+        for child in children {
             let one = delete(tx, ctx, &child.child, alias, filter, returning, params)?;
             if result.columns.is_empty() {
                 result.columns = one.columns;
@@ -13270,6 +13310,269 @@ fn partition_contains(
             Ok(true)
         }
     }
+}
+
+/// 分区键上的裁剪约束。
+#[derive(Debug, Default)]
+struct PruneConstraints {
+    /// 每个 `AND` 合取项一组备选值（`IN (...)` 多项、`=` 单项）：
+    /// 子表必须对**每组**至少容纳一个值才可能命中。
+    equals: Vec<Vec<Value>>,
+    low: Option<(Value, bool)>,
+    high: Option<(Value, bool)>,
+}
+
+impl PruneConstraints {
+    fn is_empty(&self) -> bool {
+        self.equals.is_empty() && self.low.is_none() && self.high.is_none()
+    }
+
+    fn tighten_low(&mut self, value: Value, inclusive: bool) {
+        let replace = match &self.low {
+            None => true,
+            Some((current, current_inclusive)) => match value.compare(current) {
+                Some(Ordering::Greater) => true,
+                Some(Ordering::Equal) => inclusive && !current_inclusive,
+                _ => false,
+            },
+        };
+        if replace {
+            self.low = Some((value, inclusive));
+        }
+    }
+
+    fn tighten_high(&mut self, value: Value, inclusive: bool) {
+        let replace = match &self.high {
+            None => true,
+            Some((current, current_inclusive)) => match value.compare(current) {
+                Some(Ordering::Less) => true,
+                Some(Ordering::Equal) => inclusive && !current_inclusive,
+                _ => false,
+            },
+        };
+        if replace {
+            self.high = Some((value, inclusive));
+        }
+    }
+}
+
+/// 把表达式求成常量（`Literal` / `Param` / `CAST(literal)`）。
+fn prune_constant(expr: &Expr, params: &[Value]) -> Option<Value> {
+    match expr {
+        Expr::Literal(value) => Some(value.clone()),
+        Expr::Param(index) => params.get(index.saturating_sub(1)).cloned(),
+        Expr::At(inner, _) => prune_constant(inner, params),
+        Expr::Cast(inner, target) => {
+            let value = prune_constant(inner, params)?;
+            cast_typed(value, target).ok()
+        }
+        _ => None,
+    }
+}
+
+/// 从过滤条件里提取分区键约束；无法安全推理时返回 `None`（不裁剪）。
+fn partition_prune_constraints(
+    filter: &Expr,
+    key_column: &str,
+    params: &[Value],
+) -> Option<PruneConstraints> {
+    let mut constraints = PruneConstraints::default();
+    for conjunct in conjuncts(filter) {
+        // OR/NOT 里出现分区键：无法推导区间，整体放弃。
+        if matches!(
+            conjunct,
+            Expr::Binary(BinOp::Or, _, _) | Expr::Unary(UnOp::Not, _)
+        ) && expr_mentions_column(conjunct, key_column)
+        {
+            return None;
+        }
+        collect_prune_constraint(conjunct, key_column, params, &mut constraints);
+    }
+    if constraints.is_empty() {
+        None
+    } else {
+        Some(constraints)
+    }
+}
+
+fn expr_mentions_column(expr: &Expr, column: &str) -> bool {
+    match expr {
+        Expr::Column(name) => name.rsplit('.').next() == Some(column),
+        Expr::At(inner, _)
+        | Expr::Variadic(inner)
+        | Expr::Unary(_, inner)
+        | Expr::IsNull(inner, _)
+        | Expr::IsTruth(inner, _, _)
+        | Expr::Cast(inner, _) => expr_mentions_column(inner, column),
+        Expr::Binary(_, left, right) => {
+            expr_mentions_column(left, column) || expr_mentions_column(right, column)
+        }
+        Expr::Index(base, index) => {
+            expr_mentions_column(base, column) || expr_mentions_column(index, column)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_mentions_column(expr, column)
+                || list.iter().any(|item| expr_mentions_column(item, column))
+        }
+        _ => false,
+    }
+}
+
+fn is_key_column(expr: &Expr, key_column: &str) -> bool {
+    matches!(expr, Expr::Column(name) if name.rsplit('.').next() == Some(key_column))
+}
+
+fn collect_prune_constraint(
+    expr: &Expr,
+    key_column: &str,
+    params: &[Value],
+    constraints: &mut PruneConstraints,
+) {
+    match expr {
+        Expr::Binary(op, left, right) => {
+            // 键在左、常量在右（或反过来，比较符取反）。
+            let (op, constant_side) = if is_key_column(left, key_column) {
+                (*op, right.as_ref())
+            } else if is_key_column(right, key_column) {
+                (reverse_comparison(*op), left.as_ref())
+            } else {
+                return;
+            };
+            let Some(value) = prune_constant(constant_side, params) else {
+                return;
+            };
+            if value.is_null() {
+                return;
+            }
+            match op {
+                BinOp::Eq => constraints.equals.push(vec![value]),
+                BinOp::Gt => constraints.tighten_low(value, false),
+                BinOp::Ge => constraints.tighten_low(value, true),
+                BinOp::Lt => constraints.tighten_high(value, false),
+                BinOp::Le => constraints.tighten_high(value, true),
+                _ => {}
+            }
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } if is_key_column(expr, key_column) => {
+            let mut set = Vec::with_capacity(list.len());
+            for item in list {
+                if let Some(value) = prune_constant(item, params) {
+                    if !value.is_null() {
+                        set.push(value);
+                    }
+                }
+            }
+            if !set.is_empty() {
+                constraints.equals.push(set);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn reverse_comparison(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        other => other,
+    }
+}
+
+/// 子表是否可能包含满足约束的行。
+fn partition_child_may_match(
+    ctx: &mut ExecContext,
+    child: &catalog::PartitionChild,
+    constraints: &PruneConstraints,
+    params: &[Value],
+) -> Result<bool> {
+    match child.kind {
+        PartitionKind::List => {
+            if constraints.equals.is_empty() {
+                // 只有区间约束：保守保留。
+                return Ok(true);
+            }
+            for set in &constraints.equals {
+                let mut matched = false;
+                for value in set {
+                    if partition_contains(ctx, child, value, params)? {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        PartitionKind::Range => {
+            for set in &constraints.equals {
+                let mut matched = false;
+                for value in set {
+                    if partition_contains(ctx, child, value, params)? {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return Ok(false);
+                }
+            }
+            // 下界：子表上界（开）必须严格大于过滤下界。
+            if let Some((low, _)) = &constraints.low {
+                if let Some(to) = &child.to {
+                    let to = partition_bound_value(ctx, to, params)?;
+                    if matches!(
+                        to.compare(low),
+                        Some(Ordering::Less | Ordering::Equal) | None
+                    ) {
+                        return Ok(false);
+                    }
+                }
+            }
+            // 上界：子表下界（闭）必须小于过滤上界；相等时只有 `<=` 才可能命中。
+            if let Some((high, inclusive)) = &constraints.high {
+                if let Some(from) = &child.from {
+                    let from = partition_bound_value(ctx, from, params)?;
+                    match from.compare(high) {
+                        Some(Ordering::Greater) => return Ok(false),
+                        Some(Ordering::Equal) if !inclusive => return Ok(false),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// 分区裁剪：只保留可能命中的子表；无法识别条件时原样返回。
+fn prune_partition_children(
+    ctx: &mut ExecContext,
+    children: Vec<catalog::PartitionChild>,
+    key: &catalog::PartitionKey,
+    filter: Option<&Expr>,
+    params: &[Value],
+) -> Result<Vec<catalog::PartitionChild>> {
+    let Some(filter) = filter else {
+        return Ok(children);
+    };
+    let Some(constraints) = partition_prune_constraints(filter, &key.column, params) else {
+        return Ok(children);
+    };
+    let mut kept = Vec::with_capacity(children.len());
+    for child in children {
+        if partition_child_may_match(ctx, &child, &constraints, params)? {
+            kept.push(child);
+        }
+    }
+    Ok(kept)
 }
 
 /// 按分区键为一行找到目标子表。
