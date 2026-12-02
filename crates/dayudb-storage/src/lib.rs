@@ -117,6 +117,20 @@ pub trait WriteTransaction: ReadTransaction {
     /// 覆盖本事务提交时的持久化强度；默认沿用引擎配置。
     fn set_durability(&mut self, _durability: Durability) {}
 
+    /// 读「最新已提交值」，绕过事务自己的快照，但包含本事务未提交的写入。
+    ///
+    /// 约束校验（唯一、外键）必须看到最新已提交数据：否则 `REPEATABLE READ`
+    /// 下两个事务会各自基于旧快照通过检查，提交后破坏约束。默认实现退化为快照读
+    /// （`MemoryEngine` 等测试后端需要显式覆盖）。
+    fn get_latest(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get(key)
+    }
+
+    /// 读「最新已提交范围」（含本事务未提交写入）。语义同 [`WriteTransaction::get_latest`]。
+    fn scan_latest(&self, range: KeyRange) -> Result<Vec<KvPair>> {
+        self.scan(range)?.collect()
+    }
+
     fn commit(self: Box<Self>) -> Result<()>;
     fn rollback(self: Box<Self>);
 }
@@ -254,6 +268,36 @@ impl WriteTransaction for MemoryTxn {
 
     fn as_read(&self) -> &dyn ReadTransaction {
         self
+    }
+
+    fn get_latest(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(value) = self.writes.get(key) {
+            return Ok(value.clone());
+        }
+        Ok(self
+            .engine
+            .lock()
+            .expect("memory engine poisoned")
+            .get(key)
+            .cloned())
+    }
+
+    fn scan_latest(&self, range: KeyRange) -> Result<Vec<KvPair>> {
+        let mut merged = self.engine.lock().expect("memory engine poisoned").clone();
+        for (key, value) in &self.writes {
+            match value {
+                Some(value) => {
+                    merged.insert(key.clone(), value.clone());
+                }
+                None => {
+                    merged.remove(key);
+                }
+            }
+        }
+        Ok(merged
+            .into_iter()
+            .filter(|(key, _)| range_contains(&range, key))
+            .collect())
     }
 
     fn commit(self: Box<Self>) -> Result<()> {

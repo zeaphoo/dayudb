@@ -25,8 +25,18 @@ fn frozen_constructs_error() {
         .unwrap();
 
     let cases: &[(&str, &str)] = &[
-        // 窗口函数
-        ("SELECT row_number() OVER () FROM t", "0A000"),
+        // 窗口帧子句：支持 OVER(...)，但 ROWS/RANGE 帧仍未实现
+        (
+            "SELECT sum(v) OVER (ORDER BY id ROWS 1 PRECEDING) FROM t",
+            "0A000",
+        ),
+        // 窗口套聚合（需先算聚合再算窗口）
+        (
+            "SELECT rank() OVER (ORDER BY sum(v)) FROM t GROUP BY id",
+            "0A000",
+        ),
+        // 窗口函数出现在 WHERE：SQL 语义禁止
+        ("SELECT id FROM t WHERE row_number() OVER () = 1", "42P20"),
         // ARRAY 列与下标运算
         ("CREATE TABLE arr (id BIGINT PRIMARY KEY, v INT[])", "0A000"),
         // 递归 CTE

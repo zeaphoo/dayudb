@@ -7,9 +7,9 @@ INSERT INTO g VALUES (1, 1, 10), (2, 1, 20), (3, 2, 5), (4, NULL, 7)
 query
 SELECT k, count(*), sum(v), min(v), max(v) FROM g GROUP BY k ORDER BY k
 ----
-\N	1	7	7	7
 1	2	30	10	20
 2	1	5	5	5
+\N	1	7	7	7
 
 query
 SELECT k FROM g GROUP BY k HAVING count(*) > 1
@@ -19,9 +19,9 @@ SELECT k FROM g GROUP BY k HAVING count(*) > 1
 query
 SELECT DISTINCT k FROM g ORDER BY k
 ----
-\N
 1
 2
+\N
 
 query
 SELECT count(*) FROM g WHERE id > 100

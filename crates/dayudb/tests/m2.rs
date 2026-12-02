@@ -123,7 +123,9 @@ fn distinct_and_order_by_alias() {
     );
     let result = exec(&db, "SELECT DISTINCT v FROM t ORDER BY v");
     assert_eq!(result.rows.len(), 2);
-    assert_eq!(result.rows[0], vec![Value::Null]);
+    // PostgreSQL 默认 ASC 时 NULL 排最后。
+    assert_eq!(result.rows[0], vec![Value::BigInt(1)]);
+    assert_eq!(result.rows[1], vec![Value::Null]);
     let result = exec(&db, "SELECT v AS x, count(*) FROM t GROUP BY v ORDER BY x");
     assert_eq!(result.rows.len(), 2);
 }

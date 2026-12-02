@@ -76,7 +76,38 @@ fn null_semantics_and_sorting() {
             _ => panic!("unexpected value"),
         })
         .collect();
-    assert_eq!(names, vec!["carol", "bob", "alice"]);
+    // PostgreSQL 默认：ASC → NULLS LAST。
+    assert_eq!(names, vec!["bob", "alice", "carol"]);
+
+    let ordered = |session: &mut Session, sql: &str| -> Vec<String> {
+        exec(session, sql)
+            .rows
+            .iter()
+            .map(|row| match &row[0] {
+                Value::Text(value) => value.clone(),
+                other => other.format(),
+            })
+            .collect()
+    };
+    assert_eq!(
+        ordered(
+            &mut session,
+            "SELECT name FROM users ORDER BY age NULLS FIRST"
+        ),
+        vec!["carol", "bob", "alice"]
+    );
+    // DESC 默认 NULLS FIRST。
+    assert_eq!(
+        ordered(&mut session, "SELECT name FROM users ORDER BY age DESC"),
+        vec!["carol", "alice", "bob"]
+    );
+    assert_eq!(
+        ordered(
+            &mut session,
+            "SELECT name FROM users ORDER BY age DESC NULLS LAST"
+        ),
+        vec!["alice", "bob", "carol"]
+    );
 }
 
 #[test]

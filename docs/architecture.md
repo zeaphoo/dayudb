@@ -1,7 +1,7 @@
 # 架构
 
 > 本文件描述**代码实际是什么**。容量承诺与兼容性边界见 `docs/compatibility.md`、
-> `docs/sql-surface.md`、`docs/type-mapping.md`；规划见 `PLAN.md`。
+> `docs/sql-surface.md`、`docs/type-mapping.md`；ACID 契约见 `docs/acid.md`；规划见 `PLAN.md`。
 
 ## 目标
 
@@ -73,9 +73,15 @@ M1 在存储抽象之上增加事务管理器与锁管理器：
 
 - `BufferedTxn`：读取走快照 + 写缓冲覆盖（读己之写），提交时用一个 Fjall 写事务一次性应用。
 - `READ COMMITTED`：每条语句刷新快照；写前获取排他行锁；等待后若发现行已变化返回 `40001`。
-- `REPEATABLE READ`：事务开始固定快照；提交前比较每个写键的 before-image 与最新值，变化返回 `40001`。
-- `SERIALIZABLE`：M1 返回 `0A000`。
-- `SAVEPOINT`：保存写缓冲与 before-image 快照；`ROLLBACK TO` 恢复，锁不释放。
+- `REPEATABLE READ`：事务开始固定快照；提交前（在 `COMMIT_LOCK` 临界区内）比较每个写键的
+  before-image 与最新值，变化返回 `40001`。
+- `SERIALIZABLE`：返回 `0A000`（见 `docs/acid.md` 第 7 节）。
+- `SAVEPOINT`：保存写缓冲与 before-image 快照；`ROLLBACK TO` 恢复并清除 aborted 状态，锁不释放。
+- **约束校验读最新已提交**：唯一/外键校验走 `WriteTransaction::get_latest`/`scan_latest`
+  （`exec.rs` 的 `LatestRead` 适配器），不用事务快照；否则 `REPEATABLE READ` 下两个事务
+  会各自基于旧快照通过检查，提交后出现重复唯一值或悬挂外键。
+- **外键锁**：子行写入前对父行键加共享锁（`FOR KEY SHARE` 近似）；引用非主键列时退化为
+  父表排他锁。父行 `DELETE`/`UPDATE` 持有排他行锁，两者因此串行化。
 - `LockManager`：`(key)` 级共享/排他锁，条件变量等待，等待图 DFS 检测环并中止最年轻事务（`40P01`），
   超时返回 `55P03`。锁管理器由 `Database` 持有，所有会话共享。
 - 索引维护与行写入在同一写缓冲中，提交时原子生效；回滚不会留下索引条目。

@@ -712,13 +712,12 @@ impl Parser<'_> {
             self.expect_word("by")?;
             loop {
                 let expr = self.parse_expr()?;
-                let desc = if self.eat_word("desc") {
-                    true
-                } else {
-                    self.eat_word("asc");
-                    false
-                };
-                order_by.push(OrderBy { expr, desc });
+                let (desc, nulls_first) = self.parse_sort_direction()?;
+                order_by.push(OrderBy {
+                    expr,
+                    desc,
+                    nulls_first,
+                });
                 if !self.eat_symbol(",") {
                     break;
                 }
@@ -727,16 +726,105 @@ impl Parser<'_> {
         Ok(order_by)
     }
 
-    fn skip_window_clause(&mut self) -> Result<()> {
+    /// `[ASC|DESC] [NULLS FIRST|LAST]`。
+    fn parse_sort_direction(&mut self) -> Result<(bool, Option<bool>)> {
+        let desc = if self.eat_word("desc") {
+            true
+        } else {
+            self.eat_word("asc");
+            false
+        };
+        let nulls_first = if self.eat_word("nulls") {
+            if self.eat_word("first") {
+                Some(true)
+            } else {
+                self.expect_word("last")?;
+                Some(false)
+            }
+        } else {
+            None
+        };
+        Ok((desc, nulls_first))
+    }
+
+    /// `[OVER ( [PARTITION BY ...] [ORDER BY ...] )]`；无 `OVER` 时返回普通函数调用。
+    fn parse_window_clause(
+        &mut self,
+        name: String,
+        args: Vec<Expr>,
+        star: bool,
+        order_by: Vec<OrderBy>,
+    ) -> Result<Expr> {
         if !self.eat_word("over") {
-            return Ok(());
+            return Ok(Expr::Func {
+                name,
+                args,
+                star,
+                order_by,
+            });
         }
-        // 窗口函数尚未实现；必须报错，不能默默忽略 OVER 子句。
-        Err(Error::at(
-            "0A000",
-            "window functions are not supported",
-            self.pos(),
-        ))
+        if !order_by.is_empty() {
+            return Err(Error::at(
+                "0A000",
+                "ORDER BY inside aggregate arguments of a window function is not supported",
+                self.pos(),
+            ));
+        }
+        if !self.eat_symbol("(") {
+            return Err(Error::at(
+                "0A000",
+                "named windows (WINDOW w AS ...) are not supported",
+                self.pos(),
+            ));
+        }
+        let mut partition_by = Vec::new();
+        if self.eat_word("partition") {
+            self.expect_word("by")?;
+            loop {
+                partition_by.push(self.parse_expr()?);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+        }
+        let mut window_order = Vec::new();
+        if self.eat_word("order") {
+            self.expect_word("by")?;
+            loop {
+                let expr = self.parse_expr()?;
+                let (desc, nulls_first) = self.parse_sort_direction()?;
+                window_order.push(OrderBy {
+                    expr,
+                    desc,
+                    nulls_first,
+                });
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+        }
+        if self.eat_word("rows") || self.eat_word("range") || self.eat_word("groups") {
+            return Err(Error::at(
+                "0A000",
+                "window frame clauses (ROWS/RANGE/GROUPS) are not supported",
+                self.pos(),
+            ));
+        }
+        if self.eat_word("filter") {
+            return Err(Error::at(
+                "0A000",
+                "FILTER on window functions is not supported",
+                self.pos(),
+            ));
+        }
+        self.expect_symbol(")")?;
+        Ok(Expr::Window(Box::new(WindowSpec {
+            name,
+            args,
+            star,
+            partition_by,
+            order_by: window_order,
+        })))
     }
 
     fn parse_fetch_direction(&mut self) -> Result<(FetchDirection, Option<u64>, bool)> {
@@ -2649,12 +2737,14 @@ impl Parser<'_> {
         let mut columns = Vec::new();
         loop {
             let column = self.ident()?;
-            let desc = if self.eat_word("desc") {
-                true
-            } else {
-                self.eat_word("asc");
-                false
-            };
+            let (desc, nulls_first) = self.parse_sort_direction()?;
+            if nulls_first.is_some() {
+                return Err(Error::at(
+                    "0A000",
+                    "CREATE INDEX ... NULLS FIRST/LAST is not supported",
+                    self.pos(),
+                ));
+            }
             columns.push(IndexColumnDef { name: column, desc });
             if !self.eat_symbol(",") {
                 break;
@@ -3270,13 +3360,12 @@ impl Parser<'_> {
             let mut order = Vec::new();
             loop {
                 let expr = self.parse_expr()?;
-                let desc = if self.eat_word("desc") {
-                    true
-                } else {
-                    self.eat_word("asc");
-                    false
-                };
-                order.push(OrderBy { expr, desc });
+                let (desc, nulls_first) = self.parse_sort_direction()?;
+                order.push(OrderBy {
+                    expr,
+                    desc,
+                    nulls_first,
+                });
                 if !self.eat_symbol(",") {
                     break;
                 }
@@ -3433,6 +3522,20 @@ impl Parser<'_> {
 
     fn parse_select_core(&mut self) -> Result<Select> {
         let distinct = self.eat_word("distinct");
+        let distinct_on = if distinct && self.eat_word("on") {
+            self.expect_symbol("(")?;
+            let mut exprs = Vec::new();
+            loop {
+                exprs.push(self.parse_expr()?);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+            Some(exprs)
+        } else {
+            None
+        };
         let mut items = Vec::new();
         loop {
             if self.tokens[self.pos].is_symbol("*") && !self.peek_at(1).is_symbol(".") {
@@ -3489,6 +3592,7 @@ impl Parser<'_> {
         };
         Ok(Select {
             distinct,
+            distinct_on,
             items,
             from,
             filter,
@@ -3566,6 +3670,7 @@ impl Parser<'_> {
     }
 
     fn parse_from_item(&mut self) -> Result<FromItem> {
+        let lateral = self.eat_word("lateral");
         if self.eat_symbol("(") {
             let query = self.parse_query()?;
             self.expect_symbol(")")?;
@@ -3575,6 +3680,7 @@ impl Parser<'_> {
                 query: Box::new(query),
                 alias,
                 columns,
+                lateral,
             });
         }
         let name = self.read_object_name()?;
@@ -3601,7 +3707,15 @@ impl Parser<'_> {
                 args,
                 alias,
                 columns,
+                lateral,
             });
+        }
+        if lateral {
+            return Err(Error::at(
+                "42601",
+                "LATERAL must be followed by a subquery or function call",
+                self.pos(),
+            ));
         }
         let alias = self.parse_optional_alias()?;
         let columns = self.parse_alias_columns()?;
@@ -3725,6 +3839,7 @@ impl Parser<'_> {
                 query: Box::new(query),
                 alias,
                 columns,
+                lateral: false,
             }
         } else {
             let name = self.read_object_name()?;
@@ -4454,16 +4569,8 @@ impl Parser<'_> {
                     order_by = self.parse_in_function_order_by()?;
                     self.expect_symbol(")")?;
                 }
-                self.skip_window_clause()?;
-                return Ok(Expr::At(
-                    Box::new(Expr::Func {
-                        name: parts[0].clone(),
-                        args,
-                        star,
-                        order_by,
-                    }),
-                    arg_pos,
-                ));
+                let call = self.parse_window_clause(parts[0].clone(), args, star, order_by)?;
+                return Ok(Expr::At(Box::new(call), arg_pos));
             }
             let column = if parts.len() >= 2 {
                 format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
@@ -4503,16 +4610,8 @@ impl Parser<'_> {
                 order_by = self.parse_in_function_order_by()?;
                 self.expect_symbol(")")?;
             }
-            self.skip_window_clause()?;
-            return Ok(Expr::At(
-                Box::new(Expr::Func {
-                    name,
-                    args,
-                    star,
-                    order_by,
-                }),
-                arg_pos,
-            ));
+            let call = self.parse_window_clause(name, args, star, order_by)?;
+            return Ok(Expr::At(Box::new(call), arg_pos));
         }
         const RESERVED: &[&str] = &[
             "from",

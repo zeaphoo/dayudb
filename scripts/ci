@@ -17,8 +17,8 @@ echo "==> scripts/check-docs"
 echo "==> cargo clippy"
 cargo clippy --workspace --all-targets -- -D warnings
 
-echo "==> cargo test"
-cargo test --workspace
+echo "==> scripts/test-mem（限内存）"
+./scripts/test-mem
 
 echo "==> scripts/compat --fast"
 if command -v psql >/dev/null; then

@@ -215,8 +215,10 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 极深嵌套（查询/函数 16 层、表达式 32 层、JSON 512 层）返回 `54001`，`BIGINT` 取负/interval 溢出
 返回 `22003`/`22007`，不再 panic 或 abort 进程。
 
-并发写：跨行唯一约束存在时写事务串行化（锁后刷新快照），序列分配全局串行；
-无跨行唯一约束时仍保留行级并发（死锁检测不变）。默认 `max_txn_age = 300s`。
+并发写：跨行唯一约束存在时写事务串行化（表级排他锁），外键写入对父行取共享锁，
+序列分配全局串行；唯一/外键校验读**最新已提交**数据（不受 `REPEATABLE READ` 快照影响），
+否则快照隔离下会写出重复唯一值与悬挂外键。无跨行唯一约束时仍保留行级并发（死锁检测不变）。
+默认 `max_txn_age = 300s`。完整的 ACID 契约、隔离矩阵与不承诺项见 [`acid.md`](acid.md)。
 
 `ALTER TABLE ... ALTER COLUMN ... TYPE [USING expr]` 已支持：用旧类型解码行、按 `USING`
 表达式转换、重写行并重建索引；主键列类型变更会重写主键行键。生成列不重算、
@@ -242,6 +244,27 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `pg_index.indpred` 可查；索引元数据版本 2 向后兼容 v1。
 
 `SELECT t.*` / `RETURNING t.*` 已支持（按别名或表名展开，未知限定符 `42P01`）。
+
+`ORDER BY ... NULLS FIRST/LAST` 已支持，默认顺序与 PG 一致（`ASC` → NULLS LAST、`DESC` → NULLS FIRST）；
+排序、聚合内排序、集合运算共用同一比较器。
+
+> **行为变更（2026-12，BREAKING）**：此前 `ORDER BY` 的 NULL 位置与 PG 相反
+> （`ASC` 把 NULL 排在最前）。依赖旧顺序的查询/测试需要显式写 `NULLS FIRST/LAST`
+> 或调整断言；存储与索引格式不变。`CREATE INDEX ... NULLS FIRST/LAST` 返回 `0A000`
+（索引不参与 `ORDER BY`，不假装支持）。
+
+`LATERAL` 已支持（子查询与表函数）：右侧按左侧每行重建，`LEFT JOIN LATERAL ... ON true`
+保留左侧行；`LATERAL` 后跟普通表名报 `42601`，非 LATERAL 的相关引用报 `42P01`。
+
+`DISTINCT ON (expr, ...)` 已支持：每组保留 `ORDER BY` 后的第一行，`ON` 表达式必须是
+`ORDER BY` 前缀（否则 `42P10`），支持位置序号与聚合。
+
+窗口函数支持子集：`row_number`/`rank`/`dense_rank` 与聚合（`sum`/`avg`/`count`/`min`/`max`/
+`array_agg`/`string_agg`/`bool_and`/`bool_or`），带 `PARTITION BY` / `ORDER BY`；
+默认帧为 `RANGE UNBOUNDED PRECEDING .. CURRENT ROW`（含 peers），无 `ORDER BY` 时为整分区。
+不支持 `ROWS`/`RANGE`/`GROUPS` 帧、`FILTER`、命名窗口与「窗口套聚合」（`0A000`）；
+`WHERE`/`GROUP BY`/`HAVING`/`RETURNING` 中出现窗口函数返回 `42P20`（PG 的
+`window functions are not allowed in ...`）。
 
 `BETWEEN`/`NOT BETWEEN`/`BETWEEN SYMMETRIC`、`ILIKE`/`NOT ILIKE`、`||` 已支持；
 `||` 在一侧为 `TEXT` 时把另一侧转成文本（布尔输出 `true`/`false`），两侧皆非文本仍报 `42883`；
@@ -307,6 +330,9 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | 逻辑复制 / 物理复制 | 单机架构，不做分布式 | 变更日志（CDC）可对接外部同步 |
 | `CREATE EXTENSION` | 无扩展 ABI | 内置函数按需补充 |
 | `SERIALIZABLE` / SSI | 未实现 | `REPEATABLE READ` + 行锁；并发冲突返回 `40001` |
+| 两阶段提交 / XA / 跨节点事务 | 单库单进程，无全局事务管理器 | 多实例 + 外部协调（见 `acid.md` 第 7 节） |
+| `DEFERRABLE` / `INITIALLY DEFERRED` 约束 | 约束即时校验 | `NOT VALID` + `VALIDATE CONSTRAINT`（迁移期） |
+| 导出快照 / `SET TRANSACTION SNAPSHOT` | 快照不可跨会话传递 | 单读快照的在线备份（`--backup`） |
 | VACUUM / `shared_buffers` / `pg_stat_statements` | 存储与执行模型不同 | 无对应物；`ANALYZE` 仅更新统计信息 |
 | 多数据库 / 表空间 | 单库 `main` | 多实例（多数据目录） |
 
@@ -398,6 +424,8 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 | `synchronous_commit`、`statement_timeout` | 已实现 |
 | `search_path`、`application_name` 等白名单参数 | 已存储并可 `SHOW` |
 | `REFRESH ... CONCURRENTLY`、`DECLARE ... BINARY CURSOR`、非默认 `COLLATE`、`ANALYZE VERBOSE`、`CREATE SEQUENCE ... AS <type>`、`PREPARE (types)` | 报错（`0A000`） |
+| 窗口 `ROWS/RANGE/GROUPS` 帧、`FILTER`、命名窗口、窗口套聚合 | 报错（`0A000`） |
+| `CREATE INDEX ... NULLS FIRST/LAST` | 报错（`0A000`） |
 | 启动包 `options`、`replication`、非 UTF8 `client_encoding` | 握手报错（`0A000`） |
 | `TRUNCATE ... RESTART IDENTITY`、`SET TRANSACTION READ ONLY`、`CREATE TABLE ... INHERITS` | 报错（`42601`/`0A000`） |
 | `INT[]` 列类型 | 报错（`0A000`）；表达式下标/字段访问保留解析（psql `\d` 依赖） |
@@ -417,6 +445,18 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 - `ALTER TABLE ... ALTER COLUMN ... ADD GENERATED` 未实现。
 - `information_schema.columns.is_identity/identity_generation` 与
   `pg_attribute.attidentity` 已按声明类型投影。
+
+### 8.10 事务与 ACID 的已知偏离
+
+完整契约、隔离矩阵与不承诺清单见 [`acid.md`](acid.md)。与 PG 行为不同的点：
+
+- **`READ COMMITTED` 下的并发更新可能返回 `40001`**：PG 等待行锁后重读最新行再应用表达式，
+  dayudb 发现行已变化就返回可重试错误（不丢失更新，但错误率不同）。
+- **提交失败的结果歧义**：LSM 下 persist 报错时数据可能已生效；`COMMIT` 报错应按“未知”处理。
+- **aborted 事务里的 `COMMIT`** 返回 `25P02` 错误（PG 返回 `ROLLBACK` 命令标签，无错误）；
+  事务一定回滚。
+- **`ROLLBACK TO SAVEPOINT` 会清除 aborted 状态**（与 PG 一致）；锁不释放。
+- 锁等待固定 5 秒后 `55P03`，没有 `lock_timeout` 语义。
 
 ## 9. 复现与验证
 

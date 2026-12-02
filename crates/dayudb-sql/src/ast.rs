@@ -461,6 +461,8 @@ pub enum SetOp {
 #[derive(Debug, Clone)]
 pub struct Select {
     pub distinct: bool,
+    /// `DISTINCT ON (expr, ...)`；按这些表达式去重，保留 `ORDER BY` 后的第一行。
+    pub distinct_on: Option<Vec<Expr>>,
     pub items: Vec<SelectItem>,
     pub from: Option<FromItem>,
     pub filter: Option<Expr>,
@@ -480,12 +482,16 @@ pub enum FromItem {
         query: Box<Query>,
         alias: String,
         columns: Option<Vec<String>>,
+        /// `LATERAL (SELECT ...)`：可以引用左侧 FROM 项的列。
+        lateral: bool,
     },
     Function {
         name: String,
         args: Vec<Expr>,
         alias: String,
         columns: Option<Vec<String>>,
+        /// `LATERAL fn(...)`：参数可以引用左侧 FROM 项的列。
+        lateral: bool,
     },
     Join {
         left: Box<FromItem>,
@@ -683,9 +689,22 @@ pub enum SelectItem {
 }
 
 #[derive(Debug, Clone)]
+pub struct WindowSpec {
+    pub name: String,
+    pub args: Vec<Expr>,
+    /// `count(*) OVER (...)`。
+    pub star: bool,
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<OrderBy>,
+}
+
+#[derive(Debug, Clone)]
 pub struct OrderBy {
     pub expr: Expr,
     pub desc: bool,
+    /// `NULLS FIRST/LAST`；`None` 表示按 PostgreSQL 默认：
+    /// `ASC` → `NULLS LAST`，`DESC` → `NULLS FIRST`。
+    pub nulls_first: Option<bool>,
 }
 
 /// 显式类型转换的目标：规范类型 + PostgreSQL 声明名/typmod。
@@ -719,6 +738,9 @@ pub enum Expr {
         /// 聚合函数内部的 `ORDER BY`（如 `array_agg(x ORDER BY y)`）。
         order_by: Vec<OrderBy>,
     },
+    /// 窗口函数：`name(args) OVER (PARTITION BY ... ORDER BY ...)`。
+    /// 在投影前对整行集求值；不支持 frame 子句与「窗口套聚合」。
+    Window(Box<WindowSpec>),
     Subquery(Box<Query>),
     Exists(Box<Query>),
     InSubquery {

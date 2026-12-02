@@ -21,7 +21,7 @@ SQL 面扩张的驱动力。
 
 | 级别 | 含义 | 当前状态 |
 | --- | --- | --- |
-| **L1 能跑 SQL** | DDL/DML/查询/事务/约束/索引/视图/触发器 | 已达成（30 个 capability 基线） |
+| **L1 能跑 SQL** | DDL/DML/查询/事务/约束/索引/视图/触发器 | 已达成（30 个 capability 基线 + ACID 一致性套件） |
 | **L2 能承接真实应用** | 现有 PG 客户端/ORM 的 SQL 与迁移脚本可直接跑 | 阶段 1 补齐（`SET`、限定符、类型约束、声明 OID、`SERIAL`、`INSERT ... SELECT`、CTE、高频语法、部分索引、`SKIP LOCKED`、`ALTER COLUMN TYPE`） |
 | **L3 能生产运维** | 崩溃可恢复、可观测、可备份、可升级 | 部分（备份/审计/PITR 已有；缺崩溃套件、默认护栏、监控、升级 fixture） |
 
@@ -34,7 +34,7 @@ SQL 面扩张的驱动力。
 
 | 支柱 | 目标 | 关键工作 |
 | --- | --- | --- |
-| **A 可信语义** | 不静默无操作、不静默读错 | `SET` 白名单、schema 限定符、类型约束口径、`RowDescription` 声明 OID、错误字段、静默矩阵 |
+| **A 可信语义** | 不静默无操作、不静默读错、ACID 约束在并发下成立 | `SET` 白名单、schema 限定符、类型约束口径、`RowDescription` 声明 OID、错误字段、静默矩阵；ACID 契约与并发约束（唯一/外键读最新已提交 + 父行锁，见 `docs/acid.md`） |
 | **B ORM/迁移** | 现有应用能迁移 | `SERIAL`/`IDENTITY`、`INSERT ... SELECT`、CTE、`BETWEEN`/`ILIKE`/`\|\|`/`t.*`、部分索引、`SKIP LOCKED`、`ALTER COLUMN TYPE`、迁移演练 |
 | **C 容量性能** | 在包线内可预测 | 索引前缀裁剪、哈希连接 + 重排、内存记账 + spill、`statement_timeout`、基准扩展 |
 | **D 生产就绪** | 可托付 | 崩溃/模糊套件、`max_txn_age` 默认、指标/慢日志、审计补全、备份压缩与演练、升级 fixture、发布门禁 |
@@ -49,8 +49,10 @@ SQL 面扩张的驱动力。
 
 ## 冻结（不做）
 
-窗口函数、`ARRAY` 列与运算符、递归 CTE、`pg_dump`/`pg_basebackup`、文件级物理拷贝、
-`SERIALIZABLE`/SSI、并行/向量化、列存、多数据库、Oracle 语法、PL/pgSQL 扩张。
+窗口函数的**帧子句**（`ROWS/RANGE/GROUPS`）、`ARRAY` 列与运算符、递归 CTE、
+`pg_dump`/`pg_basebackup`、文件级物理拷贝、`SERIALIZABLE`/SSI、并行/向量化、列存、
+多数据库、Oracle 语法、PL/pgSQL 扩张。（`row_number`/`rank`/`dense_rank` 与带
+`PARTITION BY`/`ORDER BY` 的聚合窗口已实现，见 `docs/sql-surface.md`。）
 已实现的企业特性只修 bug，不扩功能，直到阶段 1/2 达标。
 
 ## 文档地图
@@ -59,6 +61,7 @@ SQL 面扩张的驱动力。
 | --- | --- |
 | `openspec/changes/2026-12-01-roadmap/` | **本阶段路线图**：目标分解（L1/L2/L3）、可行性评估、差距分析、支柱、阶段、工作项与验收字段 |
 | `openspec/specs/` | 已部署行为基线（30 个 capability） |
+| `docs/acid.md` | ACID 契约、隔离级别矩阵、约束并发语义、不承诺的兼容项 |
 | `docs/architecture.md` | crate 分层、请求路径、执行器形态、与 PG 的架构差异 |
 | `docs/compatibility.md` | 五层兼容契约、客户端分级、已知缺口、不承诺清单 |
 | `docs/sql-surface.md` | 语句/表达式/函数的实测支持矩阵 |

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# 限内存测试入口。
+#
+# 目的：单个用例失控（大排序、大结果集、无界写缓冲、生成函数）时让测试**失败**，
+# 而不是把主机拖进 OOM 或 Swap 风暴。默认 4 GiB 地址空间上限、4 个测试线程。
+#
+# 用法：
+#   ./scripts/test-mem                       # 整个 workspace
+#   ./scripts/test-mem -p dayudb             # 只跑一个包
+#   ./scripts/test-mem -p dayudb --test acid # 只跑 ACID 套件
+#   DAYUDB_TEST_MEM_MB=2048 ./scripts/test-mem
+#   DAYUDB_TEST_MEM_MB=0 ./scripts/test-mem  # 关闭上限（不推荐）
+#
+# 注意：`ulimit -v` 限制的是**地址空间**，编译期（rustc）需求高于运行期，
+# 所以先 `--no-run` 编译，再在上限内跑测试。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+mem_mb="${DAYUDB_TEST_MEM_MB:-4096}"
+threads="${DAYUDB_TEST_THREADS:-4}"
+
+echo "==> 预编译测试二进制（不受内存上限限制）"
+cargo test --workspace --no-run "$@"
+
+if [[ "$mem_mb" == "0" ]]; then
+  echo "==> 未设置内存上限（DAYUDB_TEST_MEM_MB=0）"
+  exec cargo test --workspace "$@" -- --test-threads="$threads"
+fi
+
+echo "==> 测试内存上限 ${mem_mb} MiB（ulimit -v），测试线程 ${threads}"
+ulimit -v $((mem_mb * 1024))
+exec cargo test --workspace "$@" -- --test-threads="$threads"

@@ -26,7 +26,7 @@
 | | `ALTER TABLE RENAME CONSTRAINT` / `VALIDATE CONSTRAINT` | ✅ | `VALIDATE` 校验已有行并把 `convalidated` 置 true；UNIQUE 无需校验 |
 | | `ALTER TABLE OWNER TO` | ✅ | |
 | | `ALTER TABLE ... ALTER COLUMN ... [SET DATA] TYPE [USING expr]` | ✅ | 用旧类型解码行、按表达式转换、重写行 + 重建索引；主键列会重写主键行键 |
-| | 增删主键 | ❌ `0A000` | |
+| | `ALTER TABLE ... DROP PRIMARY KEY`（简写） | ❌ `42601` | 用 `DROP CONSTRAINT <pkey>`；`ADD PRIMARY KEY (...)` 已支持 |
 | | `SMALLSERIAL` / `SERIAL` / `BIGSERIAL` | ✅ | 建表时创建 `<table>_<column>_seq`，`DROP TABLE/COLUMN` 级联删除 |
 | | `GENERATED { ALWAYS \| BY DEFAULT } AS IDENTITY [(START WITH n INCREMENT BY n)]` | ✅ | 其他序列选项 `0A000`；`ALTER COLUMN ... ADD GENERATED` 未实现 |
 | 数据 | `INSERT ... OVERRIDING SYSTEM/USER VALUE` | ✅ | 仅对 identity 列有意义 |
@@ -41,7 +41,7 @@
 | | `ALTER TABLE ... ADD PRIMARY KEY`、`SET SCHEMA` | ✅ | 非空表可用；ADD PK 重写行键/索引，SET SCHEMA 迁移数据；`ADD COLUMN ... PRIMARY KEY/UNIQUE` 也支持 |
 | | `INSERT ... RETURNING` | ✅ | |
 | | `INSERT ... ON CONFLICT DO NOTHING/DO UPDATE` | ✅ | 不支持 `ON CONSTRAINT` |
-| | `INSERT ... DEFAULT VALUES` | ❌ | |
+| | `INSERT ... DEFAULT VALUES` | ✅ | 一行的所有列取默认值/identity；无默认值的 `NOT NULL` 列仍报 `23502` |
 | | `UPDATE ... [RETURNING]` | ✅ | |
 | | `DELETE ... [AS alias] [RETURNING]` | ✅ | 指定别名后引用原表名 `42P01` |
 | | `MERGE INTO ... USING ...` | ✅ | 不支持 `WHEN MATCHED AND`、`BY SOURCE` |
@@ -54,12 +54,12 @@
 | | `UNION/INTERSECT/EXCEPT [ALL]` | ✅ | |
 | | `VALUES (...)` 作为查询体 | ✅ | |
 | | CTE（`WITH ... AS`） | ✅ | 非递归；每次引用重新执行；`RECURSIVE`/`MATERIALIZED` → `0A000` |
-| | `LATERAL` | ❌ `42601` | |
-| | 窗口函数（`OVER`） | ❌ `0A000` | 尚未实现；必须报错，不得返回假结果 |
-| | `DISTINCT ON` | ❌ `42601` | |
+| | `LATERAL` | ✅ | 支持 `LATERAL (SELECT ...)` 与 `LATERAL fn(...)`：右侧每行用左侧**单行**作外层环境重建；`LEFT JOIN LATERAL ... ON true` 保留左侧行；`LATERAL` 后跟表名报 `42601`；非 LATERAL 的相关引用报 `42P01` |
+| | 窗口函数（`OVER`） | ◐ | 支持 `row_number`/`rank`/`dense_rank` 与聚合（`sum`/`avg`/`count`/`min`/`max`/`array_agg`/`string_agg`/`bool_*`）+ `PARTITION BY`/`ORDER BY`；默认帧 `RANGE UNBOUNDED PRECEDING .. CURRENT ROW`（含 peers），无 `ORDER BY` 时整分区。**不支持** `ROWS/RANGE/GROUPS` 帧（`0A000`）、`FILTER`、命名窗口、窗口套聚合（`0A000`）；`WHERE/GROUP BY/HAVING/RETURNING` 里出现返回 `42P20` |
+| | `DISTINCT ON (expr, ...)` | ✅ | 每组保留 `ORDER BY` 后的第一行；`ON` 表达式必须是 `ORDER BY` 前缀，否则 `42P10`；支持位置序号与聚合 |
 | 对象名 | `schema.name`（`main`/`public`） | ✅ | 其他 schema → `3F000`；`pg_catalog`/`information_schema` 只读；三段名 → `42601` |
-| 事务 | `BEGIN [ISOLATION LEVEL ...]` / `COMMIT` / `ROLLBACK` | ✅ | `SERIALIZABLE` → `0A000` |
-| | `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` | ✅ | |
+| 事务 | `BEGIN [ISOLATION LEVEL ...]` / `COMMIT` / `ROLLBACK` | ✅ | `SERIALIZABLE` → `0A000`；ACID 与隔离级别矩阵见 `acid.md` |
+| | `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` | ✅ | `ROLLBACK TO` 清除 aborted 状态，事务可继续使用 |
 | | `SET TRANSACTION ISOLATION LEVEL` | ✅ | |
 | 对象 | `CREATE/DROP VIEW` | ✅ | |
 | | `CREATE/DROP MATERIALIZED VIEW`、`REFRESH` | ✅ | 非并发 `REFRESH` |
@@ -112,11 +112,11 @@
 | `CAST(x AS t)` / `x::t` | ✅ | |
 | `DEFAULT` | ◐ | 仅 `INSERT`/`UPDATE` 赋值位置 |
 | `ORDER BY` 位置序号 | ✅ | 按输出列解析；越界 `42P10` |
-| `ORDER BY ... NULLS FIRST/LAST` | ❌ `42601` | |
+| `ORDER BY ... NULLS FIRST/LAST` | ✅ | 默认与 PG 一致：`ASC` → NULLS LAST，`DESC` → NULLS FIRST；聚合内 `ORDER BY` 与集合运算同样生效；`CREATE INDEX ... NULLS FIRST/LAST` 仍 `0A000` |
 | `GROUP BY` 位置序号 | ✅ | 按输出列解析；越界 `42P10`；引用聚合 `42803` |
-| `LIMIT ALL` | ❌ | |
-| 列通配 `t.*` | ❌ `42601` | 仅支持 `*` |
-| `ANY(array)` / `ALL(array)` | ❌ | 无 `ARRAY` 类型 |
+| `LIMIT ALL` | ✅ | 等价于不限制；见第 1 节 `SELECT` |
+| 列通配 `t.*` | ✅ | `SELECT t.*` / `RETURNING t.*` 按别名或表名展开；未知限定符 `42P01` |
+| `ANY(array)` / `ALL(array)` | ✅ | `= ANY(array)` / `<> ALL(array)`；数组**值**来自 `array[...]`/`array_agg`，数组**列**仍 `0A000` |
 
 ## 3. 函数
 
@@ -164,7 +164,7 @@
 
 | 场景 | 原行为 | 现行为 |
 | --- | --- | --- |
-| 窗口函数 `OVER` | 子句被丢弃，`row_number` 恒为 1 | `0A000` |
+| 窗口函数 `OVER` | 子句被丢弃，`row_number` 恒为 1 | 已实现（见第 1 节）；帧子句/窗口套聚合 `0A000` |
 | `GROUP BY <序号>` | 序号当常量，只产出一组 | 按输出列解析 |
 | `ORDER BY <序号>` | 序号 ≥2 时排序被忽略 | 按输出列解析 |
 | 文本→数值/日期/布尔字面量 | `42804` | 按目标类型解析（数值支持进制/空格） |

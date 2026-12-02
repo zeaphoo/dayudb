@@ -369,6 +369,29 @@ impl BufferedTxn {
         merged.into_iter().collect()
     }
 
+    /// 最新已提交范围 + 本事务写入。约束校验专用：不推进事务快照。
+    fn latest_scan(&self, range: &KeyRange) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let latest = self.engine.begin_read()?;
+        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for item in latest.scan(range.clone())? {
+            let (key, value) = item?;
+            merged.insert(key, value);
+        }
+        for (key, value) in &self.writes {
+            match value {
+                Some(value) => {
+                    if dayudb_storage::range_contains(range, key) {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                }
+                None => {
+                    merged.remove(key);
+                }
+            }
+        }
+        Ok(merged.into_iter().collect())
+    }
+
     fn commit_inner(mut self) -> Result<()> {
         self.finished = true;
         let mut apply = self.engine.begin_write()?;
@@ -378,10 +401,17 @@ impl BufferedTxn {
             Durability::Buffered
         });
 
+        // 变更日志与数据同事务提交：数据可见 ⇔ 日志存在。
+        // CSN 分配与写入用同一把进程内锁串行化，保证日志顺序 == 提交顺序。
+        //
+        // REPEATABLE READ 的 before-image 校验放在临界区内：缩小「校验通过 → 别人提交 →
+        // 自己覆盖」的窗口。存储层的乐观冲突检测（写集校验 → `Error::Conflict`）是兵底。
+        let commit_guard = COMMIT_LOCK.lock().expect("commit lock poisoned");
         if self.isolation == Isolation::RepeatableRead {
             for (key, before) in &self.before {
                 let current = apply.get(key)?;
                 if current != *before {
+                    drop(commit_guard);
                     self.locks.release_all(self.tx_id);
                     return Err(Error::Conflict);
                 }
@@ -394,11 +424,9 @@ impl BufferedTxn {
                 None => apply.delete(key)?,
             }
         }
-        // 变更日志与数据同事务提交：数据可见 ⇔ 日志存在。
-        // CSN 分配与写入用同一把进程内锁串行化，保证日志顺序 == 提交顺序。
-        let commit_guard = COMMIT_LOCK.lock().expect("commit lock poisoned");
         let csn = dayudb_catalog::allocate_csn(&*apply);
         if let Err(error) = dayudb_catalog::append_changes(&mut *apply, &self.writes, csn) {
+            drop(commit_guard);
             self.locks.release_all(self.tx_id);
             return Err(Error::Corruption(format!(
                 "cannot write change log: {error}"
@@ -477,6 +505,17 @@ impl WriteTransaction for BufferedTxn {
 
     fn as_read(&self) -> &dyn ReadTransaction {
         self
+    }
+
+    fn get_latest(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(value) = self.writes.get(key) {
+            return Ok(value.clone());
+        }
+        self.engine.begin_read()?.get(key)
+    }
+
+    fn scan_latest(&self, range: KeyRange) -> Result<Vec<KvPair>> {
+        self.latest_scan(&range)
     }
 
     fn lock(&mut self, key: &[u8], exclusive: bool) -> Result<()> {

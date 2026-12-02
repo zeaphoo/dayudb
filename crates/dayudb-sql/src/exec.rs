@@ -225,7 +225,7 @@ use dayudb_catalog::{
     Sequence, Table, TriggerEvent, TriggerTiming, UniqueConstraint, View,
 };
 use dayudb_encoding::{decode_revisioned, encode_key, encode_revisioned, encode_row, KeyPart};
-use dayudb_storage::{Engine, KeyRange, ReadTransaction, WriteTransaction};
+use dayudb_storage::{Engine, KeyIter, KeyRange, KvPair, ReadTransaction, WriteTransaction};
 use regex::Regex;
 
 use crate::ast::{
@@ -676,6 +676,304 @@ fn execute_values(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 投影后的一行：输出值、`ORDER BY` 键、行键、`DISTINCT ON` 键。
+type ProjectedRow = (Vec<Value>, Vec<Value>, Vec<u8>, Vec<Value>);
+
+/// 单个 `ORDER BY` 项的比较：实现 PostgreSQL 的 NULL 默认顺序
+/// （`ASC` → NULLS LAST，`DESC` → NULLS FIRST）与显式 `NULLS FIRST/LAST`。
+fn compare_order_value(spec: &OrderBy, left: &Value, right: &Value) -> Ordering {
+    let nulls_first = spec.nulls_first.unwrap_or(spec.desc);
+    match (left.is_null(), right.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (false, false) => {
+            let ordering = left.compare(right).unwrap_or(Ordering::Equal);
+            if spec.desc {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        }
+    }
+}
+
+fn compare_order_keys(order_by: &[OrderBy], left: &[Value], right: &[Value]) -> Ordering {
+    for (index, spec) in order_by.iter().enumerate() {
+        let ordering = compare_order_value(spec, &left[index], &right[index]);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
+/// 把 `ORDER BY` / `DISTINCT ON` 的表达式解析成值：位置序号、输出列名，或对源行求值。
+fn reference_value(
+    expr: &Expr,
+    values: &[Value],
+    output_columns: &[ColumnMeta],
+    env: &Env<'_>,
+    aggs: Option<&HashMap<String, Value>>,
+    ctx: &mut ExecContext,
+    params: &[Value],
+) -> Result<Value> {
+    if let Expr::Literal(Value::BigInt(position)) = expr {
+        let index = ordinal_index(*position, values.len()).ok_or_else(|| {
+            Error::sql(
+                "42P10",
+                format!("position {position} is not in select list"),
+            )
+        })?;
+        return Ok(values[index].clone());
+    }
+    if let Expr::Column(name) = expr {
+        if let Some(index) = output_columns
+            .iter()
+            .position(|column| &column.name == name)
+        {
+            return Ok(values[index].clone());
+        }
+    }
+    match aggs {
+        Some(aggs) => eval_with_aggs(expr, env, aggs, ctx, params),
+        None => eval(expr, env, ctx, params),
+    }
+}
+
+/// `ORDER BY` / `DISTINCT ON` 表达式在输出列表中的标签（用于 DISTINCT ON 的匹配校验）。
+fn reference_label(expr: &Expr, output_columns: &[ColumnMeta]) -> String {
+    if let Expr::Literal(Value::BigInt(position)) = expr {
+        if let Some(index) = ordinal_index(*position, output_columns.len()) {
+            return output_columns[index].name.clone();
+        }
+    }
+    expression_label(expr)
+}
+
+/// 窗口函数的 `OVER (PARTITION BY ... ORDER BY ...)` 规格（解包 `Expr::At`）。
+fn window_spec(expr: &Expr) -> Option<&crate::ast::WindowSpec> {
+    match expr {
+        Expr::Window(spec) => Some(spec),
+        Expr::At(inner, _) => window_spec(inner),
+        _ => None,
+    }
+}
+
+/// 在投影前把窗口函数求值成隐藏列（`\u{1}windowN`），并把 select item 改写成列引用。
+///
+/// 只支持「窗口套行」：`SELECT dept, sum(v) OVER (PARTITION BY dept)`。
+/// 窗口套聚合（`rank() OVER (ORDER BY sum(v))`）需要先算聚合再算窗口，返回 `0A000`。
+fn prepare_windows<'a>(
+    select: &'a Select,
+    from: &mut Relation,
+    rows: &mut [Vec<Value>],
+    ctx: &mut ExecContext,
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+    aggregate: bool,
+) -> Result<(std::borrow::Cow<'a, Select>, usize)> {
+    let mut specs: Vec<(usize, crate::ast::WindowSpec)> = Vec::new();
+    for (index, item) in select.items.iter().enumerate() {
+        if let SelectItem::Expr(expr, _) = item {
+            if let Some(spec) = window_spec(expr) {
+                specs.push((index, spec.clone()));
+            }
+        }
+    }
+    let visible = from.columns.len();
+    if specs.is_empty() {
+        return Ok((std::borrow::Cow::Borrowed(select), visible));
+    }
+    if aggregate {
+        return Err(Error::sql(
+            "0A000",
+            "window functions over aggregate results are not supported",
+        ));
+    }
+    let mut rewritten = select.clone();
+    for (index, spec) in specs {
+        let values = window_values(&spec, rows, &from.columns, ctx, params, outer)?;
+        let name = format!("\u{1}window{index}");
+        let ty = static_type(
+            &Expr::Window(Box::new(spec.clone())),
+            &from.columns,
+            params,
+            None,
+        )?;
+        from.columns.push(ColumnMeta {
+            qualifier: None,
+            name: name.clone(),
+            ty,
+            declared: DeclaredColumn::default(),
+        });
+        for (row, value) in rows.iter_mut().zip(values) {
+            row.push(value);
+        }
+        // 输出列名沿用原表达式标签（`row_number` / `sum` 等），不能泄漏隐藏列名。
+        let alias = match &select.items[index] {
+            SelectItem::Expr(_, Some(alias)) => Some(alias.clone()),
+            SelectItem::Expr(expr, None) => Some(expression_label(expr)),
+            _ => None,
+        };
+        rewritten.items[index] = SelectItem::Expr(Expr::Column(name), alias);
+    }
+    Ok((std::borrow::Cow::Owned(rewritten), visible))
+}
+
+fn window_values(
+    spec: &crate::ast::WindowSpec,
+    rows: &[Vec<Value>],
+    columns: &[ColumnMeta],
+    ctx: &mut ExecContext,
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<Vec<Value>> {
+    let aggregate = matches!(
+        spec.name.as_str(),
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "array_agg"
+            | "string_agg"
+            | "bool_and"
+            | "bool_or"
+    );
+    if !aggregate && !matches!(spec.name.as_str(), "row_number" | "rank" | "dense_rank") {
+        return Err(Error::sql(
+            "42883",
+            format!("window function {} does not exist", spec.name),
+        ));
+    }
+    let mut out = vec![Value::Null; rows.len()];
+    // PARTITION BY：按分区键分组，保持首次出现顺序。
+    let mut partitions: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let env = Env {
+            columns,
+            row,
+            outer,
+        };
+        let key = spec
+            .partition_by
+            .iter()
+            .map(|expr| eval(expr, &env, ctx, params))
+            .collect::<Result<Vec<_>>>()?;
+        match partitions.iter_mut().find(|(existing, _)| *existing == key) {
+            Some((_, members)) => members.push(index),
+            None => partitions.push((key, vec![index])),
+        }
+    }
+    for (_, members) in partitions {
+        let mut ordered: Vec<(Vec<Value>, usize)> = Vec::with_capacity(members.len());
+        for index in &members {
+            let row = &rows[*index];
+            let env = Env {
+                columns,
+                row,
+                outer,
+            };
+            let key = spec
+                .order_by
+                .iter()
+                .map(|order| eval(&order.expr, &env, ctx, params))
+                .collect::<Result<Vec<_>>>()?;
+            ordered.push((key, *index));
+        }
+        if !spec.order_by.is_empty() {
+            ordered.sort_by(|left, right| compare_order_keys(&spec.order_by, &left.0, &right.0));
+        }
+        let len = ordered.len();
+        if len == 0 {
+            continue;
+        }
+        // 参数值每行只求一次；帧是前缀切片。
+        let arg_values: Vec<Value> = if aggregate {
+            let mut values = Vec::with_capacity(len);
+            for (_, index) in &ordered {
+                let row = &rows[*index];
+                let env = Env {
+                    columns,
+                    row,
+                    outer,
+                };
+                values.push(if spec.star {
+                    Value::BigInt(1)
+                } else if let Some(arg) = spec.args.first() {
+                    eval(arg, &env, ctx, params)?
+                } else {
+                    Value::Null
+                });
+            }
+            values
+        } else {
+            Vec::new()
+        };
+        // peer 组：默认帧是 RANGE UNBOUNDED PRECEDING .. CURRENT ROW（含 peers）。
+        let mut peer_start = vec![0usize; len];
+        let mut dense_rank = vec![1i64; len];
+        let mut frame_end = vec![len - 1; len];
+        if !spec.order_by.is_empty() {
+            let mut start = 0usize;
+            let mut group = 1i64;
+            for position in 0..len {
+                if position > 0
+                    && compare_order_keys(
+                        &spec.order_by,
+                        &ordered[position - 1].0,
+                        &ordered[position].0,
+                    ) != Ordering::Equal
+                {
+                    start = position;
+                    group += 1;
+                }
+                peer_start[position] = start;
+                dense_rank[position] = group;
+            }
+            let mut end = 0usize;
+            for position in 0..len {
+                if end < position {
+                    end = position;
+                }
+                while end + 1 < len
+                    && compare_order_keys(&spec.order_by, &ordered[end + 1].0, &ordered[position].0)
+                        == Ordering::Equal
+                {
+                    end += 1;
+                }
+                frame_end[position] = end;
+            }
+        }
+        for position in 0..len {
+            let row_index = ordered[position].1;
+            out[row_index] = match spec.name.as_str() {
+                "row_number" => Value::BigInt(position as i64 + 1),
+                "rank" => Value::BigInt(peer_start[position] as i64 + 1),
+                "dense_rank" => Value::BigInt(dense_rank[position]),
+                _ => {
+                    let end = frame_end[position];
+                    aggregate_from_values(&spec.name, &arg_values[..=end], &[])?
+                }
+            };
+        }
+    }
+    Ok(out)
+}
+
 fn execute_select(
     rt: &dyn ReadTransaction,
     ctx: &mut ExecContext,
@@ -684,6 +982,25 @@ fn execute_select(
     params: &[Value],
     outer: Option<&Env<'_>>,
 ) -> Result<Relation> {
+    // 窗口函数只能出现在 SELECT 列表 / ORDER BY 中（PostgreSQL 语义）。
+    if select.filter.as_ref().is_some_and(contains_window) {
+        return Err(Error::sql(
+            "42P20",
+            "window functions are not allowed in WHERE",
+        ));
+    }
+    if select.group_by.iter().any(contains_window) {
+        return Err(Error::sql(
+            "42P20",
+            "window functions are not allowed in GROUP BY",
+        ));
+    }
+    if select.having.as_ref().is_some_and(contains_window) {
+        return Err(Error::sql(
+            "42P20",
+            "window functions are not allowed in HAVING",
+        ));
+    }
     // 简单单表查询：流式扫描，`LIMIT` 命中即停，避免整表物化。
     // 相关子查询（`outer` 非空）不走流式，避免丢失外层列解析上下文。
     if outer.is_none() {
@@ -704,7 +1021,7 @@ fn execute_select(
         }
     }
 
-    let from = match &select.from {
+    let mut from = match &select.from {
         Some(FromItem::Table { name, alias, .. }) if select.filter.is_some() => {
             let table = resolve_relation_read(rt, name)?
                 .and_then(|name| catalog::get_table(rt, &name).transpose())
@@ -765,7 +1082,12 @@ fn execute_select(
             .iter()
             .any(|order| has_aggregate(&order.expr));
 
-    let mut projected: Vec<(Vec<Value>, Vec<Value>, Vec<u8>)> = Vec::new();
+    // 窗口函数在过滤之后、投影之前对整行集求值，结果作为隐藏列附加。
+    let (select, visible_width) =
+        prepare_windows(select, &mut from, &mut rows, ctx, params, outer, aggregate)?;
+    let select = select.as_ref();
+
+    let mut projected: Vec<ProjectedRow> = Vec::new();
     let mut output_columns: Vec<ColumnMeta> = Vec::new();
 
     if aggregate {
@@ -821,31 +1143,35 @@ fn execute_select(
                 .collect::<Result<Vec<_>>>()?;
             let mut keys = Vec::new();
             for order in &query.order_by {
-                if let Expr::Literal(Value::BigInt(position)) = &order.expr {
-                    let index = ordinal_index(*position, values.len()).ok_or_else(|| {
-                        Error::sql(
-                            "42P10",
-                            format!("ORDER BY position {position} is not in select list"),
-                        )
-                    })?;
-                    keys.push(values[index].clone());
-                    continue;
-                }
-                if let Expr::Column(name) = &order.expr {
-                    if let Some(index) = output_columns.iter().position(|c| &c.name == name) {
-                        keys.push(values[index].clone());
-                        continue;
-                    }
-                }
-                keys.push(eval_with_aggs(&order.expr, &env, &aggs, ctx, params)?);
+                keys.push(reference_value(
+                    &order.expr,
+                    &values,
+                    &output_columns,
+                    &env,
+                    Some(&aggs),
+                    ctx,
+                    params,
+                )?);
             }
-            projected.push((values, keys, Vec::new()));
+            let mut distinct_keys = Vec::new();
+            for expr in select.distinct_on.iter().flatten() {
+                distinct_keys.push(reference_value(
+                    expr,
+                    &values,
+                    &output_columns,
+                    &env,
+                    Some(&aggs),
+                    ctx,
+                    params,
+                )?);
+            }
+            projected.push((values, keys, Vec::new(), distinct_keys));
         }
     } else {
         for item in &select.items {
             match item {
                 SelectItem::Star => {
-                    for column in &from.columns {
+                    for column in from.columns.iter().take(visible_width) {
                         output_columns.push(column.clone());
                     }
                 }
@@ -877,7 +1203,7 @@ fn execute_select(
                 outer,
             };
             let generated = if has_srf {
-                project_rows(select, &env, ctx, params)?
+                project_rows(select, &env, ctx, params, visible_width)?
             } else {
                 vec![select
                     .items
@@ -887,6 +1213,7 @@ fn execute_select(
                             .columns
                             .iter()
                             .enumerate()
+                            .take(visible_width)
                             .map(|(index, _)| Ok(row[index].clone()))
                             .collect::<Vec<Result<Value>>>(),
                         SelectItem::QualifiedStar(qualifier) => {
@@ -905,28 +1232,33 @@ fn execute_select(
             for values in generated {
                 let mut keys = Vec::new();
                 for order in &query.order_by {
-                    if let Expr::Literal(Value::BigInt(position)) = &order.expr {
-                        let index = ordinal_index(*position, values.len()).ok_or_else(|| {
-                            Error::sql(
-                                "42P10",
-                                format!("ORDER BY position {position} is not in select list"),
-                            )
-                        })?;
-                        keys.push(values[index].clone());
-                        continue;
-                    }
-                    if let Expr::Column(name) = &order.expr {
-                        if let Some(index) = output_columns.iter().position(|c| &c.name == name) {
-                            keys.push(values[index].clone());
-                            continue;
-                        }
-                    }
-                    keys.push(eval(&order.expr, &env, ctx, params)?);
+                    keys.push(reference_value(
+                        &order.expr,
+                        &values,
+                        &output_columns,
+                        &env,
+                        None,
+                        ctx,
+                        params,
+                    )?);
+                }
+                let mut distinct_keys = Vec::new();
+                for expr in select.distinct_on.iter().flatten() {
+                    distinct_keys.push(reference_value(
+                        expr,
+                        &values,
+                        &output_columns,
+                        &env,
+                        None,
+                        ctx,
+                        params,
+                    )?);
                 }
                 projected.push((
                     values,
                     keys,
                     from.keys.get(row_index).cloned().unwrap_or_default(),
+                    distinct_keys,
                 ));
             }
         }
@@ -934,7 +1266,7 @@ fn execute_select(
 
     if select.distinct {
         let mut seen: Vec<Vec<Value>> = Vec::new();
-        projected.retain(|(values, _, _)| {
+        projected.retain(|(values, _, _, _)| {
             if seen.contains(values) {
                 false
             } else {
@@ -945,18 +1277,36 @@ fn execute_select(
     }
 
     if !query.order_by.is_empty() {
-        projected.sort_by(|(_, left, _), (_, right, _)| {
-            for (index, order) in query.order_by.iter().enumerate() {
-                let ordering = left[index].total_cmp_for_sort(&right[index]);
-                if ordering != Ordering::Equal {
-                    return if order.desc {
-                        ordering.reverse()
-                    } else {
-                        ordering
-                    };
+        projected.sort_by(|(_, left, _, _), (_, right, _, _)| {
+            compare_order_keys(&query.order_by, left, right)
+        });
+    }
+
+    if let Some(distinct_on) = &select.distinct_on {
+        // PostgreSQL 要求 DISTINCT ON 的表达式是 ORDER BY 的前缀（否则 42P10），
+        // 这样「每组保留哪一行」才有确定含义。
+        if !query.order_by.is_empty() {
+            for (index, expr) in distinct_on.iter().enumerate() {
+                let matched = query.order_by.get(index).is_some_and(|order| {
+                    reference_label(&order.expr, &output_columns)
+                        == reference_label(expr, &output_columns)
+                });
+                if !matched {
+                    return Err(Error::sql(
+                        "42P10",
+                        "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
+                    ));
                 }
             }
-            Ordering::Equal
+        }
+        let mut seen: Vec<Vec<Value>> = Vec::new();
+        projected.retain(|(_, _, _, keys)| {
+            if seen.contains(keys) {
+                false
+            } else {
+                seen.push(keys.clone());
+                true
+            }
         });
     }
 
@@ -964,9 +1314,9 @@ fn execute_select(
         columns: output_columns,
         rows: projected
             .iter()
-            .map(|(values, _, _)| values.clone())
+            .map(|(values, _, _, _)| values.clone())
             .collect(),
-        keys: projected.into_iter().map(|(_, _, key)| key).collect(),
+        keys: projected.into_iter().map(|(_, _, key, _)| key).collect(),
     };
     apply_limit(&mut relation, query.limit, query.offset);
     Ok(relation)
@@ -992,7 +1342,8 @@ pub(crate) fn streamable_select(select: &Select, query: &Query) -> bool {
         return false;
     }
     !select.items.iter().any(|item| {
-        matches!(item, SelectItem::Expr(expr, _) if has_aggregate(expr) || srf_name(expr).is_some())
+        matches!(item, SelectItem::Expr(expr, _)
+            if has_aggregate(expr) || srf_name(expr).is_some() || window_spec(expr).is_some())
     })
 }
 
@@ -1321,6 +1672,12 @@ fn expression_label(expr: &Expr) -> String {
         Expr::At(inner, _) => expression_label(inner),
         Expr::Column(name) => name.rsplit('.').next().unwrap_or(name).to_string(),
         Expr::Func { name, .. } => name.rsplit('.').next().unwrap_or(name).to_string(),
+        Expr::Window(spec) => spec
+            .name
+            .rsplit('.')
+            .next()
+            .unwrap_or(&spec.name)
+            .to_string(),
         Expr::Cast(_, target) => target.declared.clone(),
         _ => "?column?".into(),
     }
@@ -1711,6 +2068,7 @@ fn project_rows(
     env: &Env<'_>,
     ctx: &mut ExecContext,
     params: &[Value],
+    visible_width: usize,
 ) -> Result<Vec<Vec<Value>>> {
     let mut expansions: Vec<Option<Vec<Value>>> = Vec::with_capacity(select.items.len());
     let mut width = 0usize;
@@ -1740,7 +2098,9 @@ fn project_rows(
                 (Some(items), _) => {
                     values.push(items.get(index).cloned().unwrap_or(Value::Null));
                 }
-                (None, SelectItem::Star) => values.extend(env.row.iter().cloned()),
+                (None, SelectItem::Star) => {
+                    values.extend(env.row.iter().take(visible_width).cloned())
+                }
                 (None, SelectItem::QualifiedStar(qualifier)) => {
                     for index in qualified_indices(env.columns, qualifier)? {
                         values.push(env.row[index].clone());
@@ -1754,6 +2114,39 @@ fn project_rows(
         rows.push(values);
     }
     Ok(rows)
+}
+
+/// 当前查询层是否含窗口函数（不进入子查询：子查询有自己的作用域）。
+fn contains_window(expr: &Expr) -> bool {
+    match expr {
+        Expr::Window(_) => true,
+        Expr::At(inner, _)
+        | Expr::Variadic(inner)
+        | Expr::Unary(_, inner)
+        | Expr::IsNull(inner, _)
+        | Expr::IsTruth(inner, _, _)
+        | Expr::Cast(inner, _) => contains_window(inner),
+        Expr::Binary(_, left, right) => contains_window(left) || contains_window(right),
+        Expr::Func { args, order_by, .. } => {
+            args.iter().any(contains_window)
+                || order_by.iter().any(|order| contains_window(&order.expr))
+        }
+        Expr::InList { expr, list, .. } => {
+            contains_window(expr) || list.iter().any(contains_window)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(contains_window)
+                || branches
+                    .iter()
+                    .any(|(when, then)| contains_window(when) || contains_window(then))
+                || else_expr.as_deref().is_some_and(contains_window)
+        }
+        _ => false,
+    }
 }
 
 fn has_aggregate(expr: &Expr) -> bool {
@@ -1862,6 +2255,107 @@ fn collect_aggregate_keys<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+/// 聚合函数的求值核心；`compute_aggregates` 与窗口函数共用。
+fn aggregate_from_values(name: &str, values: &[Value], delimiters: &[Value]) -> Result<Value> {
+    let value = match name {
+        "count" => Value::BigInt(values.iter().filter(|value| !value.is_null()).count() as i64),
+        "sum" | "avg" => {
+            let numbers: Vec<Value> = values
+                .iter()
+                .filter(|value| !value.is_null())
+                .cloned()
+                .collect();
+            if numbers.is_empty() {
+                Value::Null
+            } else {
+                let mut sum = BigDecimal::zero();
+                for number in &numbers {
+                    sum += as_decimal(number).ok_or_else(|| {
+                        Error::sql("42804", "aggregate requires a numeric argument")
+                    })?;
+                }
+                if name == "avg" {
+                    Value::Numeric(sum / BigDecimal::from(numbers.len() as i64))
+                } else {
+                    Value::Numeric(sum)
+                }
+            }
+        }
+        "min" | "max" => {
+            let mut best: Option<Value> = None;
+            for value in values.iter().filter(|value| !value.is_null()).cloned() {
+                best = Some(match best {
+                    None => value,
+                    Some(current) => {
+                        let ordering = value.compare(&current).unwrap_or(Ordering::Equal);
+                        if (name == "min" && ordering == Ordering::Less)
+                            || (name == "max" && ordering == Ordering::Greater)
+                        {
+                            value
+                        } else {
+                            current
+                        }
+                    }
+                });
+            }
+            best.unwrap_or(Value::Null)
+        }
+        "array_agg" => {
+            let items: Vec<Value> = values
+                .iter()
+                .filter(|value| !value.is_null())
+                .cloned()
+                .collect();
+            Value::Text(array_literal(&items))
+        }
+        "string_agg" => {
+            let mut result = String::new();
+            let mut first = true;
+            for (index, value) in values.iter().enumerate() {
+                if value.is_null() {
+                    continue;
+                }
+                if !first {
+                    if let Some(delimiter) = delimiters.get(index) {
+                        if !delimiter.is_null() {
+                            result.push_str(&delimiter.format());
+                        }
+                    }
+                }
+                result.push_str(&value.format());
+                first = false;
+            }
+            Value::Text(result)
+        }
+        "bool_and" | "bool_or" => {
+            let mut result = name == "bool_and";
+            let mut seen = false;
+            for value in values.iter().filter(|value| !value.is_null()) {
+                let truth = value
+                    .truth()
+                    .ok_or_else(|| Error::sql("42804", format!("{name} requires boolean input")))?;
+                if name == "bool_and" {
+                    result &= truth;
+                } else {
+                    result |= truth;
+                }
+                seen = true;
+            }
+            if seen {
+                Value::Boolean(result)
+            } else {
+                Value::Null
+            }
+        }
+        _ => {
+            return Err(Error::sql(
+                "42883",
+                format!("aggregate {name} does not exist"),
+            ))
+        }
+    };
+    Ok(value)
+}
 fn compute_aggregates(
     select: &Select,
     query: &Query,
@@ -1931,19 +2425,8 @@ fn compute_aggregates(
             }
         }
         if !order_by.is_empty() {
-            ordered.sort_by(|(left, _, _), (right, _, _)| {
-                for (index, order) in order_by.iter().enumerate() {
-                    let ordering = left[index].total_cmp_for_sort(&right[index]);
-                    if ordering != Ordering::Equal {
-                        return if order.desc {
-                            ordering.reverse()
-                        } else {
-                            ordering
-                        };
-                    }
-                }
-                Ordering::Equal
-            });
+            ordered
+                .sort_by(|(left, _, _), (right, _, _)| compare_order_keys(order_by, left, right));
             let mut sorted_values = Vec::with_capacity(ordered.len());
             let mut sorted_delimiters = Vec::with_capacity(ordered.len());
             for (_, value, delimiter) in ordered {
@@ -1953,96 +2436,7 @@ fn compute_aggregates(
             values = sorted_values;
             delimiters = sorted_delimiters;
         }
-        let value = match name.as_str() {
-            "count" => Value::BigInt(values.iter().filter(|value| !value.is_null()).count() as i64),
-            "sum" | "avg" => {
-                let numbers: Vec<Value> = values
-                    .into_iter()
-                    .filter(|value| !value.is_null())
-                    .collect();
-                if numbers.is_empty() {
-                    Value::Null
-                } else {
-                    let mut sum = BigDecimal::zero();
-                    for number in &numbers {
-                        sum += as_decimal(number).ok_or_else(|| {
-                            Error::sql("42804", "aggregate requires a numeric argument")
-                        })?;
-                    }
-                    if name == "avg" {
-                        Value::Numeric(sum / BigDecimal::from(numbers.len() as i64))
-                    } else {
-                        Value::Numeric(sum)
-                    }
-                }
-            }
-            "min" | "max" => {
-                let mut best: Option<Value> = None;
-                for value in values.into_iter().filter(|value| !value.is_null()) {
-                    best = Some(match best {
-                        None => value,
-                        Some(current) => {
-                            let ordering = value.compare(&current).unwrap_or(Ordering::Equal);
-                            if (name == "min" && ordering == Ordering::Less)
-                                || (name == "max" && ordering == Ordering::Greater)
-                            {
-                                value
-                            } else {
-                                current
-                            }
-                        }
-                    });
-                }
-                best.unwrap_or(Value::Null)
-            }
-            "array_agg" => {
-                let items: Vec<Value> = values
-                    .into_iter()
-                    .filter(|value| !value.is_null())
-                    .collect();
-                Value::Text(array_literal(&items))
-            }
-            "string_agg" => {
-                let mut result = String::new();
-                let mut first = true;
-                for (index, value) in values.into_iter().enumerate() {
-                    if value.is_null() {
-                        continue;
-                    }
-                    if !first {
-                        if let Some(delimiter) = delimiters.get(index) {
-                            if !delimiter.is_null() {
-                                result.push_str(&delimiter.format());
-                            }
-                        }
-                    }
-                    result.push_str(&value.format());
-                    first = false;
-                }
-                Value::Text(result)
-            }
-            "bool_and" | "bool_or" => {
-                let mut result = name == "bool_and";
-                let mut seen = false;
-                for value in values.iter().filter(|value| !value.is_null()) {
-                    let truth = value.truth().ok_or_else(|| {
-                        Error::sql("42804", format!("{name} requires boolean input"))
-                    })?;
-                    if name == "bool_and" {
-                        result &= truth;
-                    } else {
-                        result |= truth;
-                    }
-                    seen = true;
-                }
-                if seen {
-                    Value::Boolean(result)
-                } else {
-                    Value::Null
-                }
-            }
-            _ => unreachable!(),
-        };
+        let value = aggregate_from_values(name, &values, &delimiters)?;
         result.insert(format!("{expr:?}"), value);
     }
     Ok(result)
@@ -2148,6 +2542,10 @@ fn eval_with_aggs(
 
 fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> Result<Value> {
     match expr {
+        Expr::Window(_) => Err(Error::sql(
+            "42P20",
+            "window functions are not allowed in this context",
+        )),
         Expr::At(inner, position) => eval(inner, env, ctx, params).map_err(|error| {
             let text = error.to_string();
             if text.contains("format()")
@@ -3286,8 +3684,11 @@ fn eval_function(
         }
     };
     if matches!(name, "row_number" | "rank" | "dense_rank") {
-        // 窗口函数依赖 OVER；当前未实现，统一报错而不是返回常量。
-        return Err(Error::sql("0A000", "window functions are not supported"));
+        // 窗口函数必须有 OVER；没有 OVER 是语法/语义错误，不能返回常量。
+        return Err(Error::sql(
+            "42P20",
+            format!("window function {name} requires an OVER clause"),
+        ));
     }
     if let Some(value) = eval_scalar_function(name, args, env, ctx, params)? {
         return Ok(value);
@@ -5134,6 +5535,18 @@ fn static_type(
     match expr {
         Expr::At(inner, _) => static_type(inner, columns, params, tx),
         Expr::Variadic(inner) => static_type(inner, columns, params, tx),
+        Expr::Window(spec) => Ok(match spec.name.as_str() {
+            "row_number" | "rank" | "dense_rank" | "count" => ColumnType::BigInt,
+            "sum" | "avg" => ColumnType::Numeric {
+                precision: 38,
+                scale: 9,
+            },
+            "bool_and" | "bool_or" => ColumnType::Boolean,
+            "min" | "max" => spec.args.first().map_or(Ok(ColumnType::Text), |arg| {
+                static_type(arg, columns, params, tx)
+            })?,
+            _ => ColumnType::Text,
+        }),
         Expr::Literal(value) => Ok(match value {
             Value::BigInt(_) => ColumnType::BigInt,
             Value::Double(_) => ColumnType::Double,
@@ -5393,6 +5806,7 @@ fn build_from(
             query,
             alias,
             columns,
+            ..
         } => {
             let mut relation = execute_query_inner(rt, ctx, query, params, outer)?;
             apply_column_aliases(&mut relation.columns, columns.as_deref())?;
@@ -5406,6 +5820,7 @@ fn build_from(
             args,
             alias,
             columns,
+            ..
         } => {
             if args.iter().any(|arg| srf_name(arg).is_some()) {
                 return Err(Error::sql(
@@ -5413,11 +5828,12 @@ fn build_from(
                     "set-returning functions must appear at top level of FROM",
                 ));
             }
+            // LATERAL 函数：参数需要看到左侧行，所以沿用 `outer` 链。
             let empty = Vec::new();
             let env = Env {
                 columns: &[],
                 row: &empty,
-                outer: None,
+                outer,
             };
             if name == "pg_input_error_info" {
                 let mut columns_meta = vec![
@@ -5523,6 +5939,19 @@ fn build_from(
             using,
         } => {
             let left = build_from(rt, ctx, left, params, outer)?;
+            if is_lateral(right) {
+                return lateral_join(
+                    rt,
+                    ctx,
+                    left,
+                    right,
+                    *kind,
+                    on.as_ref(),
+                    using,
+                    params,
+                    outer,
+                );
+            }
             let right = build_from(rt, ctx, right, params, outer)?;
             join_relations(
                 rt,
@@ -5813,6 +6242,7 @@ fn from_columns(
             query,
             alias,
             columns,
+            ..
         } => {
             let mut columns_meta = plan_query_columns(rt, ctx, query, params)?;
             apply_column_aliases(&mut columns_meta, columns.as_deref())?;
@@ -6095,6 +6525,17 @@ fn infer_expr(expr: &Expr, columns: &[ColumnMeta], types: &mut [Option<ColumnTyp
     match expr {
         Expr::At(inner, _) => infer_expr(inner, columns, types),
         Expr::Variadic(inner) => infer_expr(inner, columns, types),
+        Expr::Window(spec) => {
+            for arg in &spec.args {
+                infer_expr(arg, columns, types);
+            }
+            for arg in &spec.partition_by {
+                infer_expr(arg, columns, types);
+            }
+            for order in &spec.order_by {
+                infer_expr(&order.expr, columns, types);
+            }
+        }
         Expr::Cast(inner, target) => {
             assign_parameter(inner, target.ty, types);
             infer_expr(inner, columns, types);
@@ -6211,6 +6652,65 @@ fn join_output_columns(
         }
     }
     Ok((columns, left_using, right_using))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_lateral(item: &FromItem) -> bool {
+    match item {
+        FromItem::Derived { lateral, .. } | FromItem::Function { lateral, .. } => *lateral,
+        _ => false,
+    }
+}
+
+/// `FROM t, LATERAL (...)`：右侧每一项都用左侧**单行**作为外层环境重新构建。
+///
+/// 复用 `join_relations` 的单行连接：外连接在右侧为空时补 NULL 的语义因此自动一致。
+/// 代价是每行重建一次子查询（OLTP 规模可接受；大表横向连接会慢）。
+#[allow(clippy::too_many_arguments)]
+fn lateral_join(
+    rt: &dyn ReadTransaction,
+    ctx: &mut ExecContext,
+    left: Relation,
+    right_item: &FromItem,
+    kind: JoinKind,
+    on: Option<&Expr>,
+    using: &[String],
+    params: &[Value],
+    outer: Option<&Env<'_>>,
+) -> Result<Relation> {
+    let mut result: Option<Relation> = None;
+    for row in &left.rows {
+        let left_env = Env {
+            columns: &left.columns,
+            row,
+            outer,
+        };
+        let right = build_from(rt, ctx, right_item, params, Some(&left_env))?;
+        let one_left = Relation {
+            columns: left.columns.clone(),
+            rows: vec![row.clone()],
+            keys: vec![Vec::new()],
+        };
+        let joined = join_relations(rt, ctx, one_left, right, kind, on, using, params, outer)?;
+        match &mut result {
+            None => result = Some(joined),
+            Some(acc) => {
+                acc.rows.extend(joined.rows);
+                acc.keys.extend(joined.keys);
+            }
+        }
+    }
+    if let Some(result) = result {
+        return Ok(result);
+    }
+    // 左侧为空：列仍要能推断（用计划阶段的列投影），结果集为空。
+    let right_columns = from_columns(rt, ctx, right_item, params)?;
+    let columns = join_output_columns(&left.columns, &right_columns, using)?.0;
+    Ok(Relation {
+        columns,
+        rows: Vec::new(),
+        keys: Vec::new(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6467,13 +6967,9 @@ fn sort_relation(
         let left = &relation.rows[*left];
         let right = &relation.rows[*right];
         for (position, spec) in order_by.iter().enumerate() {
-            let ordering = left[keys[position]].total_cmp_for_sort(&right[keys[position]]);
+            let ordering = compare_order_value(spec, &left[keys[position]], &right[keys[position]]);
             if ordering != Ordering::Equal {
-                return if spec.desc {
-                    ordering.reverse()
-                } else {
-                    ordering
-                };
+                return ordering;
             }
         }
         Ordering::Equal
@@ -7566,6 +8062,37 @@ fn scan_rows(tx: &dyn ReadTransaction, table: &Table) -> Result<Vec<(Vec<u8>, Ve
     Ok(rows)
 }
 
+/// 约束校验专用读视图：看「最新已提交 + 本事务写入」，不受 `REPEATABLE READ`
+/// 快照影响。
+///
+/// PostgreSQL 的唯一/外键校验也不是用事务快照：它读索引页上的最新状态
+/// （`SnapshotDirty` / `FOR KEY SHARE`）后再等待/报错，否则快照隔离下会出现
+/// 唯一约束重复与悬挂外键。这里只放宽*校验*的读源，事务自身的查询仍走快照。
+struct LatestRead<'a>(&'a dyn WriteTransaction);
+
+impl ReadTransaction for LatestRead<'_> {
+    fn get(&self, key: &[u8]) -> dayudb_storage::Result<Option<Vec<u8>>> {
+        self.0.get_latest(key)
+    }
+
+    fn scan(&self, range: KeyRange) -> dayudb_storage::Result<KeyIter<'_>> {
+        let pairs: Vec<dayudb_storage::Result<KvPair>> =
+            self.0.scan_latest(range)?.into_iter().map(Ok).collect();
+        Ok(Box::new(pairs.into_iter()))
+    }
+
+    fn scan_reverse(&self, range: KeyRange) -> dayudb_storage::Result<KeyIter<'_>> {
+        let pairs: Vec<dayudb_storage::Result<KvPair>> = self
+            .0
+            .scan_latest(range)?
+            .into_iter()
+            .rev()
+            .map(Ok)
+            .collect();
+        Ok(Box::new(pairs.into_iter()))
+    }
+}
+
 /// 普通表直接扫描；分区父表按子表顺序合并所有子表行。
 fn scan_rows_with_partitions(
     tx: &dyn ReadTransaction,
@@ -8211,11 +8738,10 @@ fn insert(
         } else {
             row_key(&table, &values)?
         };
-        let conflict = if tx.get(&key)?.is_some() {
-            let bytes = tx.get(&key)?.expect("checked above");
+        let conflict = if let Some(bytes) = tx.get_latest(&key)? {
             Some((key.clone(), decode_stored_row(&table, &bytes)?))
         } else {
-            find_unique_conflict(tx.as_read(), ctx, &table, &indexes, &values)?
+            find_unique_conflict(&LatestRead(&*tx), ctx, &table, &indexes, &values)?
         };
         if let Some((existing_key, existing_row)) = conflict {
             match on_conflict {
@@ -8335,9 +8861,10 @@ fn insert(
         )? {
             continue;
         }
-        check_unique_constraints(tx.as_read(), &table, &values, None)?;
-        check_unique_indexes(tx.as_read(), ctx, &indexes, &table, &values, None)?;
-        check_outgoing_foreign_keys(tx.as_read(), &table, &values)?;
+        check_unique_constraints(&LatestRead(&*tx), &table, &values, None)?;
+        check_unique_indexes(&LatestRead(&*tx), ctx, &indexes, &table, &values, None)?;
+        lock_foreign_parents(tx, &table, &values)?;
+        check_outgoing_foreign_keys(&LatestRead(&*tx), &table, &values)?;
         tx.set(&key, &encode_stored_row(&values))?;
         write_index_entries(
             tx,
@@ -8387,6 +8914,12 @@ fn update(
     returning: &[SelectItem],
     params: &[Value],
 ) -> Result<QueryResult> {
+    if filter.is_some_and(contains_window) {
+        return Err(Error::sql(
+            "42P20",
+            "window functions are not allowed in WHERE",
+        ));
+    }
     let table = load_table(tx.as_read(), table_name)?;
     require_privilege(tx.as_read(), ctx, &table, Privilege::Update)?;
     if catalog::get_partition_key(tx.as_read(), table_name)?.is_some() {
@@ -8564,9 +9097,9 @@ fn update(
             .with_detail(primary_key_detail(&table, &values)));
         }
         let old_pk = extract_pk(&table, &key)?;
-        check_unique_constraints(tx.as_read(), &table, &values, Some(&key))?;
+        check_unique_constraints(&LatestRead(&*tx), &table, &values, Some(&key))?;
         check_unique_indexes(
-            tx.as_read(),
+            &LatestRead(&*tx),
             ctx,
             &indexes,
             &table,
@@ -8574,7 +9107,8 @@ fn update(
             Some((&key, &old_pk)),
         )?;
 
-        check_outgoing_foreign_keys(tx.as_read(), &table, &values)?;
+        lock_foreign_parents(tx, &table, &values)?;
+        check_outgoing_foreign_keys(&LatestRead(&*tx), &table, &values)?;
 
         delete_index_entries(tx, ctx, &indexes, &table, &row, &old_pk)?;
         if new_key != key {
@@ -8634,6 +9168,12 @@ fn delete(
     returning: &[SelectItem],
     params: &[Value],
 ) -> Result<QueryResult> {
+    if filter.is_some_and(contains_window) {
+        return Err(Error::sql(
+            "42P20",
+            "window functions are not allowed in WHERE",
+        ));
+    }
     let table = load_table(tx.as_read(), table_name)?;
     require_privilege(tx.as_read(), ctx, &table, Privilege::Delete)?;
     if catalog::get_partition_key(tx.as_read(), table_name)?.is_some() {
@@ -11934,20 +12474,58 @@ fn check_outgoing_foreign_keys(
     Ok(())
 }
 
+fn parent_row_key(fk: &ResolvedFk, child_values: &[Value]) -> Result<Option<Vec<u8>>> {
+    // 快路径：引用列与父表主键等价时可以直接拼出父行键（可加行级锁）。
+    if !same_column_set(&fk.parent_names, &fk.parent.primary_key) {
+        return Ok(None);
+    }
+    let mut key_values = vec![Value::Null; fk.parent.columns.len()];
+    for (name, value) in fk.parent_names.iter().zip(child_values) {
+        let (index, _) = fk.parent.column(name).expect("resolved above");
+        key_values[index] = value.clone();
+    }
+    Ok(Some(row_key(&fk.parent, &key_values)?))
+}
+
+/// 子表写入前锁定父行（PostgreSQL `FOR KEY SHARE` 的近似）。
+///
+/// 引用列等于父表主键时只在父行键上加共享锁；引用非主键列时退化为父表排他锁，
+/// 因为校验需要扫表。父行 DELETE/UPDATE 已经持有父行（或父表）排他锁，因此
+/// 「删除父行」与「插入子行」被串行化，不会同时通过校验留下悬挂外键。
+fn lock_foreign_parents(
+    tx: &mut dyn WriteTransaction,
+    table: &Table,
+    values: &[Value],
+) -> Result<()> {
+    for fk in &table.foreign_keys {
+        let resolved = resolve_foreign_key(tx.as_read(), table, fk)?;
+        if resolved
+            .child_columns
+            .iter()
+            .any(|index| values[*index].is_null())
+        {
+            continue;
+        }
+        let child_values: Vec<Value> = resolved
+            .child_columns
+            .iter()
+            .map(|index| values[*index].clone())
+            .collect();
+        match parent_row_key(&resolved, &child_values)? {
+            Some(key) => tx.lock(&key, false)?,
+            None => tx.lock(&table_lock_key(&resolved.parent.name), true)?,
+        }
+    }
+    Ok(())
+}
+
 fn parent_row_exists(
     tx: &dyn ReadTransaction,
     fk: &ResolvedFk,
     child_values: &[Value],
 ) -> Result<bool> {
     let parent = &fk.parent;
-    // 快路径：引用列与父表主键等价时直接按主键 key 命中。
-    if same_column_set(&fk.parent_names, &parent.primary_key) {
-        let mut key_values = vec![Value::Null; parent.columns.len()];
-        for (name, value) in fk.parent_names.iter().zip(child_values) {
-            let (index, _) = parent.column(name).expect("resolved above");
-            key_values[index] = value.clone();
-        }
-        let key = row_key(parent, &key_values)?;
+    if let Some(key) = parent_row_key(fk, child_values)? {
         return Ok(tx.get(&key)?.is_some());
     }
     for (_, row) in scan_rows(tx, parent)? {
@@ -12022,7 +12600,9 @@ fn enforce_parent_change(
                 ParentChange::Delete => fk.on_delete,
                 ParentChange::Update { .. } => fk.on_update,
             };
-            let matched = matching_child_rows(tx.as_read(), &child, &resolved, &old_ref)?;
+            // 子行必须看「最新已提交」：父行写入持有排他锁，只等待了本事务的锁，
+            // 用旧快照会漏掉刚提交的子行（悬挂外键）。
+            let matched = matching_child_rows(&LatestRead(&*tx), &child, &resolved, &old_ref)?;
             if matched.is_empty() {
                 continue;
             }
@@ -12170,7 +12750,8 @@ fn update_child_row(
     validate_row(table, &new_row)?;
     let checks = load_checks(table)?;
     evaluate_checks(table, &checks, &new_row, ctx, params)?;
-    check_outgoing_foreign_keys(tx.as_read(), table, &new_row)?;
+    lock_foreign_parents(tx, table, &new_row)?;
+    check_outgoing_foreign_keys(&LatestRead(&*tx), table, &new_row)?;
     let indexes = catalog::list_indexes(tx.as_read(), Some(&table.name))?;
     let new_key = if table.primary_key.is_empty() {
         key.to_vec()
@@ -12188,9 +12769,9 @@ fn update_child_row(
         .with_detail(primary_key_detail(table, &new_row)));
     }
     let old_pk = extract_pk(table, key)?;
-    check_unique_constraints(tx.as_read(), table, &new_row, Some(key))?;
+    check_unique_constraints(&LatestRead(&*tx), table, &new_row, Some(key))?;
     check_unique_indexes(
-        tx.as_read(),
+        &LatestRead(&*tx),
         ctx,
         &indexes,
         table,

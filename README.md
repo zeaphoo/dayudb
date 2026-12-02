@@ -30,16 +30,17 @@ SQL 与类型清单见 [`docs/sql-surface.md`](docs/sql-surface.md)、[`docs/typ
 | 服务端 | pgwire v3 全部报文、trust / SCRAM-SHA-256、TLS、`COPY`（文本）、游标、`PREPARE`、`LISTEN/NOTIFY`、取消请求、`pg_catalog`/`information_schema` 只读投影 |
 | 运维 | 逻辑备份/恢复、KV 级物理快照、CDC、PITR 重放、审计日志（哈希链）、`pg_stat_activity`、`pg_stat_user_tables`、`pg_settings` |
 
-**当前不承诺**：窗口函数（`0A000`）、CTE、`ARRAY`、`INSERT ... SELECT`、
-`BETWEEN`、`ILIKE`、字符串/日期函数、`SERIALIZABLE`、在线 DDL。
-逐条状态以 `docs/sql-surface.md` 为准。
+**当前不承诺**：`ARRAY` 列与下标运算符、递归 CTE、窗口帧（`ROWS/RANGE`）、
+窗口套聚合、`pg_dump`/`pg_basebackup`、`SERIALIZABLE`、在线 DDL。
+逐条状态以 `docs/sql-surface.md` 为准，并发/事务语义见 `docs/acid.md`。
 
 ## 构建与测试
 
 ```bash
 cargo build --release
 cargo test --workspace
-./scripts/ci          # fmt + 依赖方向 + clippy + test + 客户端冒烟 + openspec 校验
+./scripts/test-mem    # 限内存（默认 4 GiB 地址空间 + 4 线程）跑全套测试，防止拖垮主机
+./scripts/ci          # fmt + 依赖方向 + clippy + 限内存测试 + 客户端冒烟 + openspec 校验
 ./scripts/compat      # 真实客户端兼容矩阵（psql/psycopg/asyncpg/SQLAlchemy/JDBC/node）
 ./scripts/bench       # 性能基线（point/scan/insert/mixed）
 ./scripts/pg-regress  # 启动临时服务端跑 pg_regress 适配子集（需 PostgreSQL 客户端工具）
@@ -131,6 +132,7 @@ dayudb ./data --verify-audit       # 校验审计哈希链
 | 文件 | 内容 |
 | --- | --- |
 | [`PLAN.md`](PLAN.md) | 定位、现状、工作流 R0–R7、存储决策、非目标 |
+| [`docs/acid.md`](docs/acid.md) | ACID 契约、隔离级别矩阵、约束并发语义、不承诺的兼容项 |
 | [`docs/architecture.md`](docs/architecture.md) | crate 分层、请求路径、执行器形态、与 PG 的架构差异 |
 | [`docs/compatibility.md`](docs/compatibility.md) | 五层兼容契约、客户端分级、已知缺口、不承诺清单 |
 | [`docs/sql-surface.md`](docs/sql-surface.md) | 语句/表达式/函数的实测支持矩阵 |

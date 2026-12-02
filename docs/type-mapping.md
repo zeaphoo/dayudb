@@ -123,14 +123,16 @@ OID 1009/1016/1000），由 `array[...]` 与 `array_agg` 产生，只用于表�
 | 写法 | 现状 |
 | --- | --- |
 | `'2020-01-01'`、`'2020-01-01 10:00:00'` | 能被 `CAST` 解析 |
-| `TIMESTAMP '2020-01-01 10:00:00'` | ❌ 不支持类型前缀字面量 |
-| `DATE '2020-01-01'` | ❌ |
-| `INTERVAL '1 day'` | ❌ 需 `CAST('1 day' AS INTERVAL)` |
-| `now()`、`current_timestamp`、`current_date` | ❌ 均不存在（见 `docs/sql-surface.md`） |
+| `TIMESTAMP '2020-01-01 10:00:00'` | ✅ 类型前缀字面量（走显式 CAST） |
+| `DATE '2020-01-01'` | ✅ |
+| `INTERVAL '1 day'` | ✅ |
+| `now()`、`current_timestamp`、`current_date` | ✅（`now()`/`current_timestamp` 为 UTC 的 `TIMESTAMPTZ`） |
 
 ## 6. 改类型（`ALTER COLUMN ... TYPE`）
 
-不支持，返回 `0A000`。跨类型改列需要导出重建。`ALTER TABLE ADD COLUMN` 会保留声明类型与 typmod。
+支持 `ALTER TABLE ... ALTER COLUMN ... [SET DATA] TYPE <t> [USING expr]`：用旧类型解码行、
+按 `USING` 表达式转换、重写行并重建索引；主键列类型变更会重写主键行键。
+生成列不重算、统计信息不自动重建（需 `ANALYZE`）。`ADD COLUMN` 保留声明类型与 typmod。
 
 ## 7. 目录呈现
 

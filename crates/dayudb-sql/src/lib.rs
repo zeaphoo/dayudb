@@ -785,6 +785,8 @@ impl Session {
                 tx.rollback_to(&name).map_err(|_| {
                     Error::sql("3B001", format!("savepoint \"{name}\" does not exist"))
                 })?;
+                // 与 PG 一致：ROLLBACK TO SAVEPOINT 清除失败状态，事务可继续使用。
+                self.aborted = false;
                 Ok(QueryResult::empty())
             }
             ast::Statement::ReleaseSavepoint(name) => {
