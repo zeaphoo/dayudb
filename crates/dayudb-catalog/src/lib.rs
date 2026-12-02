@@ -532,6 +532,33 @@ pub struct Role {
     pub login: bool,
     pub createrole: bool,
     pub createdb: bool,
+    /// SCRAM-SHA-256 校验子；`None` 表示没有设置口令。
+    pub password: Option<ScramVerifier>,
+}
+
+/// 存储的 SCRAM-SHA-256 校验子（可直接用于验证客户端 proof，不需要明文口令）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScramVerifier {
+    pub iterations: u32,
+    pub salt: Vec<u8>,
+    pub stored_key: Vec<u8>,
+    pub server_key: Vec<u8>,
+}
+
+impl ScramVerifier {
+    /// `pg_authid.rolpassword` 的字符串形式：`SCRAM-SHA-256$<iter>:<salt>$<stored>:<server>`。
+    #[must_use]
+    pub fn to_pg_string(&self) -> String {
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        format!(
+            "SCRAM-SHA-256${}:{}${}:{}",
+            self.iterations,
+            engine.encode(&self.salt),
+            engine.encode(&self.stored_key),
+            engine.encode(&self.server_key)
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,6 +576,10 @@ pub enum Privilege {
     Truncate,
     References,
     Trigger,
+    /// schema 级：`CREATE`
+    Create,
+    /// schema 级：`USAGE`
+    Usage,
 }
 
 impl Privilege {
@@ -562,7 +593,15 @@ impl Privilege {
             Privilege::Truncate => "TRUNCATE",
             Privilege::References => "REFERENCES",
             Privilege::Trigger => "TRIGGER",
+            Privilege::Create => "CREATE",
+            Privilege::Usage => "USAGE",
         }
+    }
+
+    /// schema 级权限全集（`GRANT ALL ON SCHEMA`）。
+    #[must_use]
+    pub fn schema_all() -> &'static [Privilege] {
+        &[Privilege::Usage, Privilege::Create]
     }
 
     #[must_use]
@@ -588,6 +627,8 @@ impl Privilege {
             "TRUNCATE" => Privilege::Truncate,
             "REFERENCES" => Privilege::References,
             "TRIGGER" => Privilege::Trigger,
+            "CREATE" => Privilege::Create,
+            "USAGE" => Privilege::Usage,
             _ => return None,
         })
     }
@@ -601,6 +642,8 @@ impl Privilege {
             Privilege::Truncate => 5,
             Privilege::References => 6,
             Privilege::Trigger => 7,
+            Privilege::Create => 8,
+            Privilege::Usage => 9,
         }
     }
 
@@ -613,6 +656,8 @@ impl Privilege {
             5 => Privilege::Truncate,
             6 => Privilege::References,
             7 => Privilege::Trigger,
+            8 => Privilege::Create,
+            9 => Privilege::Usage,
             other => return Err(Error::Corrupted(format!("unknown privilege {other}"))),
         })
     }
@@ -2582,6 +2627,7 @@ pub fn get_role(tx: &dyn ReadTransaction, name: &str) -> Result<Option<Role>> {
             login: true,
             createrole: true,
             createdb: true,
+            password: None,
         }));
     }
     let Some(bytes) = tx.get(&role_key(name))? else {
@@ -2597,6 +2643,7 @@ pub fn list_roles(tx: &dyn ReadTransaction) -> Result<Vec<Role>> {
         login: true,
         createrole: true,
         createdb: true,
+        password: None,
     }];
     for pair in tx.scan_prefix(&meta_prefix("rl"))? {
         let (_, value) = pair?;
@@ -2660,11 +2707,24 @@ fn encode_role(role: &Role) -> Vec<u8> {
     payload.push(u8::from(role.login));
     payload.push(u8::from(role.createrole));
     payload.push(u8::from(role.createdb));
-    encode_revisioned(ROLE_TYPE, 2, &payload)
+    match &role.password {
+        Some(verifier) => {
+            payload.push(1);
+            payload.extend_from_slice(&verifier.iterations.to_be_bytes());
+            payload.extend_from_slice(&(verifier.salt.len() as u16).to_be_bytes());
+            payload.extend_from_slice(&verifier.salt);
+            payload.extend_from_slice(&(verifier.stored_key.len() as u16).to_be_bytes());
+            payload.extend_from_slice(&verifier.stored_key);
+            payload.extend_from_slice(&(verifier.server_key.len() as u16).to_be_bytes());
+            payload.extend_from_slice(&verifier.server_key);
+        }
+        None => payload.push(0),
+    }
+    encode_revisioned(ROLE_TYPE, 3, &payload)
 }
 
 fn decode_role(bytes: &[u8]) -> Result<Role> {
-    let (version, payload) = decode_revisioned_version(bytes, ROLE_TYPE, 2)
+    let (version, payload) = decode_revisioned_version(bytes, ROLE_TYPE, 3)
         .map_err(|error| Error::Corrupted(error.to_string()))?;
     let mut cursor = Cursor::new(payload);
     let name = cursor.string()?;
@@ -2675,12 +2735,30 @@ fn decode_role(bytes: &[u8]) -> Result<Role> {
     } else {
         (false, false)
     };
+    let password = if version >= 3 && cursor.u8()? != 0 {
+        let iterations = cursor.u32()?;
+        let salt_len = cursor.u16()? as usize;
+        let salt = cursor.bytes(salt_len)?.to_vec();
+        let stored_len = cursor.u16()? as usize;
+        let stored_key = cursor.bytes(stored_len)?.to_vec();
+        let server_len = cursor.u16()? as usize;
+        let server_key = cursor.bytes(server_len)?.to_vec();
+        Some(ScramVerifier {
+            iterations,
+            salt,
+            stored_key,
+            server_key,
+        })
+    } else {
+        None
+    };
     Ok(Role {
         name,
         superuser,
         login,
         createrole,
         createdb,
+        password,
     })
 }
 

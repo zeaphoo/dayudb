@@ -11,5 +11,5 @@
 - [ ] 9. 多用户认证（角色密码/SCRAM/pg_authid/SET ROLE/schema GRANT）
 - [ ] 10. 文档与测试同步（sql-surface/compatibility/operations）
 - [x] 7. 8 种表锁模式（PG 冲突矩阵）
-- [ ] 9. 多用户认证（角色密码/SCRAM/pg_authid/SET ROLE/schema GRANT）—— 待做
+- [x] 9. 多用户认证（角色密码/SCRAM/pg_authid/SET ROLE/schema GRANT）
 - [x] 10. 文档与测试同步（sql-surface/compatibility）

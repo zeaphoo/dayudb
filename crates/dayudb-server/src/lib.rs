@@ -2423,7 +2423,42 @@ fn startup_handshake<S: Read + Write>(
             return Ok((false, None, user));
         }
     }
-    if auth.password.is_some() && !sasl_authenticate(stream, auth, &user)? {
+    // 多用户认证：先看目录里有没有这个角色。
+    let mut role_handled = false;
+    if let Some(roles) = &auth.roles {
+        if let Some(role) = roles.lookup(&user) {
+            role_handled = true;
+            if !role.login {
+                write_error_raw(
+                    stream,
+                    "28000",
+                    &format!("role \"{user}\" is not permitted to log in"),
+                    None,
+                )?;
+                return Ok((false, None, user));
+            }
+            match role.verifier {
+                Some(verifier) => {
+                    if !sasl_authenticate_with_verifier(stream, &verifier, &user)? {
+                        return Ok((false, None, user));
+                    }
+                }
+                None => {
+                    // 角色没有口令：只有 trust 模式（服务端未配置 --password）才放行。
+                    if auth.password.is_some() {
+                        write_error_raw(
+                            stream,
+                            "28P01",
+                            &format!("password authentication failed for user \"{user}\""),
+                            None,
+                        )?;
+                        return Ok((false, None, user));
+                    }
+                }
+            }
+        }
+    }
+    if !role_handled && auth.password.is_some() && !sasl_authenticate(stream, auth, &user)? {
         return Ok((false, None, user));
     }
     write_message(stream, b'R', &0u32.to_be_bytes())?;
@@ -2529,6 +2564,7 @@ pub fn serve_client(
     tls: Option<Arc<rustls::ServerConfig>>,
 ) -> io::Result<()> {
     let client = stream.peer_addr().ok().map(|address| address.to_string());
+    let auth = &auth.clone().with_roles(Arc::clone(&database));
     let Some(config) = tls else {
         let mut stream = stream;
         let Some(handshake) = handshake(&mut stream, auth)? else {
@@ -2723,6 +2759,43 @@ mod tests {
     }
 
     #[test]
+    fn scram_verifier_accepts_correct_proof_only() {
+        // 与客户端一致地派生校验子与 proof。
+        let verifier = dayudb::scram_verifier_with("pencil", b"0123456789abcdef", 4096);
+        let auth_message = "n=alice,r=abc,s=c2FsdA==,i=4096";
+        let client_proof = |password: &str| -> Vec<u8> {
+            let mut salted = [0u8; 32];
+            pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &verifier.salt, 4096, &mut salted);
+            let client_key = hmac_sha256(&salted, b"Client Key");
+            let signature = hmac_sha256(&Sha256::digest(client_key), auth_message.as_bytes());
+            client_key
+                .iter()
+                .zip(signature.iter())
+                .map(|(a, b)| a ^ b)
+                .collect()
+        };
+        let signature = scram_verify(
+            &verifier.stored_key,
+            &verifier.server_key,
+            auth_message,
+            &client_proof("pencil"),
+        )
+        .expect("correct password verifies");
+        // 服务端签名可以让客户端校验服务端身份。
+        assert_eq!(
+            signature,
+            hmac_sha256(&verifier.server_key, auth_message.as_bytes())
+        );
+        assert!(scram_verify(
+            &verifier.stored_key,
+            &verifier.server_key,
+            auth_message,
+            &client_proof("wrong")
+        )
+        .is_none());
+    }
+
+    #[test]
     fn numeric_binary_roundtrip() {
         for text in ["0", "1.23", "-42.5000", "10000", "0.00005"] {
             let encoded = encode_numeric(text).unwrap();
@@ -2801,6 +2874,51 @@ use sha2::{Digest, Sha256};
 pub struct AuthConfig {
     pub user: String,
     pub password: Option<String>,
+    /// 多用户认证：启动握手时按角色名查目录（`None` 为单用户模式）。
+    pub roles: Option<RoleDirectory>,
+}
+
+/// 角色目录：包装 `Database` 用于握手期的角色查询。
+#[derive(Clone)]
+pub struct RoleDirectory {
+    database: Arc<dayudb::Database>,
+}
+
+impl std::fmt::Debug for RoleDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RoleDirectory")
+    }
+}
+
+/// 握手需要的角色信息。
+#[derive(Clone)]
+pub struct RoleRecord {
+    pub login: bool,
+    pub verifier: Option<dayudb::ScramVerifier>,
+}
+
+impl RoleDirectory {
+    #[must_use]
+    pub fn new(database: Arc<dayudb::Database>) -> Self {
+        Self { database }
+    }
+
+    fn lookup(&self, name: &str) -> Option<RoleRecord> {
+        let role = self.database.lookup_role(name)?;
+        Some(RoleRecord {
+            login: role.login,
+            verifier: role.password,
+        })
+    }
+}
+
+impl AuthConfig {
+    /// 绑定角色目录：之后握手按角色口令认证。
+    #[must_use]
+    pub fn with_roles(mut self, database: Arc<dayudb::Database>) -> Self {
+        self.roles = Some(RoleDirectory::new(database));
+        self
+    }
 }
 
 impl Default for AuthConfig {
@@ -2808,8 +2926,15 @@ impl Default for AuthConfig {
         Self {
             user: "dayudb".into(),
             password: None,
+            roles: None,
         }
     }
+}
+
+/// SCRAM 认证凭据：单用户模式用明文口令，多用户模式用目录里的校验子。
+enum ScramCredential<'a> {
+    Password(&'a str),
+    Verifier(&'a dayudb::ScramVerifier),
 }
 
 fn sasl_authenticate<S: Read + Write>(
@@ -2829,6 +2954,44 @@ fn sasl_authenticate<S: Read + Write>(
     let Some(password) = &auth.password else {
         return Ok(true);
     };
+    sasl_authenticate_with(stream, startup_user, ScramCredential::Password(password))
+}
+
+fn sasl_authenticate_with_verifier<S: Read + Write>(
+    stream: &mut S,
+    verifier: &dayudb::ScramVerifier,
+    startup_user: &str,
+) -> io::Result<bool> {
+    sasl_authenticate_with(stream, startup_user, ScramCredential::Verifier(verifier))
+}
+
+fn sasl_authenticate_with<S: Read + Write>(
+    stream: &mut S,
+    startup_user: &str,
+    credential: ScramCredential<'_>,
+) -> io::Result<bool> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    // 认证需要的四个量：salt、iterations、StoredKey、ServerKey。
+    let (salt, iterations, stored_key, server_key): (Vec<u8>, u32, Vec<u8>, Vec<u8>) =
+        match &credential {
+            ScramCredential::Password(password) => {
+                let mut salt = [0u8; 16];
+                rand::rngs::OsRng.fill_bytes(&mut salt);
+                let mut salted = [0u8; 32];
+                pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, 4096, &mut salted);
+                let client_key = hmac_sha256(&salted, b"Client Key");
+                let stored_key = Sha256::digest(client_key).to_vec();
+                let server_key = hmac_sha256(&salted, b"Server Key").to_vec();
+                (salt.to_vec(), 4096, stored_key, server_key.to_vec())
+            }
+            ScramCredential::Verifier(verifier) => (
+                verifier.salt.clone(),
+                verifier.iterations,
+                verifier.stored_key.clone(),
+                verifier.server_key.clone(),
+            ),
+        };
+
     let mut payload = 10u32.to_be_bytes().to_vec();
     payload.extend_from_slice(b"SCRAM-SHA-256\0\0");
     write_message(stream, b'R', &payload)?;
@@ -2870,14 +3033,12 @@ fn sasl_authenticate<S: Read + Write>(
         return Ok(false);
     }
 
-    let mut salt = [0u8; 16];
     let mut nonce_bytes = [0u8; 18];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
     rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-    let salt_b64 = base64::engine::general_purpose::STANDARD.encode(salt);
-    let server_nonce = base64::engine::general_purpose::STANDARD.encode(nonce_bytes);
+    let salt_b64 = engine.encode(&salt);
+    let server_nonce = engine.encode(nonce_bytes);
     let combined_nonce = format!("{client_nonce}{server_nonce}");
-    let server_first = format!("r={combined_nonce},s={salt_b64},i=4096");
+    let server_first = format!("r={combined_nonce},s={salt_b64},i={iterations}");
     let mut continue_payload = 11u32.to_be_bytes().to_vec();
     continue_payload.extend_from_slice(server_first.as_bytes());
     write_message(stream, b'R', &continue_payload)?;
@@ -2904,22 +3065,13 @@ fn sasl_authenticate<S: Read + Write>(
     }
     let proof = attribute(&client_final, "p").unwrap_or_default();
 
-    let mut salted = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, 4096, &mut salted);
-    let client_key = hmac_sha256(&salted, b"Client Key");
-    let stored_key = Sha256::digest(client_key);
     let auth_message = format!("{client_first_bare},{server_first},{without_proof}");
-    let client_signature = hmac_sha256(&stored_key, auth_message.as_bytes());
-    let expected: Vec<u8> = client_key
-        .iter()
-        .zip(client_signature.iter())
-        .map(|(a, b)| a ^ b)
-        .collect();
-    let Ok(proof) = base64::engine::general_purpose::STANDARD.decode(proof.as_bytes()) else {
+    let Ok(proof) = engine.decode(proof.as_bytes()) else {
         write_error_raw(stream, "28P01", "invalid SCRAM proof", None)?;
         return Ok(false);
     };
-    if !constant_time_eq(&proof, &expected) {
+    let Some(server_signature) = scram_verify(&stored_key, &server_key, &auth_message, &proof)
+    else {
         write_error_raw(
             stream,
             "28P01",
@@ -2927,20 +3079,35 @@ fn sasl_authenticate<S: Read + Write>(
             None,
         )?;
         return Ok(false);
-    }
+    };
 
-    let server_key = hmac_sha256(&salted, b"Server Key");
-    let server_signature = hmac_sha256(&server_key, auth_message.as_bytes());
     let mut final_payload = 12u32.to_be_bytes().to_vec();
-    final_payload.extend_from_slice(
-        format!(
-            "v={}",
-            base64::engine::general_purpose::STANDARD.encode(server_signature)
-        )
-        .as_bytes(),
-    );
+    final_payload.extend_from_slice(format!("v={}", engine.encode(server_signature)).as_bytes());
     write_message(stream, b'R', &final_payload)?;
     Ok(true)
+}
+
+/// 验证 SCRAM client proof：`ClientKey = proof XOR ClientSignature`，
+/// 要求 `SHA256(ClientKey) == StoredKey`；成功时返回 `ServerSignature`。
+fn scram_verify(
+    stored_key: &[u8],
+    server_key: &[u8],
+    auth_message: &str,
+    proof: &[u8],
+) -> Option<[u8; 32]> {
+    let client_signature = hmac_sha256(stored_key, auth_message.as_bytes());
+    if proof.len() != client_signature.len() {
+        return None;
+    }
+    let recovered: Vec<u8> = proof
+        .iter()
+        .zip(client_signature.iter())
+        .map(|(a, b)| a ^ b)
+        .collect();
+    if !constant_time_eq(Sha256::digest(&recovered).as_slice(), stored_key) {
+        return None;
+    }
+    Some(hmac_sha256(server_key, auth_message.as_bytes()))
 }
 
 fn attribute(message: &str, key: &str) -> Option<String> {

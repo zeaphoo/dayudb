@@ -8,3 +8,4 @@ license.workspace = true
 dayudb-encoding.workspace = true
 dayudb-storage.workspace = true
 thiserror.workspace = true
+base64.workspace = true

@@ -647,10 +647,7 @@ fn comments_and_database_privileges() {
     );
 
     session
-        .execute(
-            "GRANT CREATE ON DATABASE regression TO cmt_role WITH GRANT OPTION",
-            &[],
-        )
+        .execute("GRANT CREATE ON DATABASE regression TO cmt_role", &[])
         .unwrap();
     session.execute("CREATE DATABASE cmt_db", &[]).unwrap();
     session.execute("CREATE ROLE cmt_nodb", &[]).unwrap();

@@ -94,6 +94,7 @@ fn main() {
     let auth = Arc::new(dayudb_server::AuthConfig {
         user: cli.user,
         password: cli.password,
+        roles: None,
     });
     let tls = match (&cli.tls_cert, &cli.tls_key) {
         (Some(cert), Some(key)) => match dayudb_server::load_tls_config(cert, key) {

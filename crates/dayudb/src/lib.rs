@@ -24,8 +24,9 @@ pub fn quote_type_name(reference: &str) -> String {
         .map_or(reference, |(_, name)| name)
         .to_string()
 }
-pub use dayudb_catalog::{ArrayKind, ChangeEntry, ColumnType};
+pub use dayudb_catalog::{ArrayKind, ChangeEntry, ColumnType, Role, ScramVerifier};
 pub use dayudb_sql::audit::{format_time as format_audit_time, parse_time as parse_audit_time};
+pub use dayudb_sql::auth::{parse_verifier, scram_verifier, scram_verifier_with};
 pub use dayudb_sql::copy;
 pub use dayudb_sql::json::Json;
 pub use dayudb_sql::value::{
@@ -109,6 +110,12 @@ impl Database {
 
     /// 以指定角色连接；权限判定基于该角色。
     #[must_use]
+    /// 按名字查角色（服务端启动握手做多用户认证时使用）。
+    pub fn lookup_role(&self, name: &str) -> Option<Role> {
+        let read = self.engine.begin_read().ok()?;
+        dayudb_catalog::get_role(&*read, name).ok().flatten()
+    }
+
     pub fn connect_as(&self, user: impl Into<String>) -> Session {
         let mut session =
             Session::with_lock_manager(Arc::clone(&self.engine), Arc::clone(&self.locks));

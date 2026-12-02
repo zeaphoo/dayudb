@@ -413,6 +413,15 @@ impl Parser<'_> {
                 let isolation = self.parse_isolation_level()?;
                 return Ok(Statement::SetTransaction { isolation });
             }
+            if self.eat_word("role") {
+                // `SET ROLE <name>` / `SET ROLE NONE`
+                let role = if self.eat_word("none") {
+                    None
+                } else {
+                    Some(self.ident()?)
+                };
+                return Ok(Statement::SetRole { role });
+            }
             self.eat_word("session");
             let local = self.eat_word("local");
             let name = self.ident()?;
@@ -461,6 +470,9 @@ impl Parser<'_> {
         if self.eat_word("reset") {
             if self.eat_word("all") {
                 return Ok(Statement::ResetVariable { name: None });
+            }
+            if self.eat_word("role") {
+                return Ok(Statement::SetRole { role: None });
             }
             if self.eat_word("session") {
                 self.expect_word("authorization")?;
@@ -1748,6 +1760,7 @@ impl Parser<'_> {
         let mut login = user_alias;
         let mut createrole = false;
         let mut createdb = false;
+        let mut password: Option<Option<String>> = None;
         loop {
             if self.eat_word("superuser") {
                 superuser = true;
@@ -1757,14 +1770,18 @@ impl Parser<'_> {
                 login = true;
             } else if self.eat_word("nologin") {
                 login = false;
-            } else if self.eat_word("password") {
-                // 口令认证由服务端 `--password` 统一处理，角色口令只做语法兼容。
-                match self.next() {
-                    TokenKind::String(_) | TokenKind::Word(_) => {}
+            } else if self.eat_word("password") || self.eat_word("encrypted") {
+                // `PASSWORD 'x'` / `PASSWORD NULL`（`ENCRYPTED PASSWORD` 同义）。
+                if !self.tokens[self.pos - 1].is_word("password") {
+                    self.expect_word("password")?;
+                }
+                password = match self.next() {
+                    TokenKind::String(value) => Some(Some(value)),
+                    TokenKind::Word(word) if word.eq_ignore_ascii_case("null") => Some(None),
                     _ => {
                         return Err(Error::at("42601", "expected a password", self.pos()));
                     }
-                }
+                };
             } else if self.eat_word("createdb") {
                 createdb = true;
             } else if self.eat_word("nocreatedb") {
@@ -1816,11 +1833,12 @@ impl Parser<'_> {
             login,
             createrole,
             createdb,
+            password,
         })
     }
 
     /// 解析 `GRANT/REVOKE ... ON` 的目标：表或 schema（单 schema 下 schema 为空操作）。
-    fn parse_grant_target(&mut self) -> Result<(bool, Vec<String>)> {
+    fn parse_grant_target(&mut self) -> Result<(bool, bool, Vec<String>, bool)> {
         if !self.eat_word("on") {
             return Err(Error::at("42601", "expected ON", self.pos()));
         }
@@ -1832,7 +1850,8 @@ impl Parser<'_> {
                     break;
                 }
             }
-            return Ok((true, names));
+            // `ON DATABASE`：单库模式下的空操作（权限模型不区分数据库）。
+            return Ok((false, true, names, false));
         }
         if self.eat_word("schema") {
             let mut names = Vec::new();
@@ -1842,13 +1861,13 @@ impl Parser<'_> {
                     break;
                 }
             }
-            return Ok((true, names));
+            return Ok((true, false, names, false));
         }
         if self.eat_word("all") {
             self.expect_word("tables")?;
             self.expect_word("in")?;
             self.expect_word("schema")?;
-            return Ok((true, vec![self.object_name()?]));
+            return Ok((true, false, vec![self.object_name()?], true));
         }
         self.eat_word("table");
         let mut tables = Vec::new();
@@ -1858,7 +1877,7 @@ impl Parser<'_> {
                 break;
             }
         }
-        Ok((false, tables))
+        Ok((false, false, tables, false))
     }
 
     fn parse_privilege_list(&mut self) -> Result<Vec<String>> {
@@ -1913,7 +1932,7 @@ impl Parser<'_> {
 
     fn parse_grant(&mut self) -> Result<Statement> {
         let privileges = self.parse_privilege_list()?;
-        let (schema, tables) = self.parse_grant_target()?;
+        let (schema, database, tables, all_tables_in_schema) = self.parse_grant_target()?;
         self.expect_word("to")?;
         let mut grantees = Vec::new();
         loop {
@@ -1939,6 +1958,8 @@ impl Parser<'_> {
             tables,
             grantees,
             schema,
+            database,
+            all_tables_in_schema,
             grant_option,
         })
     }
@@ -1954,7 +1975,7 @@ impl Parser<'_> {
             ));
         }
         let privileges = self.parse_privilege_list()?;
-        let (schema, tables) = self.parse_grant_target()?;
+        let (schema, database, tables, all_tables_in_schema) = self.parse_grant_target()?;
         self.expect_word("from")?;
         let mut grantees = Vec::new();
         loop {
@@ -1974,6 +1995,8 @@ impl Parser<'_> {
             tables,
             grantees,
             schema,
+            database,
+            all_tables_in_schema,
         })
     }
 
@@ -2199,6 +2222,7 @@ impl Parser<'_> {
             let mut login = None;
             let mut createrole = None;
             let mut createdb = None;
+            let mut password: Option<Option<String>> = None;
             loop {
                 if self.eat_word("superuser") {
                     superuser = Some(true);
@@ -2224,13 +2248,17 @@ impl Parser<'_> {
                     || self.eat_word("nobypassrls")
                 {
                     // 只持久化 superuser/login；其余属性接受并忽略。
-                } else if self.eat_word("password") {
-                    match self.next() {
-                        TokenKind::String(_) | TokenKind::Word(_) | TokenKind::Eof => {}
+                } else if self.eat_word("password") || self.eat_word("encrypted") {
+                    if !self.tokens[self.pos - 1].is_word("password") {
+                        self.expect_word("password")?;
+                    }
+                    password = match self.next() {
+                        TokenKind::String(value) => Some(Some(value)),
+                        TokenKind::Word(word) if word.eq_ignore_ascii_case("null") => Some(None),
                         _ => {
                             return Err(Error::at("42601", "expected a password", self.pos()));
                         }
-                    }
+                    };
                 } else if self.eat_word("connection") {
                     self.expect_word("limit")?;
                     let _ = self.next();
@@ -2262,6 +2290,7 @@ impl Parser<'_> {
                 login,
                 createrole,
                 createdb,
+                password,
             });
         }
         if self.eat_word("table") {

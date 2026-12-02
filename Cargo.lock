@@ -351,6 +351,7 @@ dependencies = [
 name = "dayudb-catalog"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "dayudb-encoding",
  "dayudb-storage",
  "thiserror",
@@ -397,10 +398,14 @@ dependencies = [
 name = "dayudb-sql"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bigdecimal",
  "dayudb-catalog",
  "dayudb-encoding",
  "dayudb-storage",
+ "hmac",
+ "pbkdf2",
+ "rand 0.8.8",
  "regex",
  "sha2",
  "tempfile",

@@ -432,6 +432,8 @@ pub struct ExecContext {
     pub(crate) materialized_ctes: Vec<(String, Relation)>,
     /// 正在执行的 CTE（检测自引用）。
     active_ctes: Vec<String>,
+    /// 登录用户（`session_user`）；`user` 是当前角色（`current_user`）。
+    pub(crate) session_user: Option<String>,
     /// `CREATE TEMP TABLE` 使用的会话私有 schema（`pg_temp_<pid>`）。
     pub(crate) temp_schema: Option<String>,
     /// 单表父表查询的 `WHERE`：用于分区裁剪（`(规范化表名, 过滤条件)`）。
@@ -455,6 +457,7 @@ impl ExecContext {
             ctes: Vec::new(),
             materialized_ctes: Vec::new(),
             active_ctes: Vec::new(),
+            session_user: None,
             temp_schema: None,
             partition_prune: None,
             query_depth: 0,
@@ -4995,9 +4998,12 @@ fn eval_function(
             },
             None => Err(Error::sql("42883", "jsonb_pretty requires an argument")),
         },
-        "current_user" | "session_user" | "user" | "current_role" => {
-            Ok(Value::Text(ctx.user().to_string()))
-        }
+        "session_user" => Ok(Value::Text(
+            ctx.session_user
+                .clone()
+                .unwrap_or_else(|| ctx.user().to_string()),
+        )),
+        "current_user" | "user" | "current_role" => Ok(Value::Text(ctx.user().to_string())),
         "current_setting" => {
             let Some(first) = args.first() else {
                 return Ok(Value::Null);
@@ -8418,7 +8424,10 @@ pub(crate) fn execute_mutation(
             login,
             createrole,
             createdb,
-        } => create_role(tx, ctx, name, superuser, login, createrole, createdb),
+            password,
+        } => create_role(
+            tx, ctx, name, superuser, login, createrole, createdb, password,
+        ),
         Statement::RenameRole { name, new_name } => {
             if !ctx.can_create_role(tx.as_read())? {
                 return Err(Error::sql("42501", "permission denied to rename role"));
@@ -8432,7 +8441,10 @@ pub(crate) fn execute_mutation(
             login,
             createrole,
             createdb,
-        } => alter_role(tx, ctx, &name, superuser, login, createrole, createdb),
+            password,
+        } => alter_role(
+            tx, ctx, &name, superuser, login, createrole, createdb, password,
+        ),
         Statement::DropRole { name, if_exists } => drop_role(tx, ctx, &name, if_exists),
         Statement::Comment { object, comment } => {
             let object = normalize_comment_object(&object);
@@ -8477,11 +8489,21 @@ pub(crate) fn execute_mutation(
             tables,
             grantees,
             schema,
+            database,
+            all_tables_in_schema,
             grant_option,
         } => {
-            if schema {
-                // 单 schema：schema 级授权视为空操作。
+            if grant_option {
+                return Err(Error::sql("0A000", "WITH GRANT OPTION is not supported"));
+            }
+            if database {
+                // 单库模式：数据库级授权没有可区分的对象（文档标注）。
                 Ok(QueryResult::empty())
+            } else if schema && all_tables_in_schema {
+                let targets = tables_in_schemas(tx, &tables)?;
+                grant(tx, ctx, &privileges, &targets, &grantees)
+            } else if schema {
+                grant_schema(tx, ctx, &privileges, &tables, &grantees)
             } else if grant_option {
                 Err(Error::sql("0A000", "WITH GRANT OPTION is not supported"))
             } else {
@@ -8493,9 +8515,17 @@ pub(crate) fn execute_mutation(
             tables,
             grantees,
             schema,
+            database,
+            all_tables_in_schema,
         } => {
-            if schema {
-                Ok(QueryResult::empty())
+            if database {
+                return Ok(QueryResult::empty());
+            }
+            if schema && all_tables_in_schema {
+                let targets = tables_in_schemas(tx, &tables)?;
+                revoke(tx, ctx, &privileges, &targets, &grantees)
+            } else if schema {
+                revoke_schema(tx, ctx, &privileges, &tables, &grantees)
             } else {
                 revoke(tx, ctx, &privileges, &tables, &grantees)
             }
@@ -11162,6 +11192,179 @@ fn require_owner(tx: &dyn ReadTransaction, ctx: &ExecContext, table: &Table) -> 
     ))
 }
 
+/// `ON ALL TABLES IN SCHEMA s`：展开成该 schema 下的表名。
+fn tables_in_schemas(tx: &mut dyn WriteTransaction, schemas: &[String]) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for schema in schemas {
+        if catalog::get_schema(tx.as_read(), schema)?.is_none()
+            && !matches!(schema.as_str(), "public" | "main")
+        {
+            return Err(Error::sql(
+                "3F000",
+                format!("schema \"{schema}\" does not exist"),
+            ));
+        }
+        for table in catalog::list_tables(tx.as_read())? {
+            if relation_schema(&table.name) == *schema
+                || (matches!(schema.as_str(), "public" | "main") && !table.name.contains('.'))
+            {
+                names.push(table.name);
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// schema 级权限名（`ALL` = USAGE + CREATE）。
+fn expand_schema_privileges(names: &[String]) -> Result<Vec<catalog::Privilege>> {
+    let mut privileges = Vec::new();
+    for name in names {
+        if name.eq_ignore_ascii_case("all") {
+            privileges.extend_from_slice(catalog::Privilege::schema_all());
+            continue;
+        }
+        let privilege = catalog::Privilege::parse(name).ok_or_else(|| {
+            Error::sql("42601", format!("unrecognized privilege type: \"{name}\""))
+        })?;
+        if !matches!(
+            privilege,
+            catalog::Privilege::Create | catalog::Privilege::Usage
+        ) {
+            return Err(Error::sql(
+                "42601",
+                format!("privilege \"{name}\" is not valid for schema"),
+            ));
+        }
+        privileges.push(privilege);
+    }
+    privileges.sort();
+    privileges.dedup();
+    Ok(privileges)
+}
+
+fn schema_grant_key(schema: &str) -> String {
+    format!("schema:{schema}")
+}
+
+/// 当前用户对某个 schema 是否拥有 `CREATE`（超级用户 / owner / 显式授权）。
+fn require_schema_create(tx: &dyn ReadTransaction, ctx: &ExecContext, schema: &str) -> Result<()> {
+    if ctx.is_superuser(tx)? {
+        return Ok(());
+    }
+    let Some(definition) = catalog::get_schema(tx, schema)? else {
+        return Err(Error::sql(
+            "3F000",
+            format!("schema \"{schema}\" does not exist"),
+        ));
+    };
+    if definition.owner == ctx.user() {
+        return Ok(());
+    }
+    for grantee in [ctx.user(), "public"] {
+        if let Some(grant) = catalog::get_grant(tx, &schema_grant_key(schema), grantee)? {
+            if grant.grants(catalog::Privilege::Create) {
+                return Ok(());
+            }
+        }
+    }
+    Err(Error::sql(
+        "42501",
+        format!("permission denied for schema {schema}"),
+    ))
+}
+
+/// 名字所属的 schema（未限定 → `public`）。
+fn relation_schema(name: &str) -> String {
+    name.rsplit_once('.')
+        .map_or_else(|| "public".to_string(), |(schema, _)| schema.to_string())
+}
+
+fn grant_schema(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    privileges: &[String],
+    schemas: &[String],
+    grantees: &[String],
+) -> Result<QueryResult> {
+    let privileges = expand_schema_privileges(privileges)?;
+    for schema_name in schemas {
+        let Some(definition) = catalog::get_schema(tx.as_read(), schema_name)? else {
+            return Err(Error::sql(
+                "3F000",
+                format!("schema \"{schema_name}\" does not exist"),
+            ));
+        };
+        if !ctx.is_superuser(tx.as_read())? && definition.owner != ctx.user() {
+            return Err(Error::sql(
+                "42501",
+                format!("must be owner of schema {schema_name}"),
+            ));
+        }
+        for grantee in grantees {
+            if grantee != "public" && catalog::get_role(tx.as_read(), grantee)?.is_none() {
+                return Err(Error::sql(
+                    "42704",
+                    format!("role \"{grantee}\" does not exist"),
+                ));
+            }
+            let key = schema_grant_key(schema_name);
+            let mut current = catalog::get_grant(tx.as_read(), &key, grantee)?.unwrap_or(Grant {
+                table: key.clone(),
+                grantee: grantee.clone(),
+                privileges: Vec::new(),
+                grant_option: false,
+            });
+            for privilege in &privileges {
+                if !current.privileges.contains(privilege) {
+                    current.privileges.push(*privilege);
+                }
+            }
+            current.privileges.sort();
+            catalog::put_grant(tx, &current)?;
+        }
+    }
+    Ok(QueryResult::empty())
+}
+
+fn revoke_schema(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    privileges: &[String],
+    schemas: &[String],
+    grantees: &[String],
+) -> Result<QueryResult> {
+    let privileges = expand_schema_privileges(privileges)?;
+    for schema_name in schemas {
+        let Some(definition) = catalog::get_schema(tx.as_read(), schema_name)? else {
+            return Err(Error::sql(
+                "3F000",
+                format!("schema \"{schema_name}\" does not exist"),
+            ));
+        };
+        if !ctx.is_superuser(tx.as_read())? && definition.owner != ctx.user() {
+            return Err(Error::sql(
+                "42501",
+                format!("must be owner of schema {schema_name}"),
+            ));
+        }
+        let key = schema_grant_key(schema_name);
+        for grantee in grantees {
+            let Some(mut current) = catalog::get_grant(tx.as_read(), &key, grantee)? else {
+                continue;
+            };
+            current
+                .privileges
+                .retain(|privilege| !privileges.contains(privilege));
+            if current.privileges.is_empty() {
+                catalog::delete_grant(tx, &key, grantee)?;
+            } else {
+                catalog::put_grant(tx, &current)?;
+            }
+        }
+    }
+    Ok(QueryResult::empty())
+}
+
 fn expand_privileges(names: &[String]) -> Result<Vec<Privilege>> {
     let mut privileges = Vec::new();
     for name in names {
@@ -11651,6 +11854,7 @@ pub(crate) fn drop_schema(
     Ok(QueryResult::empty())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_role(
     tx: &mut dyn WriteTransaction,
     ctx: &ExecContext,
@@ -11659,10 +11863,12 @@ fn create_role(
     login: bool,
     createrole: bool,
     createdb: bool,
+    password: Option<Option<String>>,
 ) -> Result<QueryResult> {
     if !ctx.can_create_role(tx.as_read())? {
         return Err(Error::sql("42501", "permission denied to create role"));
     }
+    let password = password.and_then(|value| value.map(resolve_role_password));
     catalog::create_role(
         tx,
         &catalog::Role {
@@ -11671,11 +11877,18 @@ fn create_role(
             login,
             createrole,
             createdb,
+            password,
         },
     )?;
     Ok(QueryResult::empty())
 }
 
+/// `PASSWORD 'x'` → SCRAM 校验子；已带 `SCRAM-SHA-256$...` 前缀时直接解析（便于恢复）。
+fn resolve_role_password(plain: String) -> catalog::ScramVerifier {
+    crate::auth::parse_verifier(&plain).unwrap_or_else(|| crate::auth::scram_verifier(&plain))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn alter_role(
     tx: &mut dyn WriteTransaction,
     ctx: &ExecContext,
@@ -11684,6 +11897,7 @@ fn alter_role(
     login: Option<bool>,
     createrole: Option<bool>,
     createdb: Option<bool>,
+    password: Option<Option<String>>,
 ) -> Result<QueryResult> {
     if !ctx.can_create_role(tx.as_read())? {
         return Err(Error::sql("42501", "permission denied to alter role"));
@@ -11705,6 +11919,9 @@ fn alter_role(
     }
     if let Some(createdb) = createdb {
         role.createdb = createdb;
+    }
+    if let Some(password) = password {
+        role.password = password.map(resolve_role_password);
     }
     catalog::put_role(tx, &role)?;
     Ok(QueryResult::empty())
@@ -12128,9 +12345,7 @@ fn create_enum_type(
     labels: Vec<String>,
 ) -> Result<QueryResult> {
     let name = resolve_relation_write(tx.as_read(), &name)?;
-    if !ctx.is_superuser(tx.as_read())? {
-        return Err(Error::sql("42501", "permission denied to create type"));
-    }
+    require_schema_create(tx.as_read(), ctx, &relation_schema(&name))?;
     if labels.is_empty() {
         return Err(Error::sql(
             "42601",
@@ -12365,9 +12580,7 @@ fn create_domain_type(
     checks: Vec<String>,
 ) -> Result<QueryResult> {
     let name = resolve_relation_write(tx.as_read(), &name)?;
-    if !ctx.is_superuser(tx.as_read())? {
-        return Err(Error::sql("42501", "permission denied to create domain"));
-    }
+    require_schema_create(tx.as_read(), ctx, &relation_schema(&name))?;
     for check in &checks {
         crate::parser::parse_expression(check)?;
     }

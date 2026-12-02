@@ -415,8 +415,20 @@ CTE 名在递归项里绑定到**上一轮增量**（PG 语义）；`UNION` 跨�
 
 ### 8.1 认证
 
-- 只有单用户模式：`--user` / `--password`。`CREATE ROLE` 创建的角色**不能用于登录**，
-  只用于权限、`SET SESSION AUTHORIZATION` 与 RLS 判定。
+- **多用户登录**：`CREATE ROLE ... LOGIN PASSWORD 'x'` 保存 SCRAM-SHA-256 校验子
+  （`pg_authid.rolpassword`，`SCRAM-SHA-256$4096:<salt>$<stored>:<server>`），
+  客户端用标准 SCRAM 认证；`NOLOGIN` 角色连接返回 `28000`，口令错误 `28P01`。
+  未设置口令的角色在 trust 模式（服务端未给 `--password`）下放行，否则 `28P01`。
+  目录里不存在的角色：trust 模式按引导用户放行（兼容旧行为），SCAM 模式拒绝。
+- `--user`/`--password` 仍作为**引导超级用户**的单用户路径保留。
+- `SET ROLE <role>` / `SET ROLE NONE` / `RESET ROLE` 切换 `current_user`（`session_user` 不变）；
+  `SET SESSION AUTHORIZATION` 同时改变二者。
+- schema 级权限持久化：`GRANT/REVOKE USAGE|CREATE ON SCHEMA`（`ALL` = 两者）。
+  `CREATE TYPE/DOMAIN` 要求调用者对该 schema 有 `CREATE`（超级用户或 schema owner 直接放行）。
+  `ON ALL TABLES IN SCHEMA` 展开成表级授权；`ON DATABASE` 是空操作（单库）。
+  `WITH GRANT OPTION`、`INHERIT`/`REPLICATION`/`BYPASSRLS` 未持久化。
+- `pg_authid`/`pg_shadow` 投影真实角色与校验子；视图没有会话身份，`passwd` 对所有会话可见
+  （文档标注，单机可信部署假设）。
 - `current_user`/`session_user`/`user`/`current_role`/`current_schema`/`current_database`
   可省略括号；`shobj_description`/`obj_description`/`col_description` 返回 NULL（无注释存储）。
 - `CREATE/DROP GROUP` 等价于 `CREATE ROLE`（无 LOGIN）；`GRANT ... TO GROUP`/`REVOKE ... FROM GROUP`

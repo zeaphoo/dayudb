@@ -65,6 +65,8 @@ pub enum Statement {
         login: bool,
         createrole: bool,
         createdb: bool,
+        /// `PASSWORD 'x'`：明文口令（DDL 时转成 SCRAM 校验子）；`PASSWORD NULL` 为 `Some(None)`。
+        password: Option<Option<String>>,
     },
     RenameRole {
         name: String,
@@ -76,6 +78,12 @@ pub enum Statement {
         login: Option<bool>,
         createrole: Option<bool>,
         createdb: Option<bool>,
+        /// `PASSWORD 'x'` / `PASSWORD NULL`。
+        password: Option<Option<String>>,
+    },
+    /// `SET ROLE <name>` / `SET ROLE NONE` / `RESET ROLE`。
+    SetRole {
+        role: Option<String>,
     },
     SetSessionAuthorization {
         role: Option<String>,
@@ -114,8 +122,12 @@ pub enum Statement {
         privileges: Vec<String>,
         tables: Vec<String>,
         grantees: Vec<String>,
-        /// `ON SCHEMA` / `ON ALL TABLES IN SCHEMA`：单 schema 下按空操作处理。
+        /// `ON SCHEMA <name>`：`tables` 是 schema 名。
         schema: bool,
+        /// `ON DATABASE <name>`：单库模式下的空操作（`database` 参数被忽略）。
+        database: bool,
+        /// `ON ALL TABLES IN SCHEMA <name>`：`tables` 是 schema 名，展开成该 schema 的表。
+        all_tables_in_schema: bool,
         grant_option: bool,
     },
     Revoke {
@@ -123,6 +135,8 @@ pub enum Statement {
         tables: Vec<String>,
         grantees: Vec<String>,
         schema: bool,
+        database: bool,
+        all_tables_in_schema: bool,
     },
     /// `COPY`：文件形式由执行器处理，`STDIN`/`STDOUT` 由协议层处理。
     Copy(CopyStatement),

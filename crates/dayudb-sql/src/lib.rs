@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod ast;
 pub mod audit;
+pub mod auth;
 mod catalog_views;
 pub mod copy;
 mod exec;
@@ -339,6 +340,7 @@ impl Session {
         let user = user.into();
         activity::set_user(self.pid, &user);
         self.ctx.set_user(user.clone());
+        self.ctx.session_user = Some(user.clone());
         self.settings
             .insert("session_authorization".to_string(), user.clone());
         self.user = user;
@@ -1087,6 +1089,29 @@ impl Session {
                 } else {
                     self.cursors.clear();
                 }
+                Ok(QueryResult::empty())
+            }
+            ast::Statement::SetRole { role } => {
+                let target = role.unwrap_or_else(|| {
+                    self.ctx
+                        .session_user
+                        .clone()
+                        .unwrap_or_else(|| self.user.clone())
+                });
+                if target != dayudb_catalog::BOOTSTRAP_USER {
+                    let read = self.engine.begin_read()?;
+                    if dayudb_catalog::get_role(&*read, &target)?.is_none() {
+                        return Err(Error::sql(
+                            "42704",
+                            format!("role \"{target}\" does not exist"),
+                        ));
+                    }
+                }
+                // `session_user` 保持不变；权限检查用 `current_user`。
+                if self.ctx.session_user.is_none() {
+                    self.ctx.session_user = Some(self.user.clone());
+                }
+                self.ctx.set_user(target);
                 Ok(QueryResult::empty())
             }
             ast::Statement::SetSessionAuthorization { role } => {

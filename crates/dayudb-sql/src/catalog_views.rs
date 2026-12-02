@@ -126,6 +126,8 @@ pub(crate) fn relation(
         "pg_stat_activity" => Some(pg_stat_activity(alias)?),
         "pg_stat_user_tables" => Some(pg_stat_user_tables(rt, alias)?),
         "pg_roles" => Some(pg_roles(rt, alias)?),
+        "pg_authid" => Some(pg_authid(rt, alias)?),
+        "pg_shadow" => Some(pg_shadow(rt, alias)?),
         "pg_statistic_ext" => Some(pg_statistic_ext(alias)),
         "pg_range" => Some(relation_with(
             alias,
@@ -1379,6 +1381,78 @@ fn pg_policies(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation
         }
     }
     Ok(relation_with(alias, "pg_policies", columns, rows))
+}
+
+/// `pg_authid`：角色与 SCRAM 校验子（`rolpassword`）。只对超级用户有意义——
+/// 我们的视图没有会话身份，因此对所有会话可见（文档标注）。
+fn pg_authid(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("oid", ColumnType::BigInt),
+        ("rolname", ColumnType::Text),
+        ("rolsuper", ColumnType::Boolean),
+        ("rolinherit", ColumnType::Boolean),
+        ("rolcreaterole", ColumnType::Boolean),
+        ("rolcreatedb", ColumnType::Boolean),
+        ("rolcanlogin", ColumnType::Boolean),
+        ("rolreplication", ColumnType::Boolean),
+        ("rolbypassrls", ColumnType::Boolean),
+        ("rolconnlimit", ColumnType::BigInt),
+        ("rolpassword", ColumnType::Text),
+        ("rolvaliduntil", ColumnType::Text),
+    ];
+    let mut rows = Vec::new();
+    for role in catalog::list_roles(rt)? {
+        rows.push(vec![
+            integer(role_oid(&role.name)),
+            text(role.name),
+            boolean(role.superuser),
+            boolean(true),
+            boolean(role.createrole),
+            boolean(role.createdb),
+            boolean(role.login),
+            boolean(false),
+            boolean(false),
+            integer(-1),
+            role.password
+                .as_ref()
+                .map_or(Value::Null, |verifier| text(verifier.to_pg_string())),
+            Value::Null,
+        ]);
+    }
+    Ok(relation_with(alias, "pg_authid", columns, rows))
+}
+
+/// `pg_shadow`：`pg_authid` 的兼容视图（`passwd` 即 `rolpassword`）。
+fn pg_shadow(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
+    let columns = &[
+        ("usename", ColumnType::Text),
+        ("usesysid", ColumnType::BigInt),
+        ("usecreatedb", ColumnType::Boolean),
+        ("usesuper", ColumnType::Boolean),
+        ("userepl", ColumnType::Boolean),
+        ("usebypassrls", ColumnType::Boolean),
+        ("passwd", ColumnType::Text),
+        ("valuntil", ColumnType::Text),
+        ("useconfig", ColumnType::Text),
+    ];
+    let mut rows = Vec::new();
+    for role in catalog::list_roles(rt)? {
+        let oid = role_oid(&role.name);
+        rows.push(vec![
+            text(role.name),
+            integer(oid),
+            boolean(role.createdb),
+            boolean(role.superuser),
+            boolean(false),
+            boolean(false),
+            role.password
+                .as_ref()
+                .map_or(Value::Null, |verifier| text(verifier.to_pg_string())),
+            Value::Null,
+            Value::Null,
+        ]);
+    }
+    Ok(relation_with(alias, "pg_shadow", columns, rows))
 }
 
 fn pg_roles(rt: &dyn ReadTransaction, alias: Option<&str>) -> Result<Relation> {
