@@ -4,6 +4,7 @@ pub mod activity;
 pub mod ast;
 pub mod audit;
 mod catalog_views;
+pub mod copy;
 mod exec;
 pub mod json;
 pub mod lexer;
@@ -20,7 +21,17 @@ use std::time::{Duration, Instant};
 use dayudb_catalog::{ColumnType, Error as CatalogError};
 use dayudb_storage::{Engine, Error as StorageError, WriteTransaction};
 
+pub use ast::CopyStatement;
 pub use audit::{AuditEvent, AuditMode, AuditVerification};
+pub use copy::{CopyFormat, CopyOptions};
+
+/// 协议层用：解析一条 `COPY` 语句（表名/列/方向/选项）；非 COPY 返回 `None`。
+pub fn parse_copy(sql: &str) -> Result<Option<CopyStatement>> {
+    match parser::parse(sql)? {
+        ast::Statement::Copy(copy) => Ok(Some(copy)),
+        _ => Ok(None),
+    }
+}
 
 /// 声明类型名（`int4`/`varchar`…）到 PostgreSQL OID 的映射，供线协议使用。
 #[must_use]

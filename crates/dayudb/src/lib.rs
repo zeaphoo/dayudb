@@ -26,14 +26,16 @@ pub fn quote_type_name(reference: &str) -> String {
 }
 pub use dayudb_catalog::{ArrayKind, ChangeEntry, ColumnType};
 pub use dayudb_sql::audit::{format_time as format_audit_time, parse_time as parse_audit_time};
+pub use dayudb_sql::copy;
 pub use dayudb_sql::json::Json;
 pub use dayudb_sql::value::{
     array_literal, parse_array_literal, parse_bytea, parse_date, parse_interval, parse_numeric,
     parse_time, parse_timestamp, parse_uuid,
 };
 pub use dayudb_sql::{
-    declared_oid, declared_size, AuditEvent, AuditMode, AuditVerification, ColumnInfo,
-    DeclaredColumn, Error, LockManager, QueryResult, Session, StreamBatch, Value,
+    declared_oid, declared_size, parse_copy, AuditEvent, AuditMode, AuditVerification, ColumnInfo,
+    CopyFormat, CopyOptions, CopyStatement, DeclaredColumn, Error, LockManager, QueryResult,
+    Session, StreamBatch, Value,
 };
 
 /// 打开数据库时的错误。

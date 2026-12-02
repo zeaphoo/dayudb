@@ -320,11 +320,11 @@ fn window_star_does_not_leak_hidden_columns() {
 #[test]
 fn window_errors_are_explicit() {
     let (_dir, _database, mut session) = setup();
-    // frame 子句
+    // RANGE 偏移帧要求单个数值 ORDER BY 键（帧子句本身已支持，见 window_frames.rs）
     assert_eq!(
         error_code(
             &mut session,
-            "SELECT sum(sal) OVER (ORDER BY id ROWS 1 PRECEDING) FROM e"
+            "SELECT sum(sal) OVER (ORDER BY id, dept RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM e"
         ),
         "0A000"
     );

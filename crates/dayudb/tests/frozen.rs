@@ -25,9 +25,9 @@ fn frozen_constructs_error() {
         .unwrap();
 
     let cases: &[(&str, &str)] = &[
-        // 窗口帧子句：支持 OVER(...)，但 ROWS/RANGE 帧仍未实现
+        // 窗口：RANGE 偏移帧要求单个数值 ORDER BY 键
         (
-            "SELECT sum(v) OVER (ORDER BY id ROWS 1 PRECEDING) FROM t",
+            "SELECT sum(v) OVER (ORDER BY id, v RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
             "0A000",
         ),
         // 窗口套聚合（需先算聚合再算窗口）

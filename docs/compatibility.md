@@ -200,7 +200,14 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 这两份文件由实测产生，改动 SQL 能力时**必须同步更新**，否则视为文档缺陷。
 
-服务端文件 `COPY ... FROM/TO '<path>'`（文本、需超级用户）、`CREATE TABLESPACE` /
+`COPY` 支持文本与 CSV 两种格式（文件形式与 `STDIN`/`STDOUT` 共用同一套编解码）：
+`WITH (FORMAT csv, HEADER, DELIMITER ',', NULL '', QUOTE '"')` 与旧式 `CSV HEADER`；
+CSV 支持引号内的分隔符/换行、`""` 转义、按需最小加引号；未加引号且等于 `NULL` 选项的
+字段为 NULL。`FORMAT binary`、`ESCAPE` 与 `QUOTE` 不同、`FORCE_QUOTE`/`FORCE_NOT_NULL`/
+`ENCODING`/`ON_ERROR` 明确 `0A000`。CSV 的 `STDIN` 路径先缓冲全部数据再解析（引号内换行
+无法按行切分），文本路径仍是逐行插入。
+
+服务端文件 `COPY ... FROM/TO '<path>'`（需超级用户）、`CREATE TABLESPACE` /
 `TABLESPACE` 子句、`ALTER TABLE ... SET/RESET (...)`、`SET TABLESPACE`、`CLUSTER ON`
 已支持（物理/存储参数为空操作）；`CREATE TEMP TABLE` 按普通表处理，**没有会话级隔离**；
 `GRANT/REVOKE ... ON SCHEMA` 在单 schema 下为空操作。
@@ -286,10 +293,13 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 `DISTINCT ON (expr, ...)` 已支持：每组保留 `ORDER BY` 后的第一行，`ON` 表达式必须是
 `ORDER BY` 前缀（否则 `42P10`），支持位置序号与聚合。
 
-窗口函数支持子集：`row_number`/`rank`/`dense_rank` 与聚合（`sum`/`avg`/`count`/`min`/`max`/
-`array_agg`/`string_agg`/`bool_and`/`bool_or`），带 `PARTITION BY` / `ORDER BY`；
+窗口函数支持：`row_number`/`rank`/`dense_rank` 与聚合（`sum`/`avg`/`count`/`min`/`max`/
+`array_agg`/`string_agg`/`bool_and`/`bool_or`），带 `PARTITION BY` / `ORDER BY` 与显式帧：
+`ROWS`（物理行）、`RANGE`（按 ORDER BY 键值，v1 限单个数值键）、`GROUPS`（按 peer 组）的
+`UNBOUNDED PRECEDING`/`n PRECEDING`/`CURRENT ROW`/`n FOLLOWING`/`UNBOUNDED FOLLOWING`。
 默认帧为 `RANGE UNBOUNDED PRECEDING .. CURRENT ROW`（含 peers），无 `ORDER BY` 时为整分区。
-不支持 `ROWS`/`RANGE`/`GROUPS` 帧、`FILTER`、命名窗口与「窗口套聚合」（`0A000`）；
+非法帧组合 `42P20`/`22013`；不支持 `RANGE` 的 interval/date 偏移、`FILTER`、命名窗口与
+「窗口套聚合」（`0A000`）；
 `WHERE`/`GROUP BY`/`HAVING`/`RETURNING` 中出现窗口函数返回 `42P20`（PG 的
 `window functions are not allowed in ...`）。
 
@@ -458,7 +468,8 @@ CTE 名在递归项里绑定到**上一轮增量**（PG 语义）；`UNION` 跨�
 | `synchronous_commit`、`statement_timeout` | 已实现 |
 | `search_path`、`application_name` 等白名单参数 | 已存储并可 `SHOW` |
 | `REFRESH ... CONCURRENTLY`、`DECLARE ... BINARY CURSOR`、非默认 `COLLATE`、`ANALYZE VERBOSE`、`CREATE SEQUENCE ... AS <type>`、`PREPARE (types)` | 报错（`0A000`） |
-| 窗口 `ROWS/RANGE/GROUPS` 帧、`FILTER`、命名窗口、窗口套聚合 | 报错（`0A000`） |
+| `FILTER`、命名窗口、窗口套聚合、`RANGE` 的 interval/date 偏移 | 报错（`0A000`） |
+| `COPY ... FORMAT binary`、`FORCE_QUOTE`/`FORCE_NOT_NULL`/`ENCODING`/`ON_ERROR` | 报错（`0A000`） |
 | 多维数组、`numeric[]` 等未支持元素类型、数组 `@>`/`<@`/`&&`、切片 | 报错（`0A000`） |
 | 递归 CTE 的 `INTERSECT`/`EXCEPT`、混用 `UNION`/`UNION ALL`、多次自引用、`LIMIT` | 报错（`0A000`） |
 | 递归 CTE 超过 1000 轮或 100 万行 | 报错（`54001`） |

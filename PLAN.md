@@ -49,7 +49,7 @@ SQL 面扩张的驱动力。
 
 ## 冻结（不做）
 
-窗口函数的**帧子句**（`ROWS/RANGE/GROUPS`）、数组运算符（`@>`/`<@`/`&&`）与切片、
+数组运算符（`@>`/`<@`/`&&`）与切片、
 递归 CTE 的 `INTERSECT`/`EXCEPT` 与 `SEARCH`/`CYCLE`、`pg_dump`/`pg_basebackup`、
 文件级物理拷贝、`SERIALIZABLE`/SSI、并行/向量化、列存、多数据库、Oracle 语法、
 PL/pgSQL 扩张。（`row_number`/`rank`/`dense_rank` 与聚合窗口、常用数组列、

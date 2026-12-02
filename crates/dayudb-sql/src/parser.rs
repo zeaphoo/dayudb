@@ -4,6 +4,7 @@ use dayudb_catalog::{
 };
 
 use crate::ast::*;
+use crate::copy::CopyOptions;
 use crate::lexer::{lex, Token, TokenKind};
 use crate::value::{parse_bytea, parse_date, parse_interval, parse_time, parse_timestamp};
 use crate::{Error, Result, Value};
@@ -574,82 +575,34 @@ impl Parser<'_> {
             } else {
                 return Err(Error::at("42601", "expected FROM or TO", self.pos()));
             };
-            if self.eat_word("stdin") || self.eat_word("stdout") {
-                return Err(Error::at(
-                    "0A000",
-                    "COPY STDIN/STDOUT must be handled by the protocol layer",
-                    self.pos(),
-                ));
-            }
-            let path = match self.next() {
-                TokenKind::String(path) => path,
-                _ => return Err(Error::at("42601", "expected a file path", self.pos())),
-            };
-            let mut delimiter = '\t';
-            let mut null = "\\N".to_string();
-            let mut header = false;
-            if self.eat_word("with") {
-                if self.eat_symbol("(") {
-                    loop {
-                        let option = self.ident()?;
-                        match option.as_str() {
-                            "header" => {
-                                header = !matches!(
-                                    self.peek(),
-                                    TokenKind::Word(word) if word.eq_ignore_ascii_case("false")
-                                );
-                                self.eat_word("true");
-                                self.eat_word("false");
-                            }
-                            "delimiter" => {
-                                if let TokenKind::String(value) = self.next() {
-                                    delimiter = value.chars().next().unwrap_or('\t');
-                                }
-                            }
-                            "null" => {
-                                if let TokenKind::String(value) = self.next() {
-                                    null = value;
-                                }
-                            }
-                            "format" => {
-                                let format = self.ident()?;
-                                if format != "text" {
-                                    return Err(Error::at(
-                                        "0A000",
-                                        "COPY only supports FORMAT text",
-                                        self.pos(),
-                                    ));
-                                }
-                            }
-                            other => {
-                                return Err(Error::at(
-                                    "0A000",
-                                    format!("COPY option \"{other}\" is not supported"),
-                                    self.pos(),
-                                ));
-                            }
-                        }
-                        if !self.eat_symbol(",") {
-                            break;
-                        }
-                    }
-                    self.expect_symbol(")")?;
-                } else {
-                    self.eat_word("csv");
-                    if self.eat_word("header") {
-                        header = true;
-                    }
+            let path = if self.eat_word("stdin") {
+                if to {
+                    return Err(Error::at("42601", "COPY TO STDIN is not valid", self.pos()));
                 }
-            }
-            return Ok(Statement::CopyFile {
+                None
+            } else if self.eat_word("stdout") {
+                if !to {
+                    return Err(Error::at(
+                        "42601",
+                        "COPY FROM STDOUT is not valid",
+                        self.pos(),
+                    ));
+                }
+                None
+            } else {
+                match self.next() {
+                    TokenKind::String(path) => Some(path),
+                    _ => return Err(Error::at("42601", "expected a file path", self.pos())),
+                }
+            };
+            let options = self.parse_copy_options()?;
+            return Ok(Statement::Copy(CopyStatement {
                 table,
                 columns,
                 to,
                 path,
-                delimiter,
-                null,
-                header,
-            });
+                options,
+            }));
         }
         if self.eat_word("lock") {
             self.eat_word("table");
@@ -825,13 +778,15 @@ impl Parser<'_> {
                 }
             }
         }
-        if self.eat_word("rows") || self.eat_word("range") || self.eat_word("groups") {
-            return Err(Error::at(
-                "0A000",
-                "window frame clauses (ROWS/RANGE/GROUPS) are not supported",
-                self.pos(),
-            ));
-        }
+        let frame = if self.eat_word("rows") {
+            Some(self.parse_window_frame(FrameUnits::Rows)?)
+        } else if self.eat_word("range") {
+            Some(self.parse_window_frame(FrameUnits::Range)?)
+        } else if self.eat_word("groups") {
+            Some(self.parse_window_frame(FrameUnits::Groups)?)
+        } else {
+            None
+        };
         if self.eat_word("filter") {
             return Err(Error::at(
                 "0A000",
@@ -846,7 +801,90 @@ impl Parser<'_> {
             star,
             partition_by,
             order_by: window_order,
+            frame,
         })))
+    }
+
+    /// `ROWS/RANGE/GROUPS { bound | BETWEEN bound AND bound }`。
+    fn parse_window_frame(&mut self, units: FrameUnits) -> Result<WindowFrame> {
+        let (start, end) = if self.eat_word("between") {
+            let start = self.parse_frame_bound()?;
+            self.expect_word("and")?;
+            (start, self.parse_frame_bound()?)
+        } else {
+            (self.parse_frame_bound()?, FrameBound::CurrentRow)
+        };
+        if start == FrameBound::UnboundedFollowing {
+            return Err(Error::at(
+                "42P20",
+                "frame start cannot be UNBOUNDED FOLLOWING",
+                self.pos(),
+            ));
+        }
+        if end == FrameBound::UnboundedPreceding {
+            return Err(Error::at(
+                "42P20",
+                "frame end cannot be UNBOUNDED PRECEDING",
+                self.pos(),
+            ));
+        }
+        if matches!(start, FrameBound::Following(_) | FrameBound::CurrentRow)
+            && matches!(end, FrameBound::Preceding(_))
+        {
+            return Err(Error::at(
+                "42P20",
+                "frame starting from following row cannot end with preceding row",
+                self.pos(),
+            ));
+        }
+        if matches!(start, FrameBound::Following(_)) && end == FrameBound::CurrentRow {
+            return Err(Error::at(
+                "42P20",
+                "frame starting from following row cannot end with current row",
+                self.pos(),
+            ));
+        }
+        // 同方向的偏移倒置（如 `BETWEEN 2 FOLLOWING AND 1 FOLLOWING`）。
+        match (start, end) {
+            (FrameBound::Following(start), FrameBound::Following(end)) if start > end => {
+                return Err(Error::at(
+                    "22013",
+                    "frame starting offset must not be greater than frame ending offset",
+                    self.pos(),
+                ));
+            }
+            (FrameBound::Preceding(start), FrameBound::Preceding(end)) if start < end => {
+                return Err(Error::at(
+                    "22013",
+                    "frame starting offset must not be less than frame ending offset",
+                    self.pos(),
+                ));
+            }
+            _ => {}
+        }
+        Ok(WindowFrame { units, start, end })
+    }
+
+    fn parse_frame_bound(&mut self) -> Result<FrameBound> {
+        if self.eat_word("unbounded") {
+            if self.eat_word("preceding") {
+                return Ok(FrameBound::UnboundedPreceding);
+            }
+            self.expect_word("following")?;
+            return Ok(FrameBound::UnboundedFollowing);
+        }
+        if self.eat_word("current") {
+            self.expect_word("row")?;
+            return Ok(FrameBound::CurrentRow);
+        }
+        let offset = i64::try_from(self.parse_integer_literal()?)
+            .map_err(|_| Error::at("22003", "frame offset out of range", self.pos()))?;
+        if self.eat_word("preceding") {
+            Ok(FrameBound::Preceding(offset))
+        } else {
+            self.expect_word("following")?;
+            Ok(FrameBound::Following(offset))
+        }
     }
 
     fn parse_fetch_direction(&mut self) -> Result<(FetchDirection, Option<u64>, bool)> {
@@ -3487,6 +3525,185 @@ impl Parser<'_> {
             lock_wait,
             lock_of,
         })
+    }
+
+    /// `COPY` 选项：`WITH (FORMAT csv, HEADER, DELIMITER ',', NULL '', QUOTE '"')`
+    /// 或旧式 `CSV HEADER DELIMITER ','`。
+    fn parse_copy_options(&mut self) -> Result<CopyOptions> {
+        use crate::copy::CopyFormat;
+        let mut format = CopyFormat::Text;
+        let mut delimiter: Option<char> = None;
+        let mut null: Option<String> = None;
+        let mut quote = '"';
+        let mut header = false;
+
+        if self.eat_word("with") && self.eat_symbol("(") {
+            loop {
+                self.parse_copy_option(
+                    &mut format,
+                    &mut delimiter,
+                    &mut null,
+                    &mut quote,
+                    &mut header,
+                )?;
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+        } else {
+            // 旧式：`COPY t FROM STDIN CSV HEADER DELIMITER ',' ...`
+            loop {
+                if self.eat_word("with") {
+                    continue;
+                }
+                let before = self.pos();
+                self.parse_copy_option(
+                    &mut format,
+                    &mut delimiter,
+                    &mut null,
+                    &mut quote,
+                    &mut header,
+                )?;
+                if self.pos() == before {
+                    break;
+                }
+            }
+        }
+
+        let csv = format == CopyFormat::Csv;
+        Ok(CopyOptions {
+            format,
+            delimiter: delimiter.unwrap_or(if csv { ',' } else { '\t' }),
+            null: null.unwrap_or_else(|| {
+                if csv {
+                    String::new()
+                } else {
+                    "\\N".to_string()
+                }
+            }),
+            header,
+            quote,
+        })
+    }
+
+    fn parse_copy_option(
+        &mut self,
+        format: &mut crate::copy::CopyFormat,
+        delimiter: &mut Option<char>,
+        null: &mut Option<String>,
+        quote: &mut char,
+        header: &mut bool,
+    ) -> Result<()> {
+        use crate::copy::CopyFormat;
+        if self.eat_word("with") {
+            return Ok(());
+        }
+        if self.eat_word("csv") {
+            *format = CopyFormat::Csv;
+            return Ok(());
+        }
+        if self.eat_word("binary") {
+            return Err(Error::at(
+                "0A000",
+                "COPY BINARY format is not supported",
+                self.pos(),
+            ));
+        }
+        if self.eat_word("header") {
+            // `HEADER [true|false|match]`
+            *header = if self.eat_word("false") {
+                false
+            } else {
+                self.eat_word("true");
+                self.eat_word("match");
+                true
+            };
+            return Ok(());
+        }
+        if self.eat_word("format") {
+            let name = self.ident()?;
+            *format = match name.to_ascii_lowercase().as_str() {
+                "text" => CopyFormat::Text,
+                "csv" => CopyFormat::Csv,
+                other => {
+                    return Err(Error::at(
+                        "0A000",
+                        format!("COPY FORMAT {other} is not supported"),
+                        self.pos(),
+                    ))
+                }
+            };
+            return Ok(());
+        }
+        if self.eat_word("delimiter") {
+            self.eat_word("as");
+            *delimiter = Some(self.copy_char_option("DELIMITER")?);
+            return Ok(());
+        }
+        if self.eat_word("null") {
+            self.eat_word("as");
+            *null = Some(self.copy_string_option("NULL")?);
+            return Ok(());
+        }
+        if self.eat_word("quote") {
+            self.eat_word("as");
+            *quote = self.copy_char_option("QUOTE")?;
+            return Ok(());
+        }
+        if self.eat_word("escape") {
+            self.eat_word("as");
+            let escape = self.copy_char_option("ESCAPE")?;
+            if escape != *quote {
+                return Err(Error::at(
+                    "0A000",
+                    "COPY ESCAPE must equal QUOTE",
+                    self.pos(),
+                ));
+            }
+            return Ok(());
+        }
+        let option = match self.peek().clone() {
+            TokenKind::Word(word) => word,
+            TokenKind::QuotedIdent(word) => word,
+            _ => return Ok(()),
+        };
+        Err(Error::at(
+            "0A000",
+            format!("COPY option \"{option}\" is not supported"),
+            self.pos(),
+        ))
+    }
+
+    fn copy_char_option(&mut self, name: &str) -> Result<char> {
+        let value = self.copy_string_option(name)?;
+        let mut chars = value.chars();
+        let Some(first) = chars.next() else {
+            return Err(Error::at(
+                "42601",
+                format!("COPY {name} must be a single character"),
+                self.pos(),
+            ));
+        };
+        if chars.next().is_some() {
+            return Err(Error::at(
+                "42601",
+                format!("COPY {name} must be a single character"),
+                self.pos(),
+            ));
+        }
+        Ok(first)
+    }
+
+    fn copy_string_option(&mut self, name: &str) -> Result<String> {
+        match self.next() {
+            TokenKind::String(value) => Ok(value),
+            _ => Err(Error::at(
+                "42601",
+                format!("expected a string for COPY {name}"),
+                self.pos(),
+            )),
+        }
     }
 
     fn parse_cte_list(&mut self) -> Result<Vec<Cte>> {

@@ -122,15 +122,8 @@ pub enum Statement {
         grantees: Vec<String>,
         schema: bool,
     },
-    CopyFile {
-        table: String,
-        columns: Vec<String>,
-        to: bool,
-        path: String,
-        delimiter: char,
-        null: String,
-        header: bool,
-    },
+    /// `COPY`：文件形式由执行器处理，`STDIN`/`STDOUT` 由协议层处理。
+    Copy(CopyStatement),
     CreateTablespace {
         name: String,
     },
@@ -694,6 +687,47 @@ pub enum SelectItem {
     Expr(Expr, Option<String>),
 }
 
+/// 窗口帧的单位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameUnits {
+    /// 物理行偏移。
+    Rows,
+    /// 按 `ORDER BY` 键值的偏移。
+    Range,
+    /// 按 peer 组的偏移。
+    Groups,
+}
+
+/// 窗口帧的一个端点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(i64),
+    CurrentRow,
+    Following(i64),
+    UnboundedFollowing,
+}
+
+/// 显式窗口帧（`ROWS BETWEEN ... AND ...`）。
+#[derive(Debug, Clone, Copy)]
+pub struct WindowFrame {
+    pub units: FrameUnits,
+    pub start: FrameBound,
+    pub end: FrameBound,
+}
+
+/// `COPY` 语句。
+#[derive(Debug, Clone)]
+pub struct CopyStatement {
+    pub table: String,
+    pub columns: Vec<String>,
+    /// `TO`（导出）为 true，`FROM`（导入）为 false。
+    pub to: bool,
+    /// 文件路径；`STDIN`/`STDOUT` 为 `None`（协议层处理）。
+    pub path: Option<String>,
+    pub options: crate::copy::CopyOptions,
+}
+
 #[derive(Debug, Clone)]
 pub struct WindowSpec {
     pub name: String,
@@ -702,6 +736,8 @@ pub struct WindowSpec {
     pub star: bool,
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderBy>,
+    /// 显式帧；`None` 表示默认帧（`RANGE UNBOUNDED PRECEDING .. CURRENT ROW`）。
+    pub frame: Option<WindowFrame>,
 }
 
 #[derive(Debug, Clone)]

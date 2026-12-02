@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use dayudb::{
-    parse_array_literal, parse_bytea, parse_date, parse_interval, parse_numeric, parse_time,
-    parse_timestamp, ArrayKind, ColumnInfo, ColumnType, Database, Json, QueryResult, Session,
-    Value,
+    parse_array_literal, parse_bytea, parse_copy, parse_date, parse_interval, parse_numeric,
+    parse_time, parse_timestamp, ArrayKind, ColumnInfo, ColumnType, CopyFormat, CopyOptions,
+    CopyStatement, Database, Json, QueryResult, Session, Value,
 };
 
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
@@ -389,7 +389,7 @@ fn serve_connection_io(
                             }
                             continue;
                         }
-                        if let Some(copy) = parse_copy_spec(&statement) {
+                        if let Some(copy) = parse_protocol_copy(&statement) {
                             match handle_copy(&mut reader, &writer, &mut session, &copy) {
                                 Ok(()) => {}
                                 Err(CopyError::Protocol(error)) => {
@@ -1448,68 +1448,38 @@ impl From<io::Error> for CopyError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CopyDirection {
-    FromStdin,
-    ToStdout,
-}
-
-#[derive(Debug, Clone)]
-struct CopySpec {
-    table: String,
-    columns: Vec<String>,
-    direction: CopyDirection,
-}
-
-fn parse_copy_spec(sql: &str) -> Option<CopySpec> {
-    let normalized = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    let upper = normalized.to_ascii_uppercase();
-    if !upper.starts_with("COPY ") {
+/// 协议层只接管 `COPY ... STDIN/STDOUT`；文件形式与解析错误都交给 SQL 层。
+fn parse_protocol_copy(sql: &str) -> Option<CopyStatement> {
+    let trimmed = sql.trim_start();
+    if !trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("copy "))
+    {
         return None;
     }
-    let (direction, position) = if let Some(position) = upper.find(" FROM STDIN") {
-        (CopyDirection::FromStdin, position)
-    } else {
-        let position = upper.find(" TO STDOUT")?;
-        (CopyDirection::ToStdout, position)
-    };
-    let mut head = normalized[5..position].trim();
-    if head.starts_with('(') {
-        return None;
-    }
-    let mut columns = Vec::new();
-    if let Some(open) = head.find('(') {
-        let close = head.rfind(')')?;
-        columns = head[open + 1..close]
-            .split(',')
-            .map(|column| column.trim().to_string())
-            .filter(|column| !column.is_empty())
-            .collect();
-        head = head[..open].trim();
-    }
-    if head.is_empty() {
-        return None;
-    }
-    Some(CopySpec {
-        table: head.to_string(),
-        columns,
-        direction,
-    })
+    parse_copy(trimmed)
+        .ok()
+        .flatten()
+        .filter(|copy| copy.path.is_none())
 }
 
 fn handle_copy(
     reader: &mut ConnectionReader,
     writer: &WireWriter,
     session: &mut Session,
-    copy: &CopySpec,
+    copy: &CopyStatement,
 ) -> Result<(), CopyError> {
-    match copy.direction {
-        CopyDirection::FromStdin => copy_from_stdin(reader, writer, session, copy),
-        CopyDirection::ToStdout => copy_to_stdout(writer, session, copy),
+    if copy.to {
+        copy_to_stdout(writer, session, copy)
+    } else {
+        copy_from_stdin(reader, writer, session, copy)
     }
 }
 
-fn copy_columns(session: &mut Session, copy: &CopySpec) -> Result<Vec<ColumnInfo>, ProtocolError> {
+fn copy_columns(
+    session: &mut Session,
+    copy: &CopyStatement,
+) -> Result<Vec<ColumnInfo>, ProtocolError> {
     let projection = if copy.columns.is_empty() {
         "*".to_string()
     } else {
@@ -1526,7 +1496,7 @@ fn copy_from_stdin(
     reader: &mut ConnectionReader,
     writer: &WireWriter,
     session: &mut Session,
-    copy: &CopySpec,
+    copy: &CopyStatement,
 ) -> Result<(), CopyError> {
     let columns = copy_columns(session, copy)?;
     let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
@@ -1551,6 +1521,7 @@ fn copy_from_stdin(
     let mut buffer = Vec::new();
     let mut inserted = 0u64;
     let mut failure: Option<ProtocolError> = None;
+    let csv = copy.options.format == CopyFormat::Csv;
     loop {
         let Some((kind, payload)) = reader.read_typed()? else {
             return Err(CopyError::Protocol(ProtocolError::new(
@@ -1560,14 +1531,23 @@ fn copy_from_stdin(
         };
         match kind {
             b'd' => {
-                if failure.is_none() {
-                    buffer.extend_from_slice(&payload);
+                if failure.is_some() {
+                    continue;
+                }
+                buffer.extend_from_slice(&payload);
+                // 文本格式逐行处理；CSV 允许引号内换行，先整体缓冲。
+                if !csv {
                     while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
                         let line = buffer[..position].to_vec();
                         buffer.drain(..=position);
-                        if let Err(error) =
-                            insert_copy_line(session, &insert, &columns, &line, &mut inserted)
-                        {
+                        if let Err(error) = insert_text_copy_line(
+                            session,
+                            &insert,
+                            &columns,
+                            &line,
+                            &copy.options,
+                            &mut inserted,
+                        ) {
                             failure = Some(error);
                             break;
                         }
@@ -1575,12 +1555,43 @@ fn copy_from_stdin(
                 }
             }
             b'c' => {
-                if failure.is_none() && !buffer.is_empty() {
-                    let line = std::mem::take(&mut buffer);
-                    if let Err(error) =
-                        insert_copy_line(session, &insert, &columns, &line, &mut inserted)
-                    {
-                        failure = Some(error);
+                if failure.is_none() {
+                    if csv {
+                        let text = String::from_utf8_lossy(&buffer).into_owned();
+                        match dayudb::copy::parse_csv(&text, &copy.options) {
+                            Ok(records) => {
+                                let records: Vec<_> = if copy.options.header {
+                                    records.into_iter().skip(1).collect()
+                                } else {
+                                    records
+                                };
+                                for fields in records {
+                                    if let Err(error) = insert_copy_record(
+                                        session,
+                                        &insert,
+                                        &columns,
+                                        &fields,
+                                        &mut inserted,
+                                    ) {
+                                        failure = Some(error);
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(error) => failure = Some(ProtocolError::from_sql(error)),
+                        }
+                    } else if !buffer.is_empty() {
+                        let line = std::mem::take(&mut buffer);
+                        if let Err(error) = insert_text_copy_line(
+                            session,
+                            &insert,
+                            &columns,
+                            &line,
+                            &copy.options,
+                            &mut inserted,
+                        ) {
+                            failure = Some(error);
+                        }
                     }
                 }
                 break;
@@ -1600,22 +1611,39 @@ fn copy_from_stdin(
             }
         }
     }
-
-    if let Some(error) = failure {
-        return Err(CopyError::Protocol(error));
+    match failure {
+        Some(error) => {
+            write_error(writer, &ErrorInfo::from_protocol(&error), None)?;
+            Err(CopyError::Protocol(error))
+        }
+        None => {
+            write_command_complete(writer, &format!("COPY {inserted}"))?;
+            Ok(())
+        }
     }
-    write_command_complete(writer, &format!("COPY {inserted}"))?;
-    Ok(())
 }
 
-fn insert_copy_line(
+fn insert_text_copy_line(
     session: &mut Session,
     insert: &str,
     columns: &[ColumnInfo],
     line: &[u8],
+    options: &CopyOptions,
     inserted: &mut u64,
 ) -> Result<(), ProtocolError> {
-    let fields: Vec<&[u8]> = line.split(|byte| *byte == b'\t').collect();
+    let text = std::str::from_utf8(line)
+        .map_err(|_| ProtocolError::new("22021", "invalid UTF-8 in COPY data"))?;
+    let fields = dayudb::copy::parse_text_line(text, options);
+    insert_copy_record(session, insert, columns, &fields, inserted)
+}
+
+fn insert_copy_record(
+    session: &mut Session,
+    insert: &str,
+    columns: &[ColumnInfo],
+    fields: &[Option<String>],
+    inserted: &mut u64,
+) -> Result<(), ProtocolError> {
     if fields.len() != columns.len() {
         return Err(ProtocolError::new(
             "22P04",
@@ -1627,13 +1655,11 @@ fn insert_copy_line(
         ));
     }
     let mut values = Vec::with_capacity(fields.len());
-    for (field, column) in fields.into_iter().zip(columns) {
-        if field == b"\\N" {
-            values.push(Value::Null);
-            continue;
+    for (field, column) in fields.iter().zip(columns) {
+        match field {
+            None => values.push(Value::Null),
+            Some(text) => values.push(parse_text_parameter(text.as_bytes(), type_oid(column.ty))?),
         }
-        let field = unescape_copy(field);
-        values.push(parse_text_parameter(&field, type_oid(column.ty))?);
     }
     session
         .execute(insert, &values)
@@ -1642,37 +1668,14 @@ fn insert_copy_line(
     Ok(())
 }
 
-fn unescape_copy(field: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(field.len());
-    let mut index = 0;
-    while index < field.len() {
-        if field[index] == b'\\' && index + 1 < field.len() {
-            index += 1;
-            out.push(match field[index] {
-                b't' => b'\t',
-                b'n' => b'\n',
-                b'r' => b'\r',
-                other => other,
-            });
-        } else {
-            out.push(field[index]);
-        }
-        index += 1;
-    }
-    out
-}
-
 fn copy_to_stdout(
     writer: &WireWriter,
     session: &mut Session,
-    copy: &CopySpec,
+    copy: &CopyStatement,
 ) -> Result<(), CopyError> {
-    let projection = if copy.columns.is_empty() {
-        "*".to_string()
-    } else {
-        copy.columns.join(", ")
-    };
-    let sql = format!("SELECT {projection} FROM {}", copy.table);
+    let columns = copy_columns(session, copy)?;
+    let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+    let sql = format!("SELECT {} FROM {}", names.join(", "), copy.table);
     let result = session
         .execute(&sql, &[])
         .map_err(ProtocolError::from_sql)?;
@@ -1683,19 +1686,24 @@ fn copy_to_stdout(
         response.extend_from_slice(&0i16.to_be_bytes());
     }
     writer.message(b'H', &response)?;
+    if copy.options.header {
+        let fields: Vec<Option<String>> = names.iter().map(|name| Some(name.clone())).collect();
+        let mut payload = copy_line(&fields, &copy.options).into_bytes();
+        payload.push(b'\n');
+        writer.message(b'd', &payload)?;
+    }
     for row in &result.rows {
-        let line = row
+        let fields: Vec<Option<String>> = row
             .iter()
             .map(|value| {
                 if value.is_null() {
-                    "\\N".to_string()
+                    None
                 } else {
-                    escape_copy(&value.format())
+                    Some(value.format())
                 }
             })
-            .collect::<Vec<_>>()
-            .join("\t");
-        let mut payload = line.into_bytes();
+            .collect();
+        let mut payload = copy_line(&fields, &copy.options).into_bytes();
         payload.push(b'\n');
         writer.message(b'd', &payload)?;
     }
@@ -1704,18 +1712,11 @@ fn copy_to_stdout(
     Ok(())
 }
 
-fn escape_copy(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            other => out.push(other),
-        }
+fn copy_line(fields: &[Option<String>], options: &CopyOptions) -> String {
+    match options.format {
+        CopyFormat::Csv => dayudb::copy::write_csv_line(fields, options),
+        CopyFormat::Text => dayudb::copy::write_text_line(fields, options),
     }
-    out
 }
 
 fn startup_parameters(payload: &[u8]) -> HashMap<String, String> {

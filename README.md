@@ -27,12 +27,12 @@ SQL 与类型清单见 [`docs/sql-surface.md`](docs/sql-surface.md)、[`docs/typ
 | 高级对象 | 物化视图、生成列、分区表（RANGE/LIST，无裁剪）、用户函数与行级触发器（SQL / PL-pgSQL 子集）、RLS、角色与表级权限 |
 | 事务 | `READ COMMITTED`（默认）、`REPEATABLE READ`、行锁、死锁检测 `40P01`、锁超时 `55P03`、savepoint |
 | 优化 | `ANALYZE` 采样统计（MCV + 等深直方图）、代价估算、索引选择、`EXPLAIN [ANALYZE]` |
-| 服务端 | pgwire v3 全部报文、trust / SCRAM-SHA-256、TLS、`COPY`（文本）、游标、`PREPARE`、`LISTEN/NOTIFY`、取消请求、`pg_catalog`/`information_schema` 只读投影 |
+| 服务端 | pgwire v3 全部报文、trust / SCRAM-SHA-256、TLS、`COPY`（文本/CSV）、游标、`PREPARE`、`LISTEN/NOTIFY`、取消请求、`pg_catalog`/`information_schema` 只读投影 |
 | 运维 | 逻辑备份/恢复、KV 级物理快照、CDC、PITR 重放、审计日志（哈希链）、`pg_stat_activity`、`pg_stat_user_tables`、`pg_settings` |
 
-**当前不承诺**：数组运算符（`@>`/`<@`/`&&`）与多维数组、窗口帧（`ROWS/RANGE`）、
-窗口套聚合、递归 CTE 的 `INTERSECT`/`EXCEPT`、`pg_dump`/`pg_basebackup`、
-`SERIALIZABLE`、在线 DDL。
+**当前不承诺**：数组运算符（`@>`/`<@`/`&&`）与多维数组、窗口套聚合、
+递归 CTE 的 `INTERSECT`/`EXCEPT`、`COPY ... FORMAT binary`、
+`pg_dump`/`pg_basebackup`、`SERIALIZABLE`、在线 DDL。
 逐条状态以 `docs/sql-surface.md` 为准，并发/事务语义见 `docs/acid.md`。
 
 ## 构建与测试

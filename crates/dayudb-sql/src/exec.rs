@@ -1170,6 +1170,10 @@ fn prepare_windows<'a>(
     }
     let mut rewritten = select.clone();
     for (index, spec) in specs {
+        // 帧的合法性在分析期判定（与是否有行无关）。
+        if let Some(frame) = &spec.frame {
+            validate_window_frame(frame, &spec.order_by, &from.columns, params)?;
+        }
         let values = window_values(&spec, rows, &from.columns, ctx, params, outer)?;
         let name = format!("\u{1}window{index}");
         let ty = static_type(
@@ -1290,11 +1294,12 @@ fn window_values(
         };
         // peer 组：默认帧是 RANGE UNBOUNDED PRECEDING .. CURRENT ROW（含 peers）。
         let mut peer_start = vec![0usize; len];
+        let mut peer_end = vec![len - 1; len];
         let mut dense_rank = vec![1i64; len];
-        let mut frame_end = vec![len - 1; len];
+        let mut group_of = vec![0usize; len];
         if !spec.order_by.is_empty() {
             let mut start = 0usize;
-            let mut group = 1i64;
+            let mut group = 0usize;
             for position in 0..len {
                 if position > 0
                     && compare_order_keys(
@@ -1307,7 +1312,8 @@ fn window_values(
                     group += 1;
                 }
                 peer_start[position] = start;
-                dense_rank[position] = group;
+                group_of[position] = group;
+                dense_rank[position] = group as i64 + 1;
             }
             let mut end = 0usize;
             for position in 0..len {
@@ -1320,23 +1326,341 @@ fn window_values(
                 {
                     end += 1;
                 }
-                frame_end[position] = end;
+                peer_end[position] = end;
             }
         }
+        // 显式帧：算出每个位置的 [start, end]；`start > end` 表示空帧。
+        let frames = match spec.frame {
+            Some(frame) => window_frames(
+                &frame,
+                &spec.order_by,
+                &ordered,
+                &peer_start,
+                &peer_end,
+                &group_of,
+            )?,
+            None => None,
+        };
         for position in 0..len {
             let row_index = ordered[position].1;
             out[row_index] = match spec.name.as_str() {
                 "row_number" => Value::BigInt(position as i64 + 1),
                 "rank" => Value::BigInt(peer_start[position] as i64 + 1),
                 "dense_rank" => Value::BigInt(dense_rank[position]),
-                _ => {
-                    let end = frame_end[position];
-                    aggregate_from_values(&spec.name, &arg_values[..=end], &[])?
-                }
+                _ => match &frames {
+                    Some(frames) => match frames[position] {
+                        Some((start, end)) => {
+                            aggregate_from_values(&spec.name, &arg_values[start..=end], &[])?
+                        }
+                        None => aggregate_from_values(&spec.name, &[], &[])?,
+                    },
+                    None => {
+                        aggregate_from_values(&spec.name, &arg_values[..=peer_end[position]], &[])?
+                    }
+                },
             };
         }
     }
     Ok(out)
+}
+
+/// 帧子句的分析期校验：`RANGE` 偏移帧要求恰好一个数值 `ORDER BY` 键。
+fn validate_window_frame(
+    frame: &crate::ast::WindowFrame,
+    order_by: &[OrderBy],
+    columns: &[ColumnMeta],
+    params: &[Value],
+) -> Result<()> {
+    use crate::ast::{FrameBound, FrameUnits};
+    let offset_needed = matches!(
+        frame.start,
+        FrameBound::Preceding(_) | FrameBound::Following(_)
+    ) || matches!(
+        frame.end,
+        FrameBound::Preceding(_) | FrameBound::Following(_)
+    );
+    if frame.units != FrameUnits::Range || !offset_needed {
+        return Ok(());
+    }
+    if order_by.len() != 1 {
+        return Err(Error::sql(
+            "0A000",
+            "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column",
+        ));
+    }
+    let ty = static_type(&order_by[0].expr, columns, params, None)?;
+    if !matches!(
+        ty,
+        ColumnType::BigInt | ColumnType::Double | ColumnType::Numeric { .. }
+    ) {
+        return Err(Error::sql(
+            "0A000",
+            "RANGE offset frames require a numeric ORDER BY key",
+        ));
+    }
+    Ok(())
+}
+
+/// 每个位置的帧区间；`None` 表示空帧。
+type WindowFrameRanges = Vec<Option<(usize, usize)>>;
+
+/// 显式窗口帧：逐位置的 `[start, end]` 下标；`None` 表示空帧，外层 `None` 表示整分区。
+fn window_frames(
+    frame: &crate::ast::WindowFrame,
+    order_by: &[OrderBy],
+    ordered: &[(Vec<Value>, usize)],
+    peer_start: &[usize],
+    peer_end: &[usize],
+    group_of: &[usize],
+) -> Result<Option<WindowFrameRanges>> {
+    use crate::ast::{FrameBound, FrameUnits};
+    let len = ordered.len();
+    if len == 0 {
+        return Ok(None);
+    }
+    // RANGE 的偏移帧需要恰好一个数值 ORDER BY 键。
+    let offset_needed = matches!(
+        frame.start,
+        FrameBound::Preceding(_) | FrameBound::Following(_)
+    ) || matches!(
+        frame.end,
+        FrameBound::Preceding(_) | FrameBound::Following(_)
+    );
+    if frame.units == FrameUnits::Range && offset_needed {
+        if order_by.len() != 1 {
+            return Err(Error::sql(
+                "0A000",
+                "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column",
+            ));
+        }
+        if !ordered
+            .iter()
+            .all(|(keys, _)| frame_numeric(&keys[0]).is_some())
+        {
+            return Err(Error::sql(
+                "0A000",
+                "RANGE offset frames require a numeric ORDER BY key",
+            ));
+        }
+    }
+
+    // 每个 peer 组的首/尾位置，供 GROUPS 使用。
+    let group_count = group_of[len - 1] + 1;
+    let mut group_first = vec![0usize; group_count];
+    let mut group_last = vec![0usize; group_count];
+    for position in 0..len {
+        let group = group_of[position];
+        group_first[group] = peer_start[position];
+        group_last[group] = peer_end[position];
+    }
+
+    let mut frames = Vec::with_capacity(len);
+    for position in 0..len {
+        let start = frame_start(
+            frame.units,
+            frame.start,
+            position,
+            order_by,
+            ordered,
+            peer_start,
+            group_of,
+            &group_first,
+            group_count,
+            len,
+        )?;
+        let end = frame_end(
+            frame.units,
+            frame.end,
+            position,
+            order_by,
+            ordered,
+            peer_end,
+            group_of,
+            &group_last,
+            group_count,
+        )?;
+        frames.push(match (start, end) {
+            (Some(start), Some(end)) if start <= end => Some((start, end)),
+            _ => None,
+        });
+    }
+    Ok(Some(frames))
+}
+
+fn frame_numeric(value: &Value) -> Option<bigdecimal::BigDecimal> {
+    match value {
+        Value::BigInt(number) => Some(bigdecimal::BigDecimal::from(*number)),
+        Value::Numeric(number) => Some(number.clone()),
+        Value::Double(number) => bigdecimal::BigDecimal::from_str(&number.to_string()).ok(),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frame_start(
+    units: crate::ast::FrameUnits,
+    bound: crate::ast::FrameBound,
+    position: usize,
+    order_by: &[OrderBy],
+    ordered: &[(Vec<Value>, usize)],
+    peer_start: &[usize],
+    group_of: &[usize],
+    group_first: &[usize],
+    group_count: usize,
+    len: usize,
+) -> Result<Option<usize>> {
+    use crate::ast::{FrameBound, FrameUnits};
+    Ok(Some(match (units, bound) {
+        (_, FrameBound::UnboundedPreceding) => 0,
+        (_, FrameBound::CurrentRow) => match units {
+            FrameUnits::Rows => position,
+            FrameUnits::Range | FrameUnits::Groups => peer_start[position],
+        },
+        // 起点 UNBOUNDED FOLLOWING 已在解析期拒绝。
+        (_, FrameBound::UnboundedFollowing) => return Ok(None),
+        (FrameUnits::Rows, FrameBound::Preceding(offset)) => {
+            position.saturating_sub(offset as usize)
+        }
+        (FrameUnits::Rows, FrameBound::Following(offset)) => position
+            .checked_add(offset as usize)
+            .filter(|start| *start < len)
+            .unwrap_or(len),
+        (FrameUnits::Groups, FrameBound::Preceding(offset)) => {
+            let target = group_of[position].saturating_sub(offset as usize);
+            group_first[target.min(group_count.saturating_sub(1))]
+        }
+        (FrameUnits::Groups, FrameBound::Following(offset)) => {
+            let target = group_of[position].saturating_add(offset as usize);
+            if target >= group_count {
+                len
+            } else {
+                group_first[target]
+            }
+        }
+        (FrameUnits::Range, FrameBound::Preceding(offset)) => {
+            range_start(order_by, ordered, position, offset, false)?
+        }
+        (FrameUnits::Range, FrameBound::Following(offset)) => {
+            range_start(order_by, ordered, position, offset, true)?
+        }
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frame_end(
+    units: crate::ast::FrameUnits,
+    bound: crate::ast::FrameBound,
+    position: usize,
+    order_by: &[OrderBy],
+    ordered: &[(Vec<Value>, usize)],
+    peer_end: &[usize],
+    group_of: &[usize],
+    group_last: &[usize],
+    group_count: usize,
+) -> Result<Option<usize>> {
+    use crate::ast::{FrameBound, FrameUnits};
+    Ok(Some(match (units, bound) {
+        (_, FrameBound::UnboundedFollowing) => ordered.len().saturating_sub(1),
+        (_, FrameBound::CurrentRow) => match units {
+            FrameUnits::Rows => position,
+            FrameUnits::Range | FrameUnits::Groups => peer_end[position],
+        },
+        // 终点 UNBOUNDED PRECEDING 已在解析期拒绝。
+        (_, FrameBound::UnboundedPreceding) => return Ok(None),
+        (FrameUnits::Rows, FrameBound::Following(offset)) => position
+            .checked_add(offset as usize)
+            .map(|end| end.min(ordered.len() - 1))
+            .unwrap_or(ordered.len() - 1),
+        (FrameUnits::Rows, FrameBound::Preceding(offset)) => {
+            if offset as usize > position {
+                return Ok(None);
+            }
+            position - offset as usize
+        }
+        (FrameUnits::Groups, FrameBound::Following(offset)) => {
+            let target = group_of[position].saturating_add(offset as usize);
+            group_last[target.min(group_count.saturating_sub(1))]
+        }
+        (FrameUnits::Groups, FrameBound::Preceding(offset)) => {
+            let group = group_of[position];
+            if offset as usize > group {
+                return Ok(None);
+            }
+            group_last[group - offset as usize]
+        }
+        (FrameUnits::Range, FrameBound::Following(offset)) => {
+            range_end(order_by, ordered, position, offset, true)?
+        }
+        (FrameUnits::Range, FrameBound::Preceding(offset)) => {
+            range_end(order_by, ordered, position, offset, false)?
+        }
+    }))
+}
+
+/// `RANGE n PRECEDING/FOLLOWING` 的起始位置。
+fn range_start(
+    order_by: &[OrderBy],
+    ordered: &[(Vec<Value>, usize)],
+    position: usize,
+    offset: i64,
+    following: bool,
+) -> Result<usize> {
+    let desc = order_by[0].desc;
+    let mut start = position;
+    while start > 0 && range_within(ordered, start - 1, position, offset, following, desc)? {
+        start -= 1;
+    }
+    Ok(start)
+}
+
+/// `RANGE n PRECEDING/FOLLOWING` 的结束位置。
+fn range_end(
+    order_by: &[OrderBy],
+    ordered: &[(Vec<Value>, usize)],
+    position: usize,
+    offset: i64,
+    following: bool,
+) -> Result<usize> {
+    let desc = order_by[0].desc;
+    let mut end = position;
+    while end + 1 < ordered.len()
+        && range_within(ordered, end + 1, position, offset, following, desc)?
+    {
+        end += 1;
+    }
+    Ok(end)
+}
+
+/// 候选行是否落在「当前行的 RANGE n PRECEDING/FOLLOWING」边界内。
+fn range_within(
+    ordered: &[(Vec<Value>, usize)],
+    candidate: usize,
+    current: usize,
+    offset: i64,
+    following: bool,
+    desc: bool,
+) -> Result<bool> {
+    let Some(current_key) = frame_numeric(&ordered[current].0[0]) else {
+        return Err(Error::sql(
+            "0A000",
+            "RANGE offset frames require a numeric ORDER BY key",
+        ));
+    };
+    let Some(candidate_key) = frame_numeric(&ordered[candidate].0[0]) else {
+        return Err(Error::sql(
+            "0A000",
+            "RANGE offset frames require a numeric ORDER BY key",
+        ));
+    };
+    let delta = candidate_key - current_key;
+    let offset = bigdecimal::BigDecimal::from(offset);
+    // ASC：PRECEDING 是更小的键；DESC：PRECEDING 是更大的键。
+    let limit = if desc == following { -offset } else { offset };
+    Ok(if desc == following {
+        delta >= limit
+    } else {
+        delta <= limit
+    })
 }
 
 fn execute_select(
@@ -7952,17 +8276,24 @@ pub(crate) fn execute_mutation(
                 revoke(tx, ctx, &privileges, &tables, &grantees)
             }
         }
-        Statement::CopyFile {
-            table,
-            columns,
-            to,
-            path,
-            delimiter,
-            null,
-            header,
-        } => copy_file(
-            tx, ctx, &table, &columns, to, &path, delimiter, &null, header, params,
-        ),
+        Statement::Copy(copy) => {
+            let Some(path) = copy.path.as_deref() else {
+                return Err(Error::sql(
+                    "0A000",
+                    "COPY STDIN/STDOUT must be handled by the protocol layer",
+                ));
+            };
+            copy_file(
+                tx,
+                ctx,
+                &copy.table,
+                &copy.columns,
+                copy.to,
+                path,
+                &copy.options,
+                params,
+            )
+        }
         Statement::CreateTablespace { .. } | Statement::DropTablespace { .. } => {
             Ok(QueryResult::empty())
         }
@@ -14015,9 +14346,7 @@ fn copy_file(
     columns: &[String],
     to: bool,
     path: &str,
-    delimiter: char,
-    null: &str,
-    header: bool,
+    options: &crate::copy::CopyOptions,
     params: &[Value],
 ) -> Result<QueryResult> {
     let table = load_table(tx.as_read(), table_name)?;
@@ -14043,13 +14372,12 @@ fn copy_file(
     if to {
         require_privilege(tx.as_read(), ctx, &table, Privilege::Select)?;
         let mut output = String::new();
-        if header {
-            let names = targets
+        if options.header {
+            let fields = targets
                 .iter()
-                .map(|index| table.columns[*index].name.as_str())
-                .collect::<Vec<_>>()
-                .join(&delimiter.to_string());
-            output.push_str(&names);
+                .map(|index| Some(table.columns[*index].name.clone()))
+                .collect::<Vec<_>>();
+            output.push_str(&write_copy_line(&fields, options));
             output.push('\n');
         }
         let mut count = 0u64;
@@ -14058,14 +14386,13 @@ fn copy_file(
                 .iter()
                 .map(|index| {
                     if row[*index].is_null() {
-                        null.to_string()
+                        None
                     } else {
-                        copy_escape(&row[*index].format(), delimiter)
+                        Some(row[*index].format())
                     }
                 })
-                .collect::<Vec<_>>()
-                .join(&delimiter.to_string());
-            output.push_str(&fields);
+                .collect::<Vec<_>>();
+            output.push_str(&write_copy_line(&fields, options));
             output.push('\n');
             count += 1;
         }
@@ -14087,101 +14414,72 @@ fn copy_file(
             format!("could not open COPY file \"{path}\": {error}"),
         )
     })?;
-    let mut rows = Vec::new();
-    for (line_number, line) in content.lines().enumerate() {
-        if header && line_number == 0 {
-            continue;
-        }
-        if line == "\\." {
-            break;
-        }
-        let fields = line.split(delimiter).collect::<Vec<_>>();
+    let records = match options.format {
+        crate::copy::CopyFormat::Csv => crate::copy::parse_csv(&content, options)?,
+        crate::copy::CopyFormat::Text => content
+            .lines()
+            .filter(|line| *line != "\\.")
+            .map(|line| crate::copy::parse_text_line(line, options))
+            .collect(),
+    };
+    let rows = if options.header {
+        records.into_iter().skip(1).collect()
+    } else {
+        records
+    };
+    // 逐行走正规 INSERT 路径：约束、索引、触发器、声明类型校验都不必重复实现。
+    let column_names = if columns.is_empty() {
+        None
+    } else {
+        Some(columns.to_vec())
+    };
+    let mut inserted = 0u64;
+    for fields in rows {
         if fields.len() != targets.len() {
             return Err(Error::sql(
                 "22P04",
                 format!(
-                    "COPY row {line_number}: expected {} fields but found {}",
+                    "extra or missing columns: expected {}, got {}",
                     targets.len(),
                     fields.len()
                 ),
             ));
         }
-        let mut values = vec![Expr::Literal(Value::Null); table.columns.len()];
-        for (field, index) in fields.iter().zip(&targets) {
-            let column = &table.columns[*index];
-            let value = if *field == null {
-                Value::Null
-            } else {
-                // COPY 文本输入按列类型解析（数字/日期等），再交给写入路径做声明约束。
-                cast(Value::Text(copy_unescape(field)), column.ty)?
-            };
-            values[*index] = Expr::Literal(value);
-        }
-        rows.push(values);
+        let expressions: Vec<Expr> = fields
+            .into_iter()
+            .map(|field| {
+                Expr::Literal(match field {
+                    Some(text) => Value::Text(text),
+                    None => Value::Null,
+                })
+            })
+            .collect();
+        insert(
+            tx,
+            ctx,
+            table_name,
+            column_names.as_deref(),
+            &[expressions],
+            None,
+            None,
+            &[],
+            None,
+            params,
+        )?;
+        inserted += 1;
     }
-    let columns_option = if columns.is_empty() {
-        None
-    } else {
-        Some(columns)
-    };
-    let affected = insert(
-        tx,
-        ctx,
-        table_name,
-        columns_option,
-        &rows,
-        None,
-        None,
-        &[],
-        None,
-        params,
-    )?
-    .affected;
     Ok(QueryResult {
-        affected,
+        affected: inserted,
         ..QueryResult::empty()
     })
 }
 
-fn copy_escape(text: &str, delimiter: char) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            other if other == delimiter => {
-                out.push('\\');
-                out.push(other);
-            }
-            other => out.push(other),
-        }
+/// 按格式输出一行（不含换行）。
+fn write_copy_line(fields: &[Option<String>], options: &crate::copy::CopyOptions) -> String {
+    match options.format {
+        crate::copy::CopyFormat::Csv => crate::copy::write_csv_line(fields, options),
+        crate::copy::CopyFormat::Text => crate::copy::write_text_line(fields, options),
     }
-    out
-}
-
-fn copy_unescape(field: &str) -> String {
-    let mut out = String::with_capacity(field.len());
-    let mut chars = field.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('t') => out.push('\t'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('b') => out.push('\u{0008}'),
-            Some('f') => out.push('\u{000c}'),
-            Some('v') => out.push('\u{000b}'),
-            Some('\\') => out.push('\\'),
-            Some(other) => out.push(other),
-            None => out.push('\\'),
-        }
-    }
-    out
 }
 
 fn move_key_prefix(

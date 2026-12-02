@@ -40,7 +40,7 @@ statement error 42803
 SELECT count(*) FROM s GROUP BY count(*)
 
 statement error 0A000
-SELECT sum(id) OVER (ORDER BY id ROWS 1 PRECEDING) FROM s
+SELECT sum(id) OVER (ORDER BY id, 1 RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM s
 
 statement error 42P20
 SELECT row_number() FROM s

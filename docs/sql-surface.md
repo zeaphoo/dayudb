@@ -56,7 +56,7 @@
 | | CTE（`WITH ... AS`） | ✅ | 非递归：每次引用重新执行；递归（`WITH RECURSIVE`，见下）；`AS MATERIALIZED` → `0A000` |
 | | `WITH RECURSIVE cte AS (非递归 UNION [ALL] 递归)` | ✅ | 不动点求值：CTE 绑定到上一轮增量；`UNION` 跨迭代去重、`UNION ALL` 不去重；上限 1000 轮 / 100 万行（`54001`）。**限制**：必须是 `UNION [ALL]` 链（`INTERSECT`/`EXCEPT` 与混用 `0A000`）、递归项恰好引用 CTE 一次（多次 `0A000`）、CTE 体上的 `LIMIT/OFFSET` `0A000`；`ORDER BY` 在迭代后排序 |
 | | `LATERAL` | ✅ | 支持 `LATERAL (SELECT ...)` 与 `LATERAL fn(...)`：右侧每行用左侧**单行**作外层环境重建；`LEFT JOIN LATERAL ... ON true` 保留左侧行；`LATERAL` 后跟表名报 `42601`；非 LATERAL 的相关引用报 `42P01` |
-| | 窗口函数（`OVER`） | ◐ | 支持 `row_number`/`rank`/`dense_rank` 与聚合（`sum`/`avg`/`count`/`min`/`max`/`array_agg`/`string_agg`/`bool_*`）+ `PARTITION BY`/`ORDER BY`；默认帧 `RANGE UNBOUNDED PRECEDING .. CURRENT ROW`（含 peers），无 `ORDER BY` 时整分区。**不支持** `ROWS/RANGE/GROUPS` 帧（`0A000`）、`FILTER`、命名窗口、窗口套聚合（`0A000`）；`WHERE/GROUP BY/HAVING/RETURNING` 里出现返回 `42P20` |
+| | 窗口函数（`OVER`） | ✅ | `row_number`/`rank`/`dense_rank` 与聚合（`sum`/`avg`/`count`/`min`/`max`/`array_agg`/`string_agg`/`bool_*`）+ `PARTITION BY`/`ORDER BY`；帧：`ROWS`/`RANGE`/`GROUPS` 的 `UNBOUNDED PRECEDING`/`n PRECEDING`/`CURRENT ROW`/`n FOLLOWING`/`UNBOUNDED FOLLOWING`。**限制**：`RANGE` 偏移帧要求单个数值 `ORDER BY` 键（否则 `0A000`）；`FILTER`、命名窗口、窗口套聚合 `0A000`；`WHERE/GROUP BY/HAVING/RETURNING` 里出现 `42P20`；非法帧组合 `42P20`/`22013` |
 | | `DISTINCT ON (expr, ...)` | ✅ | 每组保留 `ORDER BY` 后的第一行；`ON` 表达式必须是 `ORDER BY` 前缀，否则 `42P10`；支持位置序号与聚合 |
 | 对象名 | `schema.name`（`main`/`public`） | ✅ | 其他 schema → `3F000`；`pg_catalog`/`information_schema` 只读；三段名 → `42601` |
 | 事务 | `BEGIN [ISOLATION LEVEL ...]` / `COMMIT` / `ROLLBACK` | ✅ | `SERIALIZABLE` → `0A000`；ACID 与隔离级别矩阵见 `acid.md` |
@@ -80,8 +80,8 @@
 | `PREPARE`/`EXECUTE`/`DEALLOCATE` | ✅ | 会话级，跨连接不保留 |
 | | `DECLARE CURSOR`/`FETCH`/`MOVE`/`CLOSE` | ✅ | |
 | | `LISTEN`/`UNLISTEN`/`NOTIFY` | ◐ | 内存实现，不持久化；投递时机与 PG 不同 |
-| | `COPY ... FROM/TO <file>` | ◐ | 仅文本格式与 DELIMITER/NULL/HEADER；需超级用户 |
-| | `COPY ... FROM STDIN` / `TO STDOUT` | ◐ | 仅文本格式，无 `CSV`/`BINARY` |
+| | `COPY ... FROM/TO <file>` | ✅ | 文本与 CSV 格式；`WITH (FORMAT csv, HEADER, DELIMITER, NULL, QUOTE)`（`ESCAPE` 须等于 `QUOTE`）；需超级用户；`FORMAT binary`/`FORCE_QUOTE` 等 `0A000` |
+| | `COPY ... FROM STDIN` / `TO STDOUT` | ✅ | 文本与 CSV（含引号内换行、`HEADER`）；`BINARY` `0A000`；CSV 一次性缓冲后解析 |
 | 其它 | `SET TRANSACTION` 事务特性 | ✅ | |
 | | `LOCK [TABLE] t IN <mode> MODE [NOWAIT]` | ◐ | 8 种模式映射为共享/排他两类；事务外 `25P01`；`NOWAIT` → `55P03` |
 
@@ -166,7 +166,7 @@
 
 | 场景 | 原行为 | 现行为 |
 | --- | --- | --- |
-| 窗口函数 `OVER` | 子句被丢弃，`row_number` 恒为 1 | 已实现（见第 1 节）；帧子句/窗口套聚合 `0A000` |
+| 窗口函数 `OVER` | 子句被丢弃，`row_number` 恒为 1 | 已实现（含帧子句）；窗口套聚合 `0A000` |
 | `GROUP BY <序号>` | 序号当常量，只产出一组 | 按输出列解析 |
 | `ORDER BY <序号>` | 序号 ≥2 时排序被忽略 | 按输出列解析 |
 | 文本→数值/日期/布尔字面量 | `42804` | 按目标类型解析（数值支持进制/空格） |

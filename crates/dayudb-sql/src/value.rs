@@ -553,10 +553,10 @@ pub fn parse_time(text: &str) -> Result<i64> {
 
 pub fn parse_timestamp(text: &str) -> Result<i64> {
     let text = text.trim();
-    let (date_part, time_part) = text
-        .split_once(' ')
-        .or_else(|| text.split_once('T'))
-        .ok_or_else(|| Error::sql("22007", format!("invalid timestamp: {text}")))?;
+    // 只有日期时按当天 00:00:00 解释（PG 行为）。
+    let Some((date_part, time_part)) = text.split_once(' ').or_else(|| text.split_once('T')) else {
+        return Ok(parse_date(text)? as i64 * MICROS_PER_DAY);
+    };
     let days = parse_date(date_part)? as i64;
     let micros = parse_time(time_part)?;
     Ok(days * MICROS_PER_DAY + micros)
