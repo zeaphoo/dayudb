@@ -124,7 +124,7 @@ SQLAlchemy 的 `get_pk_constraint` 依赖 `unnest`/`generate_subscripts`，属�
 
 | 项 | 现状 | PostgreSQL |
 | --- | --- | --- |
-| `LISTEN/NOTIFY` 投递时机 | 语句执行时立即投递 | 事务提交时投递，回滚则丢弃 |
+| `LISTEN/NOTIFY` 投递时机 | 与 PG 一致：提交时投递、回滚丢弃 | 无差异 |
 | 取消请求 | 关闭连接 | `CancelRequest` + 算子级中断点 |
 | `RowDescription` 的 table OID / attnum | 恒为 `0` | 真实 OID 与列号 |
 | 未知类型（`unknown`，OID 705） | 用 `text` 代替 | 独立类型 |
@@ -407,7 +407,12 @@ CTE 名在递归项里绑定到**上一轮增量**（PG 语义）；`UNION` 跨�
 
 ### 8.3 复制与通知
 
-`LISTEN/NOTIFY` 是进程内内存实现，重启后监听注册与历史丢失；不支持跨节点。
+`LISTEN`/`UNLISTEN`/`NOTIFY` 与 PG 语义一致：**在事务提交时生效**，回滚（含 aborted 事务与
+`ROLLBACK TO SAVEPOINT`）丢弃；同一事务内相同 `(channel, payload)` 只投递一次；频道名小写化；
+嵌入式 API 用 `Session::take_notifications()` 取已提交通知。仍是进程内内存实现：重启后订阅
+与未投递通知丢失，不支持跨节点。通知状态由 `Session` 维护，协议层在每个提交点
+（Simple Query 批次末尾 / Extended Query `Sync`）同步订阅并投递。
+
 
 ### 8.4 版本号伪装
 

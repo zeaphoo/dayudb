@@ -584,6 +584,49 @@ fn listen_notify_delivers_async_notification() {
 }
 
 #[test]
+fn notify_is_discarded_on_rollback_and_sent_on_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(Database::open(dir.path()).unwrap());
+    let hub = Arc::new(dayudb_server::NotifyHub::default());
+    let listener_socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener_socket.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener_socket.accept() {
+                let database = Arc::clone(&database);
+                let hub = Arc::clone(&hub);
+                thread::spawn(move || {
+                    let handshake = dayudb_server::handshake(
+                        &mut stream,
+                        &dayudb_server::AuthConfig::default(),
+                    );
+                    let _ = dayudb_server::serve_connection_with_hub(stream, database, hub);
+                    drop(handshake);
+                });
+            }
+        }
+    });
+
+    let mut listener = TcpStream::connect(&address).unwrap();
+    startup(&mut listener);
+    send_query(&mut listener, "LISTEN chan_rb");
+    read_until_ready(&mut listener);
+
+    let mut notifier = TcpStream::connect(&address).unwrap();
+    startup(&mut notifier);
+    // 事务内 NOTIFY + ROLLBACK：不应投递。
+    send_query(&mut notifier, "BEGIN; NOTIFY chan_rb, 'dropped'; ROLLBACK");
+    read_until_ready(&mut notifier);
+    // 事务内 NOTIFY + COMMIT：提交后投递。
+    send_query(&mut notifier, "BEGIN; NOTIFY chan_rb, 'kept'; COMMIT");
+    read_until_ready(&mut notifier);
+
+    let notification = expect_kind(&mut listener, b'A');
+    assert!(notification.windows(4).any(|window| window == b"kept"));
+    assert!(!notification.windows(7).any(|window| window == b"dropped"));
+}
+
+#[test]
 fn cancel_request_closes_target_connection() {
     let (_dir, address) = start_server();
     let mut stream = TcpStream::connect(&address).unwrap();

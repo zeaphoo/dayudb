@@ -79,7 +79,7 @@
 | 会话 | `SET`/`SHOW`/`RESET` | ✅ | 白名单与语义见 `compatibility.md` 8.6；`DateStyle` 支持 ISO/Postgres/SQL/German 与只给 MDY/DMY/YMD；`SET LOCAL` 事务内有效 |
 | `PREPARE`/`EXECUTE`/`DEALLOCATE` | ✅ | 会话级，跨连接不保留 |
 | | `DECLARE CURSOR`/`FETCH`/`MOVE`/`CLOSE` | ✅ | |
-| | `LISTEN`/`UNLISTEN`/`NOTIFY` | ◐ | 内存实现，不持久化；投递时机与 PG 不同 |
+| | `LISTEN`/`UNLISTEN`/`NOTIFY` | ✅ | 与 PG 一致：**提交时生效、回滚丢弃**（含 `ROLLBACK TO SAVEPOINT`），同事务内相同 `(channel,payload)` 只投递一次；频道名小写化。进程内内存实现，重启后订阅与未投递通知丢失；无跨节点 |
 | | `COPY ... FROM/TO <file>` | ✅ | 文本与 CSV 格式；`WITH (FORMAT csv, HEADER, DELIMITER, NULL, QUOTE)`（`ESCAPE` 须等于 `QUOTE`）；需超级用户；`FORMAT binary`/`FORCE_QUOTE` 等 `0A000` |
 | | `COPY ... FROM STDIN` / `TO STDOUT` | ✅ | 文本与 CSV（含引号内换行、`HEADER`）；`BINARY` `0A000`；CSV 一次性缓冲后解析 |
 | 其它 | `SET TRANSACTION` 事务特性 | ✅ | |

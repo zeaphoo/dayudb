@@ -267,6 +267,27 @@ pub struct Session {
     pid: i64,
     audit: AuditMode,
     client: Option<String>,
+    /// 已提交的 `LISTEN` 订阅。
+    listened: std::collections::HashSet<String>,
+    /// 事务内待生效的订阅变更（提交时应用、回滚时丢弃）。
+    pending_listen: Vec<PendingSubscription>,
+    /// 事务内待发送的 `NOTIFY`（按 `(channel, payload)` 去重）。
+    pending_notify: Vec<(String, String)>,
+    /// 已提交、等待调用方投递的通知。
+    committed_notify: Vec<(String, String)>,
+    /// savepoint → (pending_listen, pending_notify) 快照。
+    savepoint_notify: Vec<NotifySavepoint>,
+}
+
+/// savepoint 处的通知/订阅状态快照。
+type NotifySavepoint = (String, Vec<PendingSubscription>, Vec<(String, String)>);
+
+/// 事务内待生效的订阅变更。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingSubscription {
+    Listen(String),
+    Unlisten(String),
+    UnlistenAll,
 }
 
 impl Session {
@@ -294,6 +315,11 @@ impl Session {
             user: dayudb_catalog::BOOTSTRAP_USER.to_string(),
             pid,
             audit: AuditMode::Off,
+            listened: std::collections::HashSet::new(),
+            pending_listen: Vec::new(),
+            pending_notify: Vec::new(),
+            committed_notify: Vec::new(),
+            savepoint_notify: Vec::new(),
             client: None,
         }
     }
@@ -375,7 +401,56 @@ impl Session {
     fn commit_tx(&mut self, mut tx: txn::BufferedTxn) -> Result<()> {
         tx.set_synchronous_commit(self.synchronous_commit());
         tx.commit()?;
+        // 提交成功后才让 LISTEN/UNLISTEN/NOTIFY 生效（PG 语义）。
+        self.commit_pending_notifications();
         Ok(())
+    }
+
+    /// 把事务内积累的订阅与通知转成「已提交」状态。
+    fn commit_pending_notifications(&mut self) {
+        self.apply_subscriptions();
+        for (channel, payload) in std::mem::take(&mut self.pending_notify) {
+            if !self
+                .committed_notify
+                .contains(&(channel.clone(), payload.clone()))
+            {
+                self.committed_notify.push((channel, payload));
+            }
+        }
+        self.savepoint_notify.clear();
+    }
+
+    /// 把事务内的订阅变更应用到已提交集合。
+    fn apply_subscriptions(&mut self) {
+        for change in std::mem::take(&mut self.pending_listen) {
+            match change {
+                PendingSubscription::Listen(channel) => {
+                    self.listened.insert(channel);
+                }
+                PendingSubscription::Unlisten(channel) => {
+                    self.listened.remove(&channel);
+                }
+                PendingSubscription::UnlistenAll => self.listened.clear(),
+            }
+        }
+    }
+
+    /// 丢弃事务内的通知/订阅变更（回滚）。
+    fn discard_pending_notifications(&mut self) {
+        self.pending_listen.clear();
+        self.pending_notify.clear();
+        self.savepoint_notify.clear();
+    }
+
+    /// 取走已提交、待投递的通知（协议层/嵌入式调用方负责真正发送）。
+    pub fn take_notifications(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.committed_notify)
+    }
+
+    /// 当前已提交的订阅频道。
+    #[must_use]
+    pub fn listened_channels(&self) -> Vec<String> {
+        self.listened.iter().cloned().collect()
     }
 
     /// 会话在后端进程内的编号，对应 `pg_stat_activity.pid`。
@@ -755,6 +830,7 @@ impl Session {
                         tx.rollback();
                     }
                     self.rollback_settings_scope();
+                    self.discard_pending_notifications();
                     self.aborted = false;
                     self.implicit = false;
                     return Err(Error::sql(
@@ -777,6 +853,7 @@ impl Session {
                     tx.rollback();
                 }
                 self.rollback_settings_scope();
+                self.discard_pending_notifications();
                 self.implicit = false;
                 self.aborted = false;
                 self.cursors.clear();
@@ -787,6 +864,21 @@ impl Session {
                     return Err(Error::sql("25P01", "no transaction in progress"));
                 };
                 tx.savepoint(&name);
+                // 通知/订阅同样按 savepoint 回滚（PG：子事务回滚丢弃其 NOTIFY）。
+                let snapshot = (
+                    name.clone(),
+                    self.pending_listen.clone(),
+                    self.pending_notify.clone(),
+                );
+                if let Some(existing) = self
+                    .savepoint_notify
+                    .iter_mut()
+                    .find(|(item, _, _)| *item == name)
+                {
+                    *existing = snapshot;
+                } else {
+                    self.savepoint_notify.push(snapshot);
+                }
                 Ok(QueryResult::empty())
             }
             ast::Statement::RollbackTo(name) => {
@@ -796,6 +888,16 @@ impl Session {
                 tx.rollback_to(&name).map_err(|_| {
                     Error::sql("3B001", format!("savepoint \"{name}\" does not exist"))
                 })?;
+                if let Some(position) = self
+                    .savepoint_notify
+                    .iter()
+                    .rposition(|(item, _, _)| *item == name)
+                {
+                    let (_, listens, notifications) = self.savepoint_notify[position].clone();
+                    self.pending_listen = listens;
+                    self.pending_notify = notifications;
+                    self.savepoint_notify.truncate(position + 1);
+                }
                 // 与 PG 一致：ROLLBACK TO SAVEPOINT 清除失败状态，事务可继续使用。
                 self.aborted = false;
                 Ok(QueryResult::empty())
@@ -807,6 +909,13 @@ impl Session {
                 tx.release_savepoint(&name).map_err(|_| {
                     Error::sql("3B001", format!("savepoint \"{name}\" does not exist"))
                 })?;
+                if let Some(position) = self
+                    .savepoint_notify
+                    .iter()
+                    .rposition(|(item, _, _)| *item == name)
+                {
+                    self.savepoint_notify.remove(position);
+                }
                 Ok(QueryResult::empty())
             }
             ast::Statement::Explain {
@@ -1044,9 +1153,39 @@ impl Session {
                 }
                 Ok(QueryResult::empty())
             }
-            ast::Statement::Listen { .. }
-            | ast::Statement::Unlisten { .. }
-            | ast::Statement::Notify { .. } => Ok(QueryResult::empty()),
+            ast::Statement::Listen { channel } => {
+                self.pending_listen
+                    .push(PendingSubscription::Listen(channel));
+                // 没有显式事务（嵌入式/自动提交）时立即生效；协议层在批次结束提交。
+                if self.tx.is_none() {
+                    self.commit_pending_notifications();
+                }
+                Ok(QueryResult::empty())
+            }
+            ast::Statement::Unlisten { channel } => {
+                self.pending_listen.push(match channel {
+                    Some(channel) => PendingSubscription::Unlisten(channel),
+                    None => PendingSubscription::UnlistenAll,
+                });
+                if self.tx.is_none() {
+                    self.commit_pending_notifications();
+                }
+                Ok(QueryResult::empty())
+            }
+            ast::Statement::Notify { channel, payload } => {
+                // 同一事务内相同 (channel, payload) 只发一次（PG 语义）。
+                if !self
+                    .pending_notify
+                    .iter()
+                    .any(|(existing, text)| *existing == channel && *text == payload)
+                {
+                    self.pending_notify.push((channel, payload));
+                }
+                if self.tx.is_none() {
+                    self.commit_pending_notifications();
+                }
+                Ok(QueryResult::empty())
+            }
             ast::Statement::ResetVariable { name } => {
                 if let Some(name) = name {
                     self.reset_setting(&name)?;

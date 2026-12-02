@@ -309,6 +309,8 @@ fn serve_connection_io(
     let mut statements: HashMap<String, PreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, Portal> = HashMap::new();
     let mut extended_error = false;
+    // 连接当前在 hub 里注册的频道（与 Session 的已提交订阅对比后同步）。
+    let mut subscriptions: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     loop {
         let Some((kind, payload)) = reader.read_typed()? else {
@@ -372,23 +374,6 @@ fn serve_connection_io(
                                 break;
                             }
                         }
-                        if let Some(command) = parse_notify_command(&statement) {
-                            match command {
-                                NotifyCommand::Listen(channel) => {
-                                    hub.listen(&channel, connection, &writer);
-                                    write_command_complete(&writer, "LISTEN")?;
-                                }
-                                NotifyCommand::Unlisten(channel) => {
-                                    hub.unlisten(channel.as_deref(), connection);
-                                    write_command_complete(&writer, "UNLISTEN")?;
-                                }
-                                NotifyCommand::Notify { channel, payload } => {
-                                    hub.notify(&channel, &payload, std::process::id() as i32);
-                                    write_command_complete(&writer, "NOTIFY")?;
-                                }
-                            }
-                            continue;
-                        }
                         if let Some(copy) = parse_protocol_copy(&statement) {
                             match handle_copy(&mut reader, &writer, &mut session, &copy) {
                                 Ok(()) => {}
@@ -426,6 +411,13 @@ fn serve_connection_io(
                     if !session.in_transaction() {
                         portals.clear();
                     }
+                    flush_notifications(
+                        &hub,
+                        &writer,
+                        connection,
+                        &mut session,
+                        &mut subscriptions,
+                    )?;
                 }
                 write_ready(&writer, session.transaction_status())?;
             }
@@ -565,6 +557,7 @@ fn serve_connection_io(
                 if !session.in_transaction() {
                     portals.clear();
                 }
+                flush_notifications(&hub, &writer, connection, &mut session, &mut subscriptions)?;
                 write_ready(&writer, session.transaction_status())?;
             }
             b'C' => match close_message(&payload) {
@@ -1388,46 +1381,28 @@ impl<'a> MessageReader<'a> {
     }
 }
 
-#[derive(Debug, Clone)]
-enum NotifyCommand {
-    Listen(String),
-    Unlisten(Option<String>),
-    Notify { channel: String, payload: String },
-}
-
-fn parse_notify_command(sql: &str) -> Option<NotifyCommand> {
-    let normalized = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut words = normalized.splitn(2, ' ');
-    let keyword = words.next()?.to_ascii_uppercase();
-    let rest = words.next().unwrap_or_default().trim();
-    match keyword.as_str() {
-        "LISTEN" => Some(NotifyCommand::Listen(unquote_identifier(rest))),
-        "UNLISTEN" => {
-            if rest == "*" {
-                Some(NotifyCommand::Unlisten(None))
-            } else {
-                Some(NotifyCommand::Unlisten(Some(unquote_identifier(rest))))
-            }
-        }
-        "NOTIFY" => {
-            let (channel, payload) = rest
-                .split_once(',')
-                .map_or((rest, ""), |(channel, payload)| (channel, payload));
-            Some(NotifyCommand::Notify {
-                channel: unquote_identifier(channel.trim()),
-                payload: payload.trim().trim_matches('\'').to_string(),
-            })
-        }
-        _ => None,
+/// 把会话里「已提交」的订阅与通知同步到 hub：
+/// 订阅按差集增删，通知在提交后立即投递（PG：NOTIFY 在事务提交时生效）。
+fn flush_notifications(
+    hub: &NotifyHub,
+    writer: &WireWriter,
+    connection: u32,
+    session: &mut Session,
+    subscriptions: &mut std::collections::HashSet<String>,
+) -> std::io::Result<()> {
+    let current: std::collections::HashSet<String> =
+        session.listened_channels().into_iter().collect();
+    for channel in current.difference(subscriptions) {
+        hub.listen(channel, connection, writer);
     }
-}
-
-fn unquote_identifier(value: &str) -> String {
-    value
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .to_ascii_lowercase()
+    for channel in subscriptions.difference(&current) {
+        hub.unlisten(Some(channel), connection);
+    }
+    *subscriptions = current;
+    for (channel, payload) in session.take_notifications() {
+        hub.notify(&channel, &payload, std::process::id() as i32);
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

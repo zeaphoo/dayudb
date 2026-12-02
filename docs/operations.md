@@ -43,7 +43,7 @@ psql "host=127.0.0.1 port=7890 user=test dbname=test"
 - 未启用 TLS 时口令握手可能被嗅探。
 - `COPY` 支持文本（`\N` 表示 NULL）与 CSV（`WITH (FORMAT csv, HEADER, ...)`）格式；`BINARY` 不支持。
 - 取消请求通过关闭目标连接实现；长查询不会立即收到算子级取消。
-- `LISTEN/NOTIFY` 为单机内存实现，重启后监听注册与未投递通知丢失。
+- `LISTEN/NOTIFY` 为单机内存实现，**事务提交时投递**（回滚丢弃），重启后监听注册与未投递通知丢失。
 - 扩展查询的二进制格式覆盖常用类型；`JSONB` 的二进制格式与 PG 不一致，
   `NUMERIC` 的 NaN/Infinity 暂不支持。
 - 简单查询（无排序/聚合/`DISTINCT`）可流式读取，`LIMIT` 会提前终止；
