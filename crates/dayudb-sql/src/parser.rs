@@ -1393,7 +1393,7 @@ impl Parser<'_> {
             references: None,
             generated: None,
             type_name: declared.named,
-            declared_type: declared.declared.to_string(),
+            declared_type: declared.declared.clone(),
             type_modifier: declared.modifier,
             serial: declared.serial,
             identity: None,
@@ -2043,7 +2043,7 @@ impl Parser<'_> {
             return Ok(DeclaredColumnType {
                 canonical,
                 named: None,
-                declared,
+                declared: declared.to_string(),
                 modifier: -1,
                 serial: true,
             });
@@ -2053,16 +2053,18 @@ impl Parser<'_> {
             return Ok(DeclaredColumnType {
                 canonical: spec.ty,
                 named: None,
-                declared: spec.declared,
+                declared: spec.declared.to_string(),
                 modifier: spec.modifier,
                 serial: false,
             });
         }
         let name = self.object_name()?;
+        // 命名类型（ENUM/DOMAIN）：声明名就是类型名本身（目录投影与枚举排序依赖它）；
+        // `named` 用于 DDL 时解析基类型。
         Ok(DeclaredColumnType {
             canonical: ColumnType::Text,
+            declared: name.clone(),
             named: Some(name),
-            declared: "text",
             modifier: -1,
             serial: false,
         })
@@ -2279,6 +2281,45 @@ impl Parser<'_> {
             let table = self.object_name()?;
             let action = self.parse_alter_table_action()?;
             return Ok(Statement::AlterTable { table, action });
+        }
+        if self.eat_word("type") {
+            let name = self.object_name()?;
+            if self.eat_word("add") {
+                self.expect_word("value")?;
+                let if_not_exists = if self.eat_word("if") {
+                    self.expect_word("not")?;
+                    self.expect_word("exists")?;
+                    true
+                } else {
+                    false
+                };
+                let label = self.copy_string_option("VALUE")?;
+                let position = if self.eat_word("before") {
+                    Some((true, self.copy_string_option("VALUE")?))
+                } else if self.eat_word("after") {
+                    Some((false, self.copy_string_option("VALUE")?))
+                } else {
+                    None
+                };
+                return Ok(Statement::AlterTypeAddValue {
+                    name,
+                    label,
+                    if_not_exists,
+                    position,
+                });
+            }
+            if self.eat_word("rename") {
+                self.expect_word("value")?;
+                let old = self.copy_string_option("VALUE")?;
+                self.expect_word("to")?;
+                let new = self.copy_string_option("VALUE")?;
+                return Ok(Statement::AlterTypeRenameValue { name, old, new });
+            }
+            return Err(Error::at(
+                "42601",
+                "expected ADD VALUE or RENAME VALUE after ALTER TYPE",
+                self.pos(),
+            ));
         }
         Err(Error::at("42601", "expected TABLE after ALTER", self.pos()))
     }
@@ -5156,7 +5197,7 @@ impl TypeSpec {
 struct DeclaredColumnType {
     canonical: ColumnType,
     named: Option<String>,
-    declared: &'static str,
+    declared: String,
     modifier: i32,
     serial: bool,
 }

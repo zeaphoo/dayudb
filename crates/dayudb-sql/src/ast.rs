@@ -150,6 +150,20 @@ pub enum Statement {
         name: String,
         labels: Vec<String>,
     },
+    /// `ALTER TYPE <t> ADD VALUE [IF NOT EXISTS] 'label' [BEFORE|AFTER 'anchor']`。
+    AlterTypeAddValue {
+        name: String,
+        label: String,
+        if_not_exists: bool,
+        /// `(是否 BEFORE, 锚点标签)`。
+        position: Option<(bool, String)>,
+    },
+    /// `ALTER TYPE <t> RENAME VALUE 'old' TO 'new'`。
+    AlterTypeRenameValue {
+        name: String,
+        old: String,
+        new: String,
+    },
     DropType {
         name: String,
         if_exists: bool,

@@ -294,6 +294,16 @@ CSV 支持引号内的分隔符/换行、`""` 转义、按需最小加引号；�
 `asyncpg.connect(..., statement_cache_size=0)` 之外仍需禁用类型自省；
 `scripts/compat` 的 asyncpg 用例不经过该路径，仍然通过。
 
+枚举（`CREATE TYPE ... AS ENUM`）：写入校验成员（`22P02`），`ORDER BY` 与 `<`/`<=`/`>`/`>=`
+按**枚举定义顺序**（`pg_enum.enumsortorder`）而不是字典序；`ALTER TYPE ... ADD VALUE
+[IF NOT EXISTS] [BEFORE|AFTER 'label']` 与 `ALTER TYPE ... RENAME VALUE 'old' TO 'new'` 已支持
+（重复标签 `42710`、锚点/旧标签不存在 `42704`）。`MIN/MAX` 聚合仍按文本比较（已知偏离）。
+`RENAME VALUE` 不会改写已有行（PG 同），旧标签的行会变成非法值，需自行 `UPDATE`。
+`CREATE TYPE`/`CREATE DOMAIN` 需要超级用户。
+
+域（`CREATE DOMAIN`）：基类型 + `CHECK`（自动改写成列名并进入表约束列表）、`NOT NULL`、
+`DEFAULT` 在写入时生效，目录投影（`\d`、`information_schema.columns.udt_name`）显示域类型名。
+
 `LATERAL` 已支持（子查询与表函数）：右侧按左侧每行重建，`LEFT JOIN LATERAL ... ON true`
 保留左侧行；`LATERAL` 后跟普通表名报 `42601`，非 LATERAL 的相关引用报 `42P01`。
 

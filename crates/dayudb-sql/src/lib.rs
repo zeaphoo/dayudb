@@ -277,6 +277,8 @@ pub struct Session {
     committed_notify: Vec<(String, String)>,
     /// savepoint → (pending_listen, pending_notify) 快照。
     savepoint_notify: Vec<NotifySavepoint>,
+    /// 枚举顺序表是否已加载（schema 变化后置 false）。
+    enum_orders_loaded: bool,
 }
 
 /// savepoint 处的通知/订阅状态快照。
@@ -322,6 +324,7 @@ impl Session {
             pending_notify: Vec::new(),
             committed_notify: Vec::new(),
             savepoint_notify: Vec::new(),
+            enum_orders_loaded: false,
             client: None,
         }
     }
@@ -771,6 +774,11 @@ impl Session {
         statement: ast::Statement,
         params: &[Value],
     ) -> Result<QueryResult> {
+        if !self.enum_orders_loaded {
+            let read = self.engine.begin_read()?;
+            exec::load_enum_orders(&*read)?;
+            self.enum_orders_loaded = true;
+        }
         let mut settings = self.settings.clone();
         settings.extend(self.local.clone());
         let search_path = settings
@@ -1371,6 +1379,7 @@ impl Session {
         };
         if schema_change && result.is_ok() {
             self.cache.clear();
+            self.enum_orders_loaded = false;
         }
         result
     }
@@ -1391,6 +1400,12 @@ fn is_schema_statement(statement: &ast::Statement) -> bool {
             | ast::Statement::CreateSequence { .. }
             | ast::Statement::DropSequence { .. }
             | ast::Statement::Analyze { .. }
+            | ast::Statement::CreateEnum { .. }
+            | ast::Statement::AlterTypeAddValue { .. }
+            | ast::Statement::AlterTypeRenameValue { .. }
+            | ast::Statement::DropType { .. }
+            | ast::Statement::CreateDomain { .. }
+            | ast::Statement::DropDomain { .. }
     )
 }
 

@@ -15,6 +15,74 @@ thread_local! {
     static TEMP_SCHEMA: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// 枚举顺序表：`枚举名 → 标签（定义顺序）`。由 `Session` 在 schema 变化后刷新。
+    static ENUM_ORDERS: std::cell::RefCell<HashMap<String, Vec<String>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// 重新加载枚举顺序表（每条 schema 语句执行前由 `Session` 调用一次）。
+pub(crate) fn load_enum_orders(rt: &dyn ReadTransaction) -> Result<()> {
+    let mut orders = HashMap::new();
+    for value in catalog::list_enums(rt)? {
+        orders.insert(value.name, value.labels);
+    }
+    ENUM_ORDERS.with(|slot| *slot.borrow_mut() = orders);
+    Ok(())
+}
+
+/// 清空枚举顺序表（DDL 之后强制重新加载）。
+pub(crate) fn invalidate_enum_orders() {
+    ENUM_ORDERS.with(|slot| slot.borrow_mut().clear());
+}
+
+fn is_enum_type(name: &str) -> bool {
+    ENUM_ORDERS.with(|slot| slot.borrow().contains_key(name))
+}
+
+/// 标签在枚举定义顺序里的排名（从 1 开始）。
+fn enum_rank(name: &str, label: &str) -> Option<i64> {
+    ENUM_ORDERS.with(|slot| {
+        let orders = slot.borrow();
+        let labels = orders.get(name)?;
+        labels
+            .iter()
+            .position(|item| item == label)
+            .map(|index| index as i64 + 1)
+    })
+}
+
+/// 表达式的声明类型是枚举时返回枚举名。
+fn enum_expr_type(expr: &Expr, columns: &[ColumnMeta]) -> Option<String> {
+    match expr {
+        Expr::At(inner, _) => enum_expr_type(inner, columns),
+        Expr::Column(reference) => {
+            let bare = reference.rsplit('.').next().unwrap_or(reference);
+            let column = columns
+                .iter()
+                .find(|column| column.name == *reference || column.name == bare)?;
+            let name = column.declared.name.as_deref()?;
+            is_enum_type(name).then(|| name.to_string())
+        }
+        Expr::Cast(_, target) => is_enum_type(&target.declared).then(|| target.declared.clone()),
+        _ => None,
+    }
+}
+
+/// `ORDER BY` 键：枚举列按定义顺序排名排序（NULL 保持原值）。
+fn enum_order_key(expr: &Expr, columns: &[ColumnMeta], value: Value) -> Value {
+    if value.is_null() {
+        return value;
+    }
+    let Some(name) = enum_expr_type(expr, columns) else {
+        return value;
+    };
+    match enum_rank(&name, &value.format()) {
+        Some(rank) => Value::BigInt(rank),
+        None => value,
+    }
+}
+
 /// 设置当前会话的临时 schema（每个语句开始时由 `Session` 刷新）。
 pub(crate) fn set_temp_schema(schema: Option<String>) {
     TEMP_SCHEMA.with(|slot| *slot.borrow_mut() = schema);
@@ -1884,7 +1952,7 @@ fn execute_select(
                 .collect::<Result<Vec<_>>>()?;
             let mut keys = Vec::new();
             for order in &query.order_by {
-                keys.push(reference_value(
+                let key = reference_value(
                     &order.expr,
                     &values,
                     &output_columns,
@@ -1892,7 +1960,8 @@ fn execute_select(
                     Some(&aggs),
                     ctx,
                     params,
-                )?);
+                )?;
+                keys.push(enum_order_key(&order.expr, &from.columns, key));
             }
             let mut distinct_keys = Vec::new();
             for expr in select.distinct_on.iter().flatten() {
@@ -1973,7 +2042,7 @@ fn execute_select(
             for values in generated {
                 let mut keys = Vec::new();
                 for order in &query.order_by {
-                    keys.push(reference_value(
+                    let key = reference_value(
                         &order.expr,
                         &values,
                         &output_columns,
@@ -1981,7 +2050,8 @@ fn execute_select(
                         None,
                         ctx,
                         params,
-                    )?);
+                    )?;
+                    keys.push(enum_order_key(&order.expr, &from.columns, key));
                 }
                 let mut distinct_keys = Vec::new();
                 for expr in select.distinct_on.iter().flatten() {
@@ -3448,6 +3518,24 @@ fn eval(expr: &Expr, env: &Env<'_>, ctx: &mut ExecContext, params: &[Value]) -> 
         Expr::Unary(op, inner) => eval_unary(*op, eval(inner, env, ctx, params)?),
         Expr::Binary(op, left, right) => {
             if is_comparison(*op) {
+                // 枚举：<,<=,>,>= 按定义顺序（`pg_enum.enumsortorder`）比较。
+                if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                    if let Some(name) = enum_expr_type(left, env.columns)
+                        .or_else(|| enum_expr_type(right, env.columns))
+                    {
+                        let left_value = eval(left, env, ctx, params)?;
+                        let right_value = eval(right, env, ctx, params)?;
+                        if !left_value.is_null() && !right_value.is_null() {
+                            let rank = |value: &Value| {
+                                enum_rank(&name, &value.format())
+                                    .map(Value::BigInt)
+                                    .unwrap_or_else(|| value.clone())
+                            };
+                            return eval_binary(*op, rank(&left_value), rank(&right_value));
+                        }
+                        return eval_binary(*op, left_value, right_value);
+                    }
+                }
                 // 数组排序是逐元素字典序（需要元素类型）；只支持 = / <>。
                 if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
                     && (static_array_kind(left, env.columns).is_some()
@@ -8472,6 +8560,15 @@ pub(crate) fn execute_mutation(
             drop_materialized_view(tx, ctx, &name, if_exists)
         }
         Statement::CreateEnum { name, labels } => create_enum_type(tx, ctx, name, labels),
+        Statement::AlterTypeAddValue {
+            name,
+            label,
+            if_not_exists,
+            position,
+        } => alter_type_add_value(tx, ctx, &name, label, if_not_exists, position),
+        Statement::AlterTypeRenameValue { name, old, new } => {
+            alter_type_rename_value(tx, ctx, &name, &old, &new)
+        }
         Statement::DropType { name, if_exists } => drop_named_type(tx, ctx, &name, if_exists),
         Statement::CreateDomain {
             name,
@@ -11836,6 +11933,92 @@ fn drop_policy(
 // ---------------------------------------------------------------------------
 // ENUM / DOMAIN
 // ---------------------------------------------------------------------------
+
+/// `ALTER TYPE ... ADD VALUE [IF NOT EXISTS] 'label' [BEFORE|AFTER 'anchor']`。
+fn alter_type_add_value(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    label: String,
+    if_not_exists: bool,
+    position: Option<(bool, String)>,
+) -> Result<QueryResult> {
+    let name = resolve_relation_write(tx.as_read(), name)?;
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to alter type"));
+    }
+    let Some(mut value) = catalog::get_enum(tx.as_read(), &name)? else {
+        return Err(Error::sql(
+            "42704",
+            format!("type \"{name}\" does not exist"),
+        ));
+    };
+    if value.labels.iter().any(|existing| existing == &label) {
+        if if_not_exists {
+            return Ok(QueryResult::empty());
+        }
+        return Err(Error::sql(
+            "42710",
+            format!("enum label \"{label}\" already exists"),
+        ));
+    }
+    let index = match position {
+        None => value.labels.len(),
+        Some((before, anchor)) => {
+            let Some(found) = value.labels.iter().position(|item| item == &anchor) else {
+                return Err(Error::sql(
+                    "42704",
+                    format!("enum label \"{anchor}\" does not exist"),
+                ));
+            };
+            if before {
+                found
+            } else {
+                found + 1
+            }
+        }
+    };
+    value.labels.insert(index, label);
+    catalog::put_enum(tx, &value)?;
+    invalidate_enum_orders();
+    Ok(QueryResult::empty())
+}
+
+/// `ALTER TYPE ... RENAME VALUE 'old' TO 'new'`。
+fn alter_type_rename_value(
+    tx: &mut dyn WriteTransaction,
+    ctx: &ExecContext,
+    name: &str,
+    old: &str,
+    new: &str,
+) -> Result<QueryResult> {
+    let name = resolve_relation_write(tx.as_read(), name)?;
+    if !ctx.is_superuser(tx.as_read())? {
+        return Err(Error::sql("42501", "permission denied to alter type"));
+    }
+    let Some(mut value) = catalog::get_enum(tx.as_read(), &name)? else {
+        return Err(Error::sql(
+            "42704",
+            format!("type \"{name}\" does not exist"),
+        ));
+    };
+    let Some(index) = value.labels.iter().position(|item| item == old) else {
+        return Err(Error::sql(
+            "42704",
+            format!("enum label \"{old}\" does not exist"),
+        ));
+    };
+    if value.labels.iter().any(|item| item == new) {
+        return Err(Error::sql(
+            "42710",
+            format!("enum label \"{new}\" already exists"),
+        ));
+    }
+    value.labels[index] = new.to_string();
+    catalog::put_enum(tx, &value)?;
+    invalidate_enum_orders();
+    Ok(QueryResult::empty())
+}
 
 fn create_enum_type(
     tx: &mut dyn WriteTransaction,

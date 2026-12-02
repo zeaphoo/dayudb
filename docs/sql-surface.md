@@ -67,7 +67,7 @@
 | | `CREATE/DROP SEQUENCE`、`nextval`/`currval`/`setval` | ✅ | |
 | | `CREATE [OR REPLACE] FUNCTION`（`sql`/`plpgsql` 子集） | ✅ | 支持 `AS '...'` 与 `RETURN expression`；接受 `PARALLEL`/`LEAKPROOF`/`COST`/`ROWS`/`WINDOW`；无 `DECLARE`/循环/异常/`RAISE`；无重载 |
 | | `CREATE/DROP TRIGGER` | ✅ | 仅 `FOR EACH ROW`；BEFORE 不能改写行 |
-| | `CREATE TYPE ... AS ENUM` / `CREATE DOMAIN` | ◐ | 存储为 `TEXT`；无 `ALTER TYPE/DOMAIN` |
+| | `CREATE TYPE ... AS ENUM` / `CREATE DOMAIN` | ◐ | 存储为基类型（ENUM 即 `TEXT`），写入校验成员/域约束（`CHECK`/`NOT NULL`/`DEFAULT`）；**枚举顺序**用于 `ORDER BY` 与 `<`/`<=`/`>`/`>=`（`pg_enum.enumsortorder`）；`ALTER TYPE ... ADD VALUE [IF NOT EXISTS] [BEFORE|AFTER]` 与 `RENAME VALUE` 已支持。**限制**：`MIN/MAX` 聚合仍按文本比较；无 `ALTER DOMAIN`、`DROP VALUE`；`CREATE TYPE/DOMAIN` 需超级用户 |
 | | `CREATE/DROP POLICY` | ✅ | 无 `ALTER POLICY` |
 | | `CREATE/ALTER/DROP ROLE`、`ALTER ROLE ... RENAME`、`CREATE/DROP GROUP`、`SET SESSION AUTHORIZATION`、`GRANT`/`REVOKE` | ◐ | 持久化 `SUPERUSER`/`LOGIN`/`CREATEROLE`/`CREATEDB`；`SET SESSION AUTHORIZATION role|DEFAULT`；表级权限；`ON SCHEMA`/`ALL TABLES IN SCHEMA` 为空操作 |
 | `CREATE/DROP TABLESPACE`、`TABLESPACE` 子句 | ◐ | 接受为空操作 |
